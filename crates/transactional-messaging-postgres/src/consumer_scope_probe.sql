@@ -10,6 +10,8 @@ SELECT EXISTS(SELECT FROM scope_table WHERE relkind='r' AND NOT relrowsecurity A
   (r.rolname='rss_tmsg_relay' OR pg_has_role(current_user,r.oid,'SET') OR pg_has_role(current_user,r.oid,'USAGE'))
   AND (has_table_privilege(r.oid,t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
    OR has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE,REFERENCES')))
+ AND pg_get_function_result(to_regprocedure('rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)'))
+     IS NOT DISTINCT FROM 'TABLE(status text, fingerprint bytea, block_reason text, projected_group text)'
  AND NOT EXISTS(SELECT FROM functions f LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)
   WHERE p.oid IS NULL OR p.prosrc IS DISTINCT FROM f.body OR NOT p.prosecdef OR p.provolatile<>'s'
    OR p.prorettype<>f.result OR p.proretset<>f.retset OR p.proowner<>'rss_tmsg_relay'::regrole
@@ -42,6 +44,11 @@ SELECT EXISTS(SELECT FROM scope_table WHERE relkind='r' AND NOT relrowsecurity A
   OR p.proconfig IS DISTINCT FROM f.config OR p.proowner<>'rss_tmsg_relay'::regrole
   OR p.prorettype<>'record'::regtype OR NOT p.proretset)
 
+ AND EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_source_intact(rss_transactional_messaging.outbox)')
+  AND p.prosrc=$9::text AND p.proowner='rss_tmsg_relay'::regrole AND NOT p.prosecdef
+  AND p.prorettype='boolean'::regtype AND NOT p.proretset AND p.provolatile='s'
+  AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']
+  AND NOT has_function_privilege(current_user,p.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)')
   AND (has_function_privilege(current_user,p.oid,'EXECUTE') OR EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) WHERE grantee=0 AND privilege_type='EXECUTE')))
  AND EXISTS(SELECT FROM pg_class c JOIN pg_policy p ON p.polrelid=c.oid

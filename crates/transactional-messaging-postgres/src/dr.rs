@@ -224,6 +224,7 @@ fn member_status(status: &str, reason: Option<&str>) -> Result<MemberStatus, PgE
     let reason = match reason {
         None => None,
         Some("deadline_expired") => Some(BlockReason::DeadlineExpired),
+        Some("source_corrupt") => Some(BlockReason::SourceCorrupt),
         Some("permanent_publish_failure") => Some(BlockReason::PermanentPublishFailure),
         _ => return Err(PgError::invariant()),
     };

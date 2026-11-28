@@ -319,6 +319,8 @@ pub enum BlockReason {
     DeadlineExpired,
     /// Publication was permanently rejected or its bounded retry policy was exhausted.
     PermanentPublishFailure,
+    /// The claimed source body or fingerprint failed integrity verification.
+    SourceCorrupt,
 }
 /// Closed member state; a fenced earlier plan can be inspected without granting execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -83,6 +83,112 @@ async fn append(f: &Fixture, entries: Vec<(String, String)>) -> anyhow::Result<(
     Ok(())
 }
 
+struct HealthyIngress;
+impl IngressValidator<Vec<u8>> for HealthyIngress {
+    fn validate(
+        &self,
+        c: IngressChallenge<'_, Vec<u8>>,
+    ) -> Result<VerifiedIngress, EnvelopeValidationFailure> {
+        assert!(c.message().id().as_str().starts_with("quarantine-healthy"));
+        Validator.validate(c)
+    }
+}
+
+pub(super) async fn corrupt_heads(f: &Fixture) -> anyhow::Result<()> {
+    let entries = [
+        ("quarantine-envelope", "quarantine-a"),
+        ("quarantine-next-a", "quarantine-a"),
+        ("quarantine-digest", "quarantine-b"),
+        ("quarantine-next-b", "quarantine-b"),
+        ("quarantine-healthy", "quarantine-c"),
+    ];
+    append(
+        f,
+        entries
+            .into_iter()
+            .map(|(id, part)| (id.into(), part.into()))
+            .collect(),
+    )
+    .await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='quarantine-envelope'").execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET fingerprint=decode(repeat('bb',32),'hex') WHERE message_id='quarantine-digest'").execute(&f.owner).await?;
+    check_quarantine_batch(f, 3).await?;
+    f.append("quarantine-healthy-new", "orders").await?;
+    check_quarantine_batch(f, 1).await?;
+    retained_quarantine(f).await
+}
+
+async fn check_quarantine_batch(f: &Fixture, expected: usize) -> anyhow::Result<()> {
+    let binding = crate::execution(tenant(), 1);
+    let limit = NonZeroUsize::try_from(3usize)?;
+    let worker = Arc::new(
+        PgRuntime::connect_consumer(
+            f.config.clone().with_pool_limits(0, 4),
+            Timer::new(),
+            fence_fixture::storage(),
+        )
+        .await?,
+    );
+    let projection = Fixture::projection_on(
+        worker.clone(),
+        Effect {
+            gate: None,
+            reject: false,
+            fail: false,
+        },
+    )
+    .await?;
+    let batch = projection
+        .project_batch(
+            binding,
+            &HealthyIngress,
+            limit,
+            deadline(),
+            Duration::from_secs(5),
+        )
+        .await?;
+    use futures::{Stream, StreamExt};
+
+    assert_eq!(batch.size_hint(), (expected, Some(expected)));
+    let items = batch.collect::<Vec<_>>().await;
+    assert_eq!(items.len(), expected);
+    for item in items {
+        assert_eq!(item.tenant_id(), tenant());
+        match item.message_id().as_str() {
+            "quarantine-healthy" | "quarantine-healthy-new" => {
+                committed_projection(item.into_outcome()?)?;
+            }
+            "quarantine-envelope" | "quarantine-digest" => assert!(matches!(
+                item.into_outcome()?,
+                PgProjectionOutcome::SourceCorrupt
+            )),
+            _ => anyhow::bail!("unexpected source"),
+        }
+    }
+    worker.close().await;
+    Ok(())
+}
+
+async fn retained_quarantine(f: &Fixture) -> anyhow::Result<()> {
+    for id in ["quarantine-healthy", "quarantine-healthy-new"] {
+        assert_eq!(
+            f.state(id).await?,
+            (1, 1, Some("succeeded".into()), "published".into())
+        );
+    }
+    for id in ["quarantine-envelope", "quarantine-digest"] {
+        assert_eq!(f.state(id).await?, (0, 0, None, "dead_letter".into()));
+    }
+    for id in ["quarantine-next-a", "quarantine-next-b"] {
+        assert_eq!(f.state(id).await?, (0, 0, None, "pending".into()));
+    }
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox
+        WHERE source_corrupt AND partition_head AND lease_token IS NULL AND lease_until IS NULL AND payload=convert_to('frozen-source','UTF8')
+          AND ((message_id='quarantine-envelope' AND envelope='{}') OR (message_id='quarantine-digest' AND fingerprint=decode(repeat('bb',32),'hex')))").fetch_one(&f.owner).await?;
+    assert_eq!(retained, 2);
+    Ok(())
+}
+
 pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
     Box::pin(concurrent_heads(f)).await?;
     Box::pin(independent_deadline(f)).await?;

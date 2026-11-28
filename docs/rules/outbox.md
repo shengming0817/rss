@@ -83,6 +83,7 @@ trace authority 或 wire identity。metadata 构造不认证租户，可信身�
 
 消息 recovery 拥有显式恢复请求；PostgreSQL adapter 在原消息 schema 和事务 owner 内落实。
 未过期 dead_letter 可按原身份 redrive；过期头仅可通过带持久化回执的 resolved 处置解除分区阻塞。
+来源内容损坏时，以独立核验的关系头和原租约隔离；损坏死信仅允许过期后的显式 resolve，DR 仅阻断对应成员。
 resolved 不表示 published，发布事实查询必须区分两者。所有操作按租户、目标版本和稳定操作身份校验。
 
 `INVARIANT: OUTBOX-SQL-MESSAGE-CONTRACT-01`: SQL writers consume the core-owned versioned

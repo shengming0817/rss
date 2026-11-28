@@ -115,7 +115,7 @@ pub(super) async fn run(
     ] {
         let binding = crate::execution(tenant, 1);
         let id = format!("real-relay-{race:?}").to_lowercase();
-        let store = seed(runtime.clone(), &id, tenant, budget).await?;
+        let store = seed(runtime.clone(), &id, &id, tenant, budget).await?;
         let acquired = store
             .claim_partition_heads(binding, NonZeroUsize::MIN, deadline())
             .await?;

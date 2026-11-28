@@ -312,7 +312,14 @@ pub(super) async fn run(
         !accepted,
         "indirect SET ROLE into BYPASSRLS must fail connect"
     );
-    sqlx::query("INSERT INTO rss_transactional_messaging.outbox(tenant_id,message_id,domain,envelope,payload,fingerprint) SELECT tenant_id,'ttl-bound','ttl-bound',envelope,payload,fingerprint FROM rss_transactional_messaging.outbox LIMIT 1").execute(owner).await?;
+    relay::seed(
+        runtime.clone(),
+        "ttl-bound",
+        "ttl-bound",
+        crate::fixture_tenant(),
+        crate::outbox_budget(Duration::from_secs(60)),
+    )
+    .await?;
     let mut raw = raw_runtime.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.storage_target',$2,true),set_config('rss.storage_lineage',$3,true),set_config('rss.execution_epoch','1',true)").bind("f47ac10b-58cc-4372-a567-0e02b2c3d479").bind("01010101010101010101010101010101").bind("02020202020202020202020202020202").execute(&mut *raw).await?;
     sqlx::query("SAVEPOINT invalid_claim")
@@ -331,6 +338,9 @@ pub(super) async fn run(
         .execute(&mut *raw)
         .await?;
     let lease: (i64, String, i64) = sqlx::query_as("SELECT seq,lease_token::text,(extract(epoch FROM lease_until)*1000000)::bigint FROM rss_transactional_messaging.claim_outbox(current_setting('rss.tenant_id')::uuid,'ttl-bound',1,64,60000)").fetch_one(&mut *raw).await?;
+    let stale: String = sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox(current_setting('rss.tenant_id')::uuid,$1,$2::uuid,$3,'source_corrupt',NULL)")
+        .bind(lease.0).bind(&lease.1).bind(lease.2-1).fetch_one(&mut *raw).await?;
+    assert_eq!(stale, "lost_lease");
     for invalid in [-1_i64, 9_223_372_036_854_776, i64::MAX] {
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM rss_transactional_messaging.outbox_lease(current_setting('rss.tenant_id')::uuid,$1,$2::uuid,$3,$4,NULL)",

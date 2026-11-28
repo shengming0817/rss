@@ -5,6 +5,7 @@ use rss_diag_context::CorrelationId;
 use rss_request_context::TenantId;
 use rss_transactional_messaging::message::*;
 use serde::Deserialize;
+#[cfg(feature = "recovery")]
 use sqlx::{Row, postgres::PgRow};
 use std::collections::BTreeMap;
 
@@ -40,10 +41,16 @@ impl Envelope {
             && value.id == id.as_str()
             && value.causation.as_deref() == Some(cause))
     }
+    #[cfg(feature = "recovery")]
     pub(crate) fn decode(row: &PgRow) -> Result<MessageEnvelope<Vec<u8>>, PgError> {
-        let value: Self =
-            serde_json::from_str(row.try_get("envelope")?).map_err(|_| PgError::invariant())?;
-        value.with_payload(row.try_get("payload")?)
+        Self::decode_body(row.try_get("envelope")?, row.try_get("payload")?)
+    }
+    pub(crate) fn decode_body(
+        encoded: &str,
+        payload: Vec<u8>,
+    ) -> Result<MessageEnvelope<Vec<u8>>, PgError> {
+        let value: Self = serde_json::from_str(encoded).map_err(|_| PgError::invariant())?;
+        value.with_payload(payload)
     }
     fn with_payload(self, payload: Vec<u8>) -> Result<MessageEnvelope<Vec<u8>>, PgError> {
         let value = self;

@@ -14,6 +14,7 @@ pub(crate) async fn verify_scope(
     let claim = function_body(crate::MIGRATION_SQL, "claim_outbox")?;
     let window = function_body(original, "outbox_claim_window")?;
     let retention = function_body(original, "reclaim_published_bodies")?;
+    let source_intact = function_body(original, "outbox_source_intact")?;
     let valid = rss_transactional_messaging::policy::within(&runtime.timer, cutoff, |_| async {
         sqlx::query_scalar::<_, bool>(include_str!("consumer_scope_probe.sql"))
             .bind(scope)
@@ -24,6 +25,7 @@ pub(crate) async fn verify_scope(
             .bind(claim)
             .bind(window)
             .bind(retention)
+            .bind(source_intact)
             .fetch_one(&runtime.pool)
             .await
     })

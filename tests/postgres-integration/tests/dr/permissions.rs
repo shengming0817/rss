@@ -39,7 +39,7 @@ pub async fn check(
         (
             true,
             "ALTER TABLE rss_transactional_messaging.dr_members DROP CONSTRAINT dr_member_reason; ALTER TABLE rss_transactional_messaging.dr_members ADD CONSTRAINT dr_member_reason CHECK(true)",
-            "ALTER TABLE rss_transactional_messaging.dr_members DROP CONSTRAINT dr_member_reason; ALTER TABLE rss_transactional_messaging.dr_members ADD CONSTRAINT dr_member_reason CHECK ((block_reason = ANY (ARRAY['deadline_expired'::text, 'permanent_publish_failure'::text])))",
+            "ALTER TABLE rss_transactional_messaging.dr_members DROP CONSTRAINT dr_member_reason; ALTER TABLE rss_transactional_messaging.dr_members ADD CONSTRAINT dr_member_reason CHECK ((block_reason = ANY (ARRAY['deadline_expired'::text, 'permanent_publish_failure'::text, 'source_corrupt'::text])))",
         ),
         (
             false,

@@ -114,6 +114,9 @@ pub enum PgError {
     /// PostgreSQL statement and lock timeouts use signed 32-bit milliseconds.
     #[error("PostgreSQL operation timeout is not representable")]
     InvalidOperationTimeout,
+    /// The locked Outbox head or its proposed corruption evidence could not be verified.
+    #[error("PostgreSQL Outbox integrity evidence could not be verified")]
+    OutboxIntegrity,
     /// Own schema or effective permissions do not match this adapter.
     #[error("incompatible transactional messaging storage contract: {}", .0.as_label())]
     IncompatibleStorageContract(PgStorageContractFailure),
@@ -147,9 +150,9 @@ impl PgError {
     pub const fn kind(&self) -> MessagingErrorKind {
         match self {
             Self::Operation { kind, .. } => *kind,
-            Self::IncompatibleStorageContract(_) | Self::StorageContractProbe(_) => {
-                MessagingErrorKind::Invariant
-            }
+            Self::OutboxIntegrity
+            | Self::IncompatibleStorageContract(_)
+            | Self::StorageContractProbe(_) => MessagingErrorKind::Invariant,
             _ => MessagingErrorKind::Permanent,
         }
     }
@@ -184,6 +187,10 @@ impl From<sqlx::Error> for PgError {
             match error.code().as_deref() {
                 Some("28000" | "28P01") => {
                     return Self::Authentication(RedactedSource::new(source));
+                }
+                Some("PZ005") => {
+                    tracing::warn!(reason = "outbox_integrity", "Outbox evidence check failed");
+                    return Self::OutboxIntegrity;
                 }
                 Some("3D000") => return Self::DatabaseMissing(RedactedSource::new(source)),
                 Some("42501") => return Self::PermissionDenied(RedactedSource::new(source)),

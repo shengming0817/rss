@@ -45,7 +45,7 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  ('dr_plans','dr_plans_tenant_id_target_operation_key','UNIQUE (tenant_id, target_operation)'),
  ('dr_members','dr_members_ordinal_check','CHECK (((ordinal >= 0) AND (ordinal <= 1023)))'),
  ('dr_members','dr_member_block_shape','CHECK (((status = ''blocked''::text) = (block_reason IS NOT NULL)))'),
- ('dr_members','dr_member_reason','CHECK ((block_reason = ANY (ARRAY[''deadline_expired''::text, ''permanent_publish_failure''::text])))'),
+ ('dr_members','dr_member_reason','CHECK ((block_reason = ANY (ARRAY[''deadline_expired''::text, ''permanent_publish_failure''::text, ''source_corrupt''::text])))'),
  ('storage_lineage','storage_lineage_pkey','PRIMARY KEY (singleton)'),
  ('storage_lineage','storage_lineage_singleton_check','CHECK (singleton)'),
  ('tenant_epoch','tenant_epoch_pkey','PRIMARY KEY (tenant_id)'),
@@ -81,7 +81,7 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  WHERE n.nspname='rss_transactional_messaging' AND has_function_privilege(current_user,p.oid,'EXECUTE')
  AND p.oid NOT IN ('rss_transactional_messaging.check_execution()'::regprocedure,'rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)'::regprocedure,'rss_transactional_messaging.read_dr(uuid,bytea)'::regprocedure,'rss_transactional_messaging.consumer_scope_domain()'::regprocedure,'rss_transactional_messaging.consumer_inbox_allowed(uuid,text,text)'::regprocedure,'rss_transactional_messaging.outbox_policy_present()'::regprocedure,'rss_transactional_messaging.projection_scope_matches(text,text)'::regprocedure)))
 
- AND NOT EXISTS(SELECT 1 FROM (VALUES ('dr_plans','target_operation','uuid'),('dr_plans','target_digest','bytea'),('dr_plans','evidence','jsonb'),('dr_members','block_reason','text')) e(relation,column_name,type_name)
+ AND NOT EXISTS(SELECT 1 FROM (VALUES ('dr_plans','target_operation','uuid'),('dr_plans','target_digest','bytea'),('dr_plans','evidence','jsonb'),('dr_members','projected_group','text'),('dr_members','block_reason','text')) e(relation,column_name,type_name)
  LEFT JOIN pg_attribute a ON a.attrelid=to_regclass('rss_transactional_messaging.'||e.relation) AND a.attname=e.column_name AND NOT a.attisdropped
  WHERE a.attnum IS NULL OR format_type(a.atttypid,a.atttypmod)<>e.type_name OR a.attnotnull)
 

@@ -104,6 +104,8 @@ pub enum PgProjectionOutcome {
     DeliveryExpired,
     /// Invalid ingress was retained in the source Outbox as a dead letter, without running effect.
     Rejected(EnvelopeValidationFailure),
+    /// The provider isolated a corrupt source before ingress, under its original claim fence.
+    SourceCorrupt,
 }
 
 /// Identity and independent result of one event in a claimed batch.
@@ -272,15 +274,28 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         let capacity = NonZeroUsize::new(permits.len()).ok_or_else(PgError::invariant)?;
         let claims = self
             .outbox
-            .claim_partition_heads(binding, capacity, remaining(self, cutoff))
-            .await
-            .map_err(pg)?;
+            .claim_heads(binding, capacity, remaining(self, cutoff))
+            .await?;
         permits.truncate(claims.len());
         let progress = claims.scan_progress();
         let pending = FuturesUnordered::new();
         for (source, permit) in claims.into_iter().zip(permits) {
             pending.push(async move {
                 let _permit = permit;
+                let source = match source {
+                    Ok(source) => source,
+                    Err(fault) => {
+                        return PgProjectionItem {
+                            tenant: binding.tenant(),
+                            message_id: fault.id,
+                            outcome: if fault.quarantined {
+                                Ok(PgProjectionOutcome::SourceCorrupt)
+                            } else {
+                                Err(PgError::lost())
+                            },
+                        };
+                    }
+                };
                 let message = PgOutboxStore::<()>::message(&source).envelope();
                 let tenant = message.metadata().tenant_id();
                 let message_id = message.id().clone();
@@ -526,10 +541,15 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         }
         crate::transaction::settled(self.runtime.local_tx_with_context(pending.binding, deadline, pending,
             |pending, tx| Box::pin(async move {
-                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,d.status AS dr_status,d.fingerprint AS dr_fingerprint FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id) LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,$4::uuid) d ON true WHERE o.seq=$5 AND i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group=$3")
+                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,o.projected_group,d.projected_group AS dr_group,d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.block_reason FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id) LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,$4::uuid) d ON true WHERE o.seq=$5 AND i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group=$3")
                     .bind(pending.identity.tenant_id().to_string()).bind(pending.identity.message_id().as_str()).bind(pending.identity.group().as_str()).bind(&pending.source.dr_operation).bind(pending.source.seq)
                     .fetch_optional(&mut *tx.connection).await?;
                 let Some(row) = row else { return Ok(None); };
+                let group_column = if pending.source.dr_operation.is_some() { "dr_group" } else { "projected_group" };
+                if row.try_get::<Option<&str>,_>(group_column)? != Some(pending.identity.group().as_str()) { return Ok(None); }
+                if row.try_get::<bool,_>("source_corrupt")? || row.try_get::<Option<&str>,_>("block_reason")? == Some("source_corrupt") {
+                    return Ok(None);
+                }
                 if row.try_get::<String,_>("domain")? != pending.domain.as_str()
                     || crate::inbox::fingerprint(row.try_get("source_fingerprint")?)? != pending.fingerprint { return Err(PgError::invariant()); }
                 let Some(receipt) = crate::inbox::receipt(&row, &pending.identity)? else { return Ok(None); };

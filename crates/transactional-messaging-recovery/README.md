@@ -118,7 +118,7 @@ current recovery plan and atomically advances the epoch with a durable receipt, 
 original delivery windows expired. It has no executable members. Exact retry/readback preserves
 that receipt after restart; a stale plan, changed digest, or termination-as-target fails.
 
-`MemberStatus::Blocked(BlockReason)` retains `DeadlineExpired` or `PermanentPublishFailure`.
+`MemberStatus::Blocked(BlockReason)` retains `DeadlineExpired`, `PermanentPublishFailure` or `SourceCorrupt`.
 Superseded and Terminated states preserve any prior block reason. Termination fences unfinished
 work and unblocks its DR partition barrier; Completed members remain Completed, and original
 Published facts, envelopes, fingerprints and delivery deadlines are unchanged. Termination never

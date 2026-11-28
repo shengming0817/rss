@@ -384,6 +384,17 @@ pub enum Details {
     Consumer(ConsumerDetails),
     /// Original Outbox routing and current delivery-window decision.
     Outbox(OutboxDetails),
+    /// Sealed source coordinates. Redrive is forbidden; explicit resolution requires expiry.
+    CorruptOutbox {
+        /// Verified source domain.
+        domain: rss_transactional_messaging::message::MessagingDomain,
+        /// Original ordered partition, if any.
+        partition: Option<rss_transactional_messaging::message::PartitionKey>,
+        /// Frozen same-ID deadline in UTC epoch microseconds.
+        deadline_unix_micros: i64,
+        /// Observed window or explicit resolution, independent of redrive permission.
+        eligibility: Eligibility,
+    },
 }
 /// Consumer-specific recovery decision facts.
 #[derive(Debug)]
