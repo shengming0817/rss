@@ -1,4 +1,4 @@
-//! Read one bounded candidate window under the caller's tenant guard.
+//! Read one bounded candidate window under the caller's account and source guards.
 use crate::federation_storage::{Origin, check_origins};
 use crate::{
     AuthenticatedSession, SessionPage, SessionView,

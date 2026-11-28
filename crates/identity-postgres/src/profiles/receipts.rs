@@ -99,7 +99,7 @@ impl Authority {
         budget.cutoff = budget.cutoff.shortened_to(actor.expires);
         let checks = self.session_checks.clone();
         self.conditional_write_sql(actor.binding, budget.cutoff, move |c| Box::pin(async move {
-            let loaded = crate::session_storage::recheck_for(&checks, c, &actor, crate::session_storage::SessionAccess::ProfileWrite(target)).await?;
+            let loaded = crate::session_storage::recheck_for(&checks, c, &actor, crate::session_storage::SessionAccess::SharedAccount(target)).await?;
             crate::management::authorize(policy.as_ref(), instance, &loaded,
                 ManagementOperation::UpdateLocalProfile, Some(target), c).await?;
             if !account_state_locked(c, target).await?.active() {
