@@ -43,6 +43,8 @@ CREATE TABLE rss_transactional_messaging.outbox (
   partition_head boolean NOT NULL DEFAULT false CHECK (NOT partition_head OR partition_key IS NOT NULL),
   envelope jsonb NOT NULL,
   payload bytea,
+  head_digest bytea NOT NULL CONSTRAINT outbox_head_digest_length CHECK(octet_length(head_digest)=32),
+  source_corrupt boolean NOT NULL DEFAULT false CONSTRAINT outbox_corruption_state CHECK(NOT source_corrupt OR status IN ('dead_letter','resolved')),
   body_digest bytea CHECK(body_digest IS NULL OR octet_length(body_digest)=32),
   authored_evidence bytea CHECK(authored_evidence IS NULL OR octet_length(authored_evidence)=32),
   body_retired boolean NOT NULL DEFAULT false,
@@ -150,7 +152,7 @@ CREATE TABLE rss_transactional_messaging.dr_members (
  message_id text NOT NULL, consumer_group text NOT NULL, contract text,
  fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32), outbox_seq bigint REFERENCES rss_transactional_messaging.outbox(seq),
  status text NOT NULL CHECK(status IN ('pending','publishing','completed','blocked')),
- block_reason text CONSTRAINT dr_member_reason CHECK(block_reason IN ('deadline_expired','permanent_publish_failure')),
+ block_reason text CONSTRAINT dr_member_reason CHECK(block_reason IN ('deadline_expired','permanent_publish_failure','source_corrupt')),
  CONSTRAINT dr_member_block_shape CHECK((status='blocked')=(block_reason IS NOT NULL)),
  lease_token uuid, lease_until timestamptz, retry_after timestamptz NOT NULL DEFAULT clock_timestamp(),
  retry_count integer NOT NULL DEFAULT 0 CHECK(retry_count>=0),
@@ -507,9 +509,9 @@ $f$;
 ALTER FUNCTION rss_transactional_messaging.projection_scope_matches(text,text) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.local_projection_dr_status(p_tenant uuid,p_seq bigint,p_operation uuid)
-RETURNS TABLE(status text,fingerprint bytea) LANGUAGE sql STABLE SECURITY DEFINER
+RETURNS TABLE(status text,fingerprint bytea,block_reason text) LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
- SELECT d.status,d.fingerprint FROM dr_members d JOIN outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq
+ SELECT d.status,d.fingerprint,d.block_reason FROM dr_members d JOIN outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq
  WHERE p_tenant=nullif(current_setting('rss.tenant_id',true),'')::uuid
  AND d.tenant_id=p_tenant AND d.outbox_seq=p_seq AND d.operation_id=p_operation
 $f$;
@@ -583,8 +585,9 @@ BEGIN
   SELECT NOT EXISTS(SELECT FROM outbox o WHERE o.tenant_id=t AND o.domain=domain_name
    AND o.partition_key=partition_name AND o.partition_head) INTO first_in_partition;
  END IF;
- INSERT INTO outbox(tenant_id,message_id,domain,partition_key,partition_seq,partition_head,envelope,payload,fingerprint,body_digest,authored_evidence)
-  VALUES(t,id,domain_name,partition_name,ordinal,first_in_partition,envelope,body,digest,sha256(body),
+ INSERT INTO outbox(tenant_id,message_id,domain,partition_key,partition_seq,partition_head,envelope,payload,fingerprint,head_digest,body_digest,authored_evidence)
+  VALUES(t,id,domain_name,partition_name,ordinal,first_in_partition,envelope,body,digest,
+   sha256(convert_to(jsonb_build_array(t,domain_name,id,partition_name,ordinal)::text,'UTF8')),sha256(body),
    sha256(convert_to('rss-outbox-evidence-v1','UTF8')||convert_to((envelope-ARRAY['trace','tenant_authority'])::text,'UTF8')||digest||sha256(body)))
   ON CONFLICT(tenant_id,message_id) DO NOTHING RETURNING outbox.fingerprint INTO persisted;
  IF FOUND THEN RETURN 'inserted'; END IF;
@@ -778,7 +781,7 @@ $f$;
 ALTER FUNCTION rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.claim_outbox(p_tenant uuid,p_domain text,p_limit integer,p_scan_budget integer,p_ttl_ms bigint)
-RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint)
+RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,dr_digest_matches boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
 DECLARE r record; o outbox; m dr_members; n timestamptz; e bigint:=nullif(current_setting('rss.execution_epoch',true),'')::bigint; l bytea:=decode(current_setting('rss.storage_lineage',true),'hex'); used integer:=0;
  automatic_window integer; progress outbox_scan; frontier outbox_scan; examined integer:=0;
@@ -816,6 +819,10 @@ BEGIN
    AND src.domain=p_domain FOR UPDATE SKIP LOCKED;
   IF NOT FOUND THEN contested:=true; CONTINUE; END IF;
   n:=clock_timestamp();
+  -- The append-time seal covers only relational coordinates, including a null partition.
+  IF o.head_digest IS DISTINCT FROM sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq)::text,'UTF8')) THEN
+   RAISE EXCEPTION 'outbox head identity mismatch' USING ERRCODE='PZ002';
+  END IF;
   IF r.dr_operation IS NULL THEN
    IF NOT (o.status='pending' OR (o.status='publishing' AND (o.lease_until<=n OR o.claim_epoch<>e OR o.claim_lineage IS DISTINCT FROM l))) OR o.retry_after>n OR NOT (o.partition_head OR o.partition_key IS NULL) THEN contested:=true; CONTINUE; END IF;
    IF o.automatic_retry_deadline IS NULL AND automatic_window IS NULL THEN
@@ -826,6 +833,7 @@ BEGIN
   ELSE
    SELECT * INTO m FROM dr_members x WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq FOR UPDATE SKIP LOCKED;
    IF NOT FOUND OR NOT (m.status='pending' OR (m.status='publishing' AND m.lease_until<=n)) OR m.retry_after>n THEN contested:=true; CONTINUE; END IF;
+   IF m.message_id<>o.message_id THEN RAISE EXCEPTION 'DR source identity mismatch' USING ERRCODE='PZ002'; END IF;
    IF o.automatic_retry_deadline IS NULL OR o.automatic_retry_deadline<=n THEN
     UPDATE dr_members x SET status='blocked',block_reason='deadline_expired',lease_token=NULL,lease_until=NULL WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq; CONTINUE;
    END IF;
@@ -836,7 +844,7 @@ BEGIN
   n:=clock_timestamp();
   RETURN QUERY SELECT o.seq,o.tenant_id,o.message_id,o.domain,o.partition_key,o.lease_token,o.lease_until,o.envelope,o.payload,o.fingerprint,r.dr_operation,
    greatest(0,(extract(epoch FROM o.lease_until-n)*1000000)::bigint),
-   greatest(0,(extract(epoch FROM o.automatic_retry_deadline-n)*1000000)::bigint);
+   greatest(0,(extract(epoch FROM o.automatic_retry_deadline-n)*1000000)::bigint),r.dr_operation IS NULL OR m.fingerprint=o.fingerprint;
  END LOOP;
  -- At exact claim capacity a short window can also be exhausted. Look ahead
  -- inside the admitted metadata only; never lock or advance past this header.
@@ -969,7 +977,7 @@ DECLARE n timestamptz; remaining bigint; attempts integer; next_count integer; n
 BEGIN
  SELECT delivery_us INTO remaining FROM outbox_lease(p_tenant,p_seq,p_token,p_lease_us,0,p_dr);
  IF NOT FOUND THEN RETURN 'lost_lease'; END IF;
- IF p_disposition NOT IN ('published','retry','dead_letter') THEN RAISE EXCEPTION 'invalid settlement' USING ERRCODE='22023'; END IF;
+ IF p_disposition IS NULL OR p_disposition NOT IN ('published','retry','dead_letter','source_corrupt') THEN RAISE EXCEPTION 'invalid settlement' USING ERRCODE='22023'; END IF;
  n:=clock_timestamp();
  IF p_disposition='retry' AND (p_dr IS NULL OR remaining>0) THEN
   -- outbox_lease already holds the relevant row locks. Read the pre-settlement count.
@@ -989,12 +997,13 @@ BEGIN
   next_count:=least(attempts::bigint+1,2147483647)::integer;
  END IF;
  IF p_dr IS NULL THEN
-  UPDATE outbox SET recovery_version=recovery_version+CASE WHEN p_disposition='dead_letter' THEN 1 ELSE 0 END,
-   status=CASE WHEN p_disposition='retry' THEN 'pending' ELSE p_disposition END,
+  UPDATE outbox SET recovery_version=recovery_version+CASE WHEN p_disposition IN ('dead_letter','source_corrupt') THEN 1 ELSE 0 END,
+   source_corrupt=p_disposition='source_corrupt',
+   status=CASE p_disposition WHEN 'retry' THEN 'pending' WHEN 'source_corrupt' THEN 'dead_letter' ELSE p_disposition END,
    retry_count=coalesce(next_count,retry_count),retry_after=coalesce(next_retry,retry_after),
    lease_token=NULL,lease_until=NULL WHERE seq=p_seq AND tenant_id=p_tenant;
  ELSE
-  UPDATE dr_members SET block_reason=CASE WHEN p_disposition='published' OR (p_disposition='retry' AND remaining>0) THEN NULL WHEN remaining<=0 THEN 'deadline_expired' ELSE 'permanent_publish_failure' END,
+  UPDATE dr_members SET block_reason=CASE WHEN p_disposition='source_corrupt' THEN 'source_corrupt' WHEN p_disposition='published' OR (p_disposition='retry' AND remaining>0) THEN NULL WHEN remaining<=0 THEN 'deadline_expired' ELSE 'permanent_publish_failure' END,
    status=CASE WHEN p_disposition='published' THEN 'completed' WHEN p_disposition='retry' AND remaining>0 THEN 'pending' ELSE 'blocked' END,
    retry_count=coalesce(next_count,retry_count),retry_after=coalesce(next_retry,retry_after),
    lease_token=NULL,lease_until=NULL WHERE tenant_id=p_tenant AND operation_id=p_dr AND outbox_seq=p_seq;
