@@ -185,9 +185,15 @@ async fn transition(tx: &mut PgTransaction<'_>, request: &Mutation) -> Result<Re
     let Target::Outbox(id) = request.target() else {
         return Err(Error::Invalid.into());
     };
-    let row = sqlx::query("SELECT status,recovery_version FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2 FOR UPDATE")
+    let row = sqlx::query(concat!("SELECT status,recovery_version,source_corrupt,",outbox_head_valid!()," AS head_valid FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND message_id=$2 FOR UPDATE"))
         .bind(request.tenant().to_string()).bind(id.as_str()).fetch_optional(&mut *tx.connection).await?.ok_or(Error::NotFound)?;
     let version = next_version(&row, request)?;
+    if !row.try_get::<bool, _>("head_valid")? {
+        return Err(Error::StorageContract.into());
+    }
+    if row.try_get::<bool, _>("source_corrupt")? && matches!(request.action(), Action::Redrive) {
+        return Err(Error::Conflict.into());
+    }
     if row.try_get::<&str, _>("status")? != "dead_letter" {
         return Err(Error::Conflict.into());
     }

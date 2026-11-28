@@ -130,10 +130,8 @@ impl OutboxWriter<Vec<u8>> for PgOutboxWriter {
 /// Move-only claim with an internally synchronized, renewed persistent deadline.
 pub struct PgOutboxClaim {
     message: PendingMessage<Vec<u8>>,
-    seq: i64,
-    dr_operation: Option<String>,
+    fence: ClaimFence,
     pub(crate) binding: ExecutionBinding,
-    token: String,
     pub(crate) lease_us: Mutex<i64>,
     #[cfg(feature = "recovery")]
     pub(crate) initial_window: Deadline,
@@ -149,17 +147,24 @@ pub(crate) struct SourceWindow {
     pub(crate) remaining: Duration,
     pub(crate) delivery: Duration,
 }
-impl PgOutboxClaim {
+struct ClaimFence {
+    seq: i64,
+    dr_operation: Option<String>,
+    token: String,
+}
+
+impl ClaimFence {
     async fn settle_in(
         &self,
         connection: &mut sqlx::PgConnection,
+        binding: ExecutionBinding,
         lease: i64,
         disposition: &str,
     ) -> Result<String, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,$5,$6::uuid)",
         )
-        .bind(self.binding.tenant().to_string())
+        .bind(binding.tenant().to_string())
         .bind(self.seq)
         .bind(&self.token)
         .bind(lease)
@@ -168,7 +173,9 @@ impl PgOutboxClaim {
         .fetch_one(connection)
         .await
     }
+}
 
+impl PgOutboxClaim {
     pub(crate) async fn lease_in(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -180,11 +187,11 @@ impl PgOutboxClaim {
         }
         let row = sqlx::query("SELECT * FROM rss_transactional_messaging.outbox_lease($1::uuid,$2,$3::uuid,$4,$5,$6::uuid)")
             .bind(self.binding.tenant().to_string())
-            .bind(self.seq)
-            .bind(&self.token)
+            .bind(self.fence.seq)
+            .bind(&self.fence.token)
             .bind(previous)
             .bind(extend_ms)
-            .bind(&self.dr_operation)
+            .bind(&self.fence.dr_operation)
             .fetch_optional(&mut *tx.connection).await?.ok_or_else(PgError::lost)?;
         Ok(SourceWindow {
             lease_us: row.try_get("lease_us")?,
@@ -196,8 +203,8 @@ impl PgOutboxClaim {
     #[cfg(feature = "recovery")]
     pub(crate) fn local_identity(&self) -> LocalSourceIdentity {
         LocalSourceIdentity {
-            seq: self.seq,
-            dr_operation: self.dr_operation.clone(),
+            seq: self.fence.seq,
+            dr_operation: self.fence.dr_operation.clone(),
         }
     }
 }
@@ -417,7 +424,12 @@ impl PgOutboxStore<()> {
                 "dead_letter"
             }
         };
-        settlement_status(&claim.settle_in(tx.connection, *lease, disposition).await?)
+        settlement_status(
+            &claim
+                .fence
+                .settle_in(tx.connection, claim.binding, *lease, disposition)
+                .await?,
+        )
     }
 }
 impl<R> OutboxWriter<Vec<u8>> for PgOutboxStore<R> {
@@ -430,6 +442,124 @@ impl<R> OutboxWriter<Vec<u8>> for PgOutboxStore<R> {
         self.writer.append(tx, message).await
     }
 }
+pub(crate) struct SourceFault {
+    #[cfg(feature = "recovery")]
+    pub(crate) id: MessageId,
+    pub(crate) quarantined: bool,
+}
+
+async fn classify_head(
+    row: &sqlx::postgres::PgRow,
+    binding: ExecutionBinding,
+    domain: &str,
+    connection: &mut sqlx::PgConnection,
+    #[cfg(feature = "recovery")] started: std::time::Instant,
+) -> Result<Result<PgOutboxClaim, SourceFault>, PgError> {
+    // claim_outbox checked the append-time header seal under the source lock.
+    if row.try_get::<&str, _>("tenant_id")? != binding.tenant().to_string()
+        || row.try_get::<&str, _>("domain")? != domain
+    {
+        return Err(PgError::invariant());
+    }
+    let id = MessageId::parse(row.try_get("message_id")?).map_err(|_| PgError::invariant())?;
+    let fence = ClaimFence {
+        seq: row.try_get("seq")?,
+        dr_operation: row.try_get("dr_operation")?,
+        token: row.try_get("token")?,
+    };
+    let lease = row.try_get("lease_us")?;
+    let partition: Option<&str> = row.try_get("partition_key")?;
+    let digest: &[u8] = row.try_get("fingerprint")?;
+    let dr_matches: bool = row.try_get("dr_digest_matches")?;
+    let encoded: &str = row.try_get("envelope")?;
+    let payload: Option<Vec<u8>> = row.try_get("payload")?;
+    let message = payload
+        .and_then(|body| Envelope::decode_body(encoded, body).ok())
+        .map(PendingMessage::new)
+        .filter(|message| {
+            let metadata = message.envelope().metadata();
+            dr_matches
+                && message.message_id() == &id
+                && metadata.tenant_id() == binding.tenant()
+                && metadata.domain().as_str() == domain
+                && message.partition().map(|p| p.key().as_str()) == partition
+                && message.fingerprint().as_bytes().as_slice() == digest
+        });
+    let Some(message) = message else {
+        let status = fence
+            .settle_in(connection, binding, lease, "source_corrupt")
+            .await?;
+        let quarantined = match status.as_str() {
+            "settled" => true,
+            "lost_lease" | "expired" => false,
+            _ => return Err(PgError::invariant()),
+        };
+        return Ok(Err(SourceFault {
+            #[cfg(feature = "recovery")]
+            id,
+            quarantined,
+        }));
+    };
+    Ok(Ok(PgOutboxClaim {
+        #[cfg(feature = "recovery")]
+        initial_window: {
+            let micros = row
+                .try_get::<i64, _>("remaining_us")?
+                .min(row.try_get("delivery_us")?);
+            let micros = u64::try_from(micros).map_err(|_| PgError::invariant())?;
+            Deadline::at(
+                started
+                    .checked_add(Duration::from_micros(micros))
+                    .ok_or_else(PgError::invariant)?,
+            )
+        },
+        message,
+        binding,
+        fence,
+        lease_us: Mutex::new(lease),
+    }))
+}
+
+impl<R> PgOutboxStore<R> {
+    pub(crate) async fn claim_heads(
+        &self,
+        binding: ExecutionBinding,
+        limit: NonZeroUsize,
+        deadline: OperationDeadline,
+    ) -> Result<OutboxClaimBatch<Result<PgOutboxClaim, SourceFault>>, PgError> {
+        let cutoff = Deadline::from_timeout(&self.writer.runtime.timer, deadline.timeout())
+            .map_err(|_| PgError::invariant())?;
+        let count = i32::try_from(limit.get()).map_err(|_| PgError::invariant())?;
+        let scan = PgOutboxScanBudget::for_claim(self.scan_budget, count);
+        let ttl = self.lease_ms;
+        let tenant = binding.tenant();
+        let domain = self.writer.domain.as_str().to_owned();
+        #[cfg(feature = "recovery")]
+        let started = self.writer.runtime.timer.now();
+        let (batch, progress) = self.writer.runtime.relay(binding, cutoff, move |connection| Box::pin(async move {
+                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, dr_digest_matches FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
+                    .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
+                use rss_transactional_messaging::outbox::OutboxScanProgress;
+                let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")
+                    .fetch_one(&mut *connection).await?;
+                let progress = match action.as_str() {
+                    "continue" => OutboxScanProgress::Continue,
+                    "retry_later" => OutboxScanProgress::RetryLater,
+                    "complete" => OutboxScanProgress::Complete,
+                    _ => return Err(PgError::invariant()),
+                };
+                let mut claims = Vec::with_capacity(rows.len());
+                for row in rows {
+                    claims.push(classify_head(&row, binding, &domain, connection,
+                        #[cfg(feature = "recovery")] started).await?);
+                }
+                Ok((claims, progress))
+        })).await?;
+        OutboxClaimBatch::try_from_provider(batch, limit, progress)
+            .map_err(|e| PgError::classified(MessagingErrorKind::Invariant, e))
+    }
+}
+
 impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
     fn delivery_budget(&self) -> DeliveryBudget {
         self.budget
@@ -442,51 +572,29 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
         limit: NonZeroUsize,
         deadline: OperationDeadline,
     ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-        let cutoff = Deadline::from_timeout(&self.writer.runtime.timer, deadline.timeout())
-            .map_err(|_| PgError::invariant().port())?;
-        let count = i32::try_from(limit.get()).map_err(|_| PgError::invariant().port())?;
-        let scan = PgOutboxScanBudget::for_claim(self.scan_budget, count);
-        let ttl = self.lease_ms;
-        let tenant = binding.tenant();
-        let domain = self.writer.domain.as_str().to_owned();
-        #[cfg(feature = "recovery")]
-        let started = self.writer.runtime.timer.now();
-        let (batch, progress) = self.writer.runtime.relay(binding, cutoff, move |connection| Box::pin(async move {
-                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
-                    .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
-                use rss_transactional_messaging::outbox::OutboxScanProgress;
-                let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")
-                    .fetch_one(&mut *connection).await?;
-                let progress = match action.as_str() {
-                    "continue" => OutboxScanProgress::Continue,
-                    "retry_later" => OutboxScanProgress::RetryLater,
-                    "complete" => OutboxScanProgress::Complete,
-                    _ => return Err(PgError::invariant()),
-                };
-                let claims = rows.into_iter().map(|row| {
-                    let message = PendingMessage::new(Envelope::decode(&row)?);
-                    if message.fingerprint() != fingerprint(row.try_get("fingerprint")?)? { return Err(PgError::invariant()); }
-                    let envelope = message.envelope();
-                    if row.try_get::<String,_>("tenant_id")? != envelope.metadata().tenant_id().to_string()
-                        || tenant != envelope.metadata().tenant_id()
-                        || row.try_get::<String,_>("message_id")? != envelope.id().as_str()
-                        || row.try_get::<String,_>("domain")? != envelope.metadata().domain().as_str()
-                        || envelope.metadata().domain().as_str() != domain
-                        || row.try_get::<Option<String>,_>("partition_key")?.as_deref() != message.partition().map(|p| p.key().as_str()) {
-                        return Err(PgError::invariant());
-                    }
-                    Ok(PgOutboxClaim {
-                        #[cfg(feature = "recovery")]
-                        initial_window: {
-                            let window = row.try_get::<i64,_>("remaining_us")?.min(row.try_get("delivery_us")?);
-                            let micros = u64::try_from(window).map_err(|_| PgError::invariant())?;
-                            Deadline::at(started.checked_add(Duration::from_micros(micros)).ok_or_else(PgError::invariant)?)
+        let batch = self
+            .claim_heads(binding, limit, deadline)
+            .await
+            .map_err(PgError::port)?;
+        let progress = batch.scan_progress();
+        let claims = batch
+            .into_iter()
+            .filter_map(|item| match item {
+                Ok(claim) => Some(claim),
+                Err(fault) => {
+                    tracing::warn!(
+                        reason = if fault.quarantined {
+                            "source_corrupt"
+                        } else {
+                            "ownership_lost"
                         },
-                        message, binding, dr_operation:row.try_get("dr_operation")?, seq: row.try_get("seq")?, token: row.try_get("token")?, lease_us: Mutex::new(row.try_get("lease_us")?) })
-                }).collect::<Result<Vec<_>, PgError>>()?;
-                Ok((claims, progress))
-        })).await.map_err(PgError::port)?;
-        OutboxClaimBatch::try_from_provider(batch, limit, progress)
+                        "outbox source unavailable before publication"
+                    );
+                    None
+                }
+            })
+            .collect();
+        OutboxClaimBatch::try_from_provider(claims, limit, progress)
             .map_err(|e| MessagingError::new(MessagingErrorKind::Invariant, e))
     }
     async fn extend(
@@ -532,7 +640,10 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
                     None,
                     |(claim, allocator_busy), tx| {
                         Box::pin(async move {
-                            let result = claim.settle_in(tx.connection, lease, disposition).await;
+                            let result = claim
+                                .fence
+                                .settle_in(tx.connection, claim.binding, lease, disposition)
+                                .await;
                             if let Err(sqlx::Error::Database(error)) = &result {
                                 **allocator_busy = error.code().as_deref() == Some("55P03")
                                     && error.constraint() == Some("outbox_head_allocator");

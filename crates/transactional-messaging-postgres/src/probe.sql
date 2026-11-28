@@ -56,7 +56,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
  ('outbox', 'outbox_tenant_id_message_id_key', 'UNIQUE (tenant_id, message_id)')
 ), expected_defaults(relation, name, expression) AS (VALUES
  ('outbox_partitions','last_sequence','0'), ('outbox_partitions','declared','true'), ('outbox','recovery_version','1'), ('inbox','receive_count','1'), ('outbox','status', $$'pending'::text$$),
- ('outbox','retry_count','0'), ('outbox','retry_after','clock_timestamp()')
+ ('outbox','source_corrupt','false'), ('outbox','retry_count','0'), ('outbox','retry_after','clock_timestamp()')
 ), head_indexes(name,keys,predicate,unique_head) AS (VALUES
  ('outbox_unfinished_partition',ARRAY['tenant_id','domain','partition_key','partition_seq'],'((partition_key IS NOT NULL) AND (status <> ALL (ARRAY[''published''::text, ''resolved''::text])))',false),
  ('outbox_one_head',ARRAY['tenant_id','domain','partition_key'],'partition_head',true),

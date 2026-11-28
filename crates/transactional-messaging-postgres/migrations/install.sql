@@ -979,6 +979,20 @@ BEGIN
  IF NOT FOUND THEN RETURN 'lost_lease'; END IF;
  IF p_disposition IS NULL OR p_disposition NOT IN ('published','retry','dead_letter','source_corrupt') THEN RAISE EXCEPTION 'invalid settlement' USING ERRCODE='22023'; END IF;
  n:=clock_timestamp();
+ IF p_disposition='source_corrupt' THEN
+  -- Lease verification already locked the source and any DR member. A caller cannot
+  -- turn an intact, redrivable source into a non-redrivable dead letter.
+  IF NOT EXISTS(SELECT FROM outbox o WHERE o.seq=p_seq AND o.tenant_id=p_tenant
+   AND o.head_digest=sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq)::text,'UTF8'))
+   AND (o.payload IS NULL OR o.body_digest IS DISTINCT FROM sha256(o.payload)
+    OR CASE WHEN jsonb_typeof(o.envelope)<>'object' THEN true ELSE
+       o.authored_evidence IS DISTINCT FROM sha256(convert_to('rss-outbox-evidence-v1','UTF8')||convert_to((o.envelope-ARRAY['trace','tenant_authority'])::text,'UTF8')||o.fingerprint||o.body_digest) END
+    OR jsonb_typeof(o.envelope->'trace') NOT IN ('string','null')
+    OR jsonb_typeof(o.envelope->'tenant_authority') NOT IN ('string','null')
+    OR EXISTS(SELECT FROM dr_members m WHERE m.tenant_id=p_tenant AND m.operation_id=p_dr AND m.outbox_seq=o.seq AND m.fingerprint<>o.fingerprint))) THEN
+   RAISE EXCEPTION 'source corruption not established' USING ERRCODE='PZ002';
+  END IF;
+ END IF;
  IF p_disposition='retry' AND (p_dr IS NULL OR remaining>0) THEN
   -- outbox_lease already holds the relevant row locks. Read the pre-settlement count.
   IF p_dr IS NULL THEN
