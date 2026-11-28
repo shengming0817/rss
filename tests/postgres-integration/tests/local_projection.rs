@@ -427,6 +427,7 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
         Box::pin(success_and_duplicate(f)).await?;
         Box::pin(mismatched_execution_preserves_valid_source(f)).await?;
         Box::pin(ingress_rejection(f)).await?;
+        Box::pin(batch::corrupt_heads(f)).await?;
         Box::pin(rejected_and_failed(f)).await?;
         Box::pin(redrive_unknown(f)).await?;
         Box::pin(unknown_commit(f)).await?;
@@ -613,7 +614,22 @@ async fn redrive_unknown(f: &Fixture) -> anyhow::Result<()> {
         p.resolve(&pending, deadline()).await.is_err(),
         "contradictory terminal facts remain an integrity error"
     );
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='dead_letter' WHERE message_id='atomic-rejected'").execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',envelope='{}',retry_after=clock_timestamp() WHERE message_id='atomic-rejected'").execute(&f.owner).await?;
+    let corrupt = only(
+        collect_batch(p.project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        ))
+        .await?,
+    )?;
+    assert!(matches!(corrupt, PgProjectionOutcome::SourceCorrupt));
+    assert!(
+        p.resolve(&pending, deadline()).await?.is_none(),
+        "source quarantine cannot complete a historical rejection"
+    );
     Ok(())
 }
 #[allow(
@@ -1258,6 +1274,24 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     .fetch_one(&f.owner)
     .await?;
     assert_eq!(state, "blocked");
+    // Reopen this exact fixture member with its historical Inbox rejection, then damage the source.
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET status='pending',block_reason=NULL WHERE message_id='dr-rejected'").execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='dr-rejected'").execute(&f.owner).await?;
+    let item = only(
+        collect_batch(p.project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        ))
+        .await?,
+    )?;
+    assert!(matches!(item, PgProjectionOutcome::SourceCorrupt));
+    let reason: String = sqlx::query_scalar("SELECT block_reason FROM rss_transactional_messaging.dr_members WHERE message_id='dr-rejected' AND status='blocked'").fetch_one(&f.owner).await?;
+    assert_eq!(reason, "source_corrupt");
+    assert_eq!(f.state("dr-rejected").await?.3, "published");
+    assert!(p.resolve(&pending, deadline()).await?.is_none());
     Ok(())
 }
 

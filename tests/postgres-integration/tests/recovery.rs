@@ -327,6 +327,7 @@ async fn run() -> anyhow::Result<()> {
     outbox_scenarios(runtime.clone(), store.clone(), &owner)
         .await
         .context("outbox scenarios")?;
+    Box::pin(corrupt_outbox(&runtime, &store, &owner)).await?;
     capture_failures(runtime.clone(), &owner).await?;
     replay_conflicts(runtime.clone(), store.clone(), &owner).await?;
     sqlx::raw_sql("CREATE ROLE body_operator LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; GRANT USAGE ON SCHEMA rss_transactional_messaging TO body_operator; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),rss_transactional_messaging.reclaim_published_bodies(bigint,bigint,integer,bigint) TO body_operator;").execute(&owner).await?;
@@ -841,6 +842,106 @@ async fn outbox_scenarios(
             .len(),
         1
     );
+    Ok(())
+}
+
+async fn corrupt_outbox(
+    runtime: &Arc<PgRuntime>,
+    operator: &PgRecoveryStore<Key>,
+    owner: &sqlx::PgPool,
+) -> anyhow::Result<()> {
+    let domain = MessagingDomain::parse("inspect-corrupt")?;
+    let outbox = PgOutboxStore::<()>::new(
+        runtime.clone(),
+        domain.clone(),
+        DeliveryBudget::new(
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )?,
+    )?;
+    let binding = crate::execution(tenant(), 1);
+    for id in ["inspect-bad", "inspect-neighbor"] {
+        let template = message(id);
+        let m = template.metadata();
+        let envelope = MessageEnvelope::new(
+            template.id().clone(),
+            MessageMetadata::new(
+                AuthoredMessageMetadata::new(
+                    tenant(),
+                    m.occurred_at(),
+                    domain.clone(),
+                    m.route().clone(),
+                    m.contract().clone(),
+                ),
+                MessageMetadataExtensions::default(),
+            ),
+            vec![1],
+        );
+        sqlx::query("SELECT rss_transactional_messaging.append_outbox($1,$2)")
+            .bind(envelope.canonical_bytes())
+            .bind(serde_json::json!({"trace":null,"tenant_authority":null}))
+            .execute(owner)
+            .await?;
+    }
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='inspect-bad'").execute(owner).await?;
+    let claims = outbox
+        .claim_partition_heads(
+            binding,
+            std::num::NonZeroUsize::try_from(2usize)?,
+            deadline(),
+        )
+        .await?;
+    assert_eq!(claims.len(), 1);
+    for claim in claims {
+        outbox
+            .settle(claim, OutboxSettlement::DeadLetter, deadline())
+            .await?;
+    }
+    let rows = page(operator, Query::list(tenant(), Source::Outbox, 32, None)?).await?;
+    assert!(rows.entries.iter().any(
+        |e| e.message.as_str() == "inspect-neighbor" && matches!(e.details, Details::Outbox(_))
+    ));
+    let bad = rows
+        .entries
+        .into_iter()
+        .find(|e| e.message.as_str() == "inspect-bad")
+        .context("isolated header missing")?;
+    assert!(
+        matches!(bad.details,Details::CorruptOutbox{domain: ref d,partition:None,eligibility:Eligibility::WithinWindow,..} if *d==domain)
+    );
+    let retry = request(bad.target.clone(), bad.version, Action::Redrive).await?;
+    assert_eq!(
+        failure(operator.mutate(binding, &retry, deadline()).await),
+        Some(Error::Conflict)
+    );
+    let resolve = request(
+        bad.target.clone(),
+        bad.version,
+        Action::Resolve(Resolution::AcceptedGap),
+    )
+    .await?;
+    assert_eq!(
+        failure(operator.mutate(binding, &resolve, deadline()).await),
+        Some(Error::NotExpired)
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second' WHERE message_id='inspect-bad'").execute(owner).await?;
+    assert_eq!(
+        committed(operator.mutate(binding, &resolve, deadline()).await)?.outcome,
+        Outcome::Resolved
+    );
+    let rows = page(operator, Query::inspect(tenant(), bad.target)).await?;
+    assert!(matches!(
+        rows.entries.as_slice(),
+        [Entry {
+            details: Details::CorruptOutbox {
+                eligibility: Eligibility::Resolved,
+                ..
+            },
+            ..
+        }]
+    ));
     Ok(())
 }
 

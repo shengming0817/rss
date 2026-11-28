@@ -38,7 +38,7 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
     ] {
         let id = format!("real-relay-{case}");
         let tenant = crate::fixture_tenant();
-        let store = seed(runtime.clone(), &id, tenant, budget).await?;
+        let store = seed(runtime.clone(), &id, &id, tenant, budget).await?;
         if let Some(seconds) = window {
             sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()+$2*interval '1 second' WHERE message_id=$1")
                 .bind(&id).bind(seconds).execute(owner).await?;
@@ -67,18 +67,54 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         .await?;
         assert_eq!(actual, expected);
     }
+    let tenant = crate::fixture_tenant();
+    let store = seed(
+        runtime.clone(),
+        "broker-healthy",
+        "broker-mixed",
+        tenant,
+        budget,
+    )
+    .await?;
+    seed(
+        runtime.clone(),
+        "broker-corrupt",
+        "broker-mixed",
+        tenant,
+        budget,
+    )
+    .await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='broker-corrupt'").execute(owner).await?;
+    let publisher = MemoryPublisher::new([PublishOutcome::Confirmed(())]);
+    let report = relay_once(
+        crate::execution(crate::fixture_tenant(), 1),
+        &*store,
+        &publisher,
+        &Timer::new(),
+        &Emitter,
+        std::num::NonZeroUsize::try_from(2usize)?,
+    )
+    .await?;
+    assert_eq!(report.published(), 1);
+    assert_eq!(
+        publisher.message_ids(),
+        [MessageId::parse("broker-healthy")?]
+    );
+    let isolated: bool=sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-corrupt'").fetch_one(owner).await?;
+    assert!(isolated);
     fencing::run(runtime, owner, budget).await
 }
 
 async fn seed(
     runtime: Arc<PgRuntime>,
     id: &str,
+    domain: &str,
     tenant: rss_request_context::TenantId,
     budget: DeliveryBudget,
 ) -> anyhow::Result<Arc<PgOutboxStore<()>>> {
     let template = message(id);
     let m = template.metadata();
-    let domain = MessagingDomain::parse(id)?;
+    let domain = MessagingDomain::parse(domain)?;
     let envelope = MessageEnvelope::new(
         template.id().clone(),
         MessageMetadata::new(
