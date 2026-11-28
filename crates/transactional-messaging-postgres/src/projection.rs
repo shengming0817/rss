@@ -541,10 +541,12 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         }
         crate::transaction::settled(self.runtime.local_tx_with_context(pending.binding, deadline, pending,
             |pending, tx| Box::pin(async move {
-                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.block_reason FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id) LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,$4::uuid) d ON true WHERE o.seq=$5 AND i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group=$3")
+                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,o.projected_group,d.projected_group AS dr_group,d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.block_reason FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id) LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,$4::uuid) d ON true WHERE o.seq=$5 AND i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group=$3")
                     .bind(pending.identity.tenant_id().to_string()).bind(pending.identity.message_id().as_str()).bind(pending.identity.group().as_str()).bind(&pending.source.dr_operation).bind(pending.source.seq)
                     .fetch_optional(&mut *tx.connection).await?;
                 let Some(row) = row else { return Ok(None); };
+                let group_column = if pending.source.dr_operation.is_some() { "dr_group" } else { "projected_group" };
+                if row.try_get::<Option<&str>,_>(group_column)? != Some(pending.identity.group().as_str()) { return Ok(None); }
                 if row.try_get::<bool,_>("source_corrupt")? || row.try_get::<Option<&str>,_>("block_reason")? == Some("source_corrupt") {
                     return Ok(None);
                 }

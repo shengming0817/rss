@@ -104,6 +104,57 @@ async fn invalid_facts(owner: &sqlx::PgPool, store: &PgDrStore) -> anyhow::Resul
     assert_eq!(epoch, 3);
     Ok(())
 }
+async fn mixed_source_plan(owner: &sqlx::PgPool) -> anyhow::Result<AuthorizedPlan> {
+    use rss_transactional_messaging::message::*;
+    let template = message("dr-corrupt-peer");
+    let m = template.metadata();
+    let peer = MessageEnvelope::new(
+        template.id().clone(),
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                tenant(),
+                m.occurred_at(),
+                m.domain().clone(),
+                m.route().clone(),
+                m.contract().clone(),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        vec![7],
+    );
+    let mut tx = owner.begin().await?;
+    sqlx::query("SELECT set_config('rss.execution_epoch','5',true)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT rss_transactional_messaging.append_outbox($1,$2)")
+        .bind(peer.canonical_bytes())
+        .bind(serde_json::json!({"trace":null,"tenant_authority":null}))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published',automatic_retry_deadline=clock_timestamp()+interval '1 day' WHERE message_id='dr-corrupt-peer'").execute(&mut *tx).await?;
+    tx.commit().await?;
+    let members = [peer, message("published")]
+        .into_iter()
+        .map(|source| {
+            Ok(Member::Outbox {
+                message: source.id().clone(),
+                fingerprint: MessageFingerprint::of(&source),
+                version: Version::new(1)?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let plan = Plan::new(
+        tenant(),
+        OperationId::new(),
+        binding(5)?.storage(),
+        Epoch::new(5)?,
+        RestoreEvidence::new([3; 32], [4; 32])?,
+        members,
+    )?;
+    let clock = Timer::new();
+    Ok(authorize_dr(&Allow, plan, &clock, clock.cutoff()).await?)
+}
+
 async fn retry_at_original_deadline(
     owner: &sqlx::PgPool,
     outbox: &PgOutboxStore<()>,
@@ -267,8 +318,9 @@ pub async fn run(
         "blocked current DR retains body after original deadline"
     );
     fixture_sql(owner,5,"UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=(SELECT automatic_retry_deadline FROM public.dr_original) WHERE message_id='published'").await?;
-    let completed = plan("published", 5, OperationId::new()).await?;
+    let completed = mixed_source_plan(owner).await?;
     committed(store5.apply(&completed, deadline()).await)?;
+    fixture_sql(owner,6,"UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='dr-corrupt-peer'").await?;
     let outbox6 = &outbox4;
     let claim = outbox6
         .claim_partition_heads(binding(6)?, two, deadline())
@@ -281,8 +333,13 @@ pub async fn run(
         .await?;
     assert_eq!(
         status(&store5, &completed).await?,
-        vec![MemberStatus::Completed]
+        vec![
+            MemberStatus::Blocked(BlockReason::SourceCorrupt),
+            MemberStatus::Completed
+        ]
     );
+    let published:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox WHERE message_id IN ('dr-corrupt-peer','published') AND status='published'").fetch_one(owner).await?;
+    assert_eq!(published, 2);
     let successor = outbox6
         .claim_partition_heads(binding(6)?, two, deadline())
         .await?;

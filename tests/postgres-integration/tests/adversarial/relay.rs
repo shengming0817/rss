@@ -167,7 +167,7 @@ async fn replace_sources(
     Ok(())
 }
 
-async fn seed(
+pub(super) async fn seed(
     runtime: Arc<PgRuntime>,
     id: &str,
     domain: &str,

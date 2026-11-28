@@ -43,6 +43,7 @@ CREATE TABLE rss_transactional_messaging.outbox (
   partition_head boolean NOT NULL DEFAULT false CHECK (NOT partition_head OR partition_key IS NOT NULL),
   envelope jsonb NOT NULL,
   payload bytea,
+  projected_group text,
   head_digest bytea NOT NULL CONSTRAINT outbox_head_digest_length CHECK(octet_length(head_digest)=32),
   source_corrupt boolean NOT NULL DEFAULT false CONSTRAINT outbox_corruption_state CHECK(NOT source_corrupt OR status IN ('dead_letter','resolved')),
   body_digest bytea CHECK(body_digest IS NULL OR octet_length(body_digest)=32),
@@ -152,6 +153,7 @@ CREATE TABLE rss_transactional_messaging.dr_members (
  message_id text NOT NULL, consumer_group text NOT NULL, contract text,
  fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32), outbox_seq bigint REFERENCES rss_transactional_messaging.outbox(seq),
  status text NOT NULL CHECK(status IN ('pending','publishing','completed','blocked')),
+ projected_group text,
  block_reason text CONSTRAINT dr_member_reason CHECK(block_reason IN ('deadline_expired','permanent_publish_failure','source_corrupt')),
  CONSTRAINT dr_member_block_shape CHECK((status='blocked')=(block_reason IS NOT NULL)),
  lease_token uuid, lease_until timestamptz, retry_after timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -509,9 +511,9 @@ $f$;
 ALTER FUNCTION rss_transactional_messaging.projection_scope_matches(text,text) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.local_projection_dr_status(p_tenant uuid,p_seq bigint,p_operation uuid)
-RETURNS TABLE(status text,fingerprint bytea,block_reason text) LANGUAGE sql STABLE SECURITY DEFINER
+RETURNS TABLE(status text,fingerprint bytea,block_reason text,projected_group text) LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
- SELECT d.status,d.fingerprint,d.block_reason FROM dr_members d JOIN outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq
+ SELECT d.status,d.fingerprint,d.block_reason,d.projected_group FROM dr_members d JOIN outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq
  WHERE p_tenant=nullif(current_setting('rss.tenant_id',true),'')::uuid
  AND d.tenant_id=p_tenant AND d.outbox_seq=p_seq AND d.operation_id=p_operation
 $f$;
@@ -795,10 +797,10 @@ $f$;
 ALTER FUNCTION rss_transactional_messaging.outbox_source_intact(rss_transactional_messaging.outbox) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.claim_outbox(p_tenant uuid,p_domain text,p_limit integer,p_scan_budget integer,p_ttl_ms bigint)
-RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,source_intact boolean)
+RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,source_status text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
 DECLARE r record; o outbox; m dr_members; n timestamptz; e bigint:=nullif(current_setting('rss.execution_epoch',true),'')::bigint; l bytea:=decode(current_setting('rss.storage_lineage',true),'hex'); used integer:=0;
- automatic_window integer; progress outbox_scan; frontier outbox_scan; examined integer:=0;
+ source_result text; automatic_window integer; progress outbox_scan; frontier outbox_scan; examined integer:=0;
  owns_progress boolean; had_cursor boolean; resumed boolean; exhausted boolean:=false; contested boolean:=false; historical_due boolean:=false; action text:='complete';
  candidates NO SCROLL CURSOR FOR
   SELECT * FROM outbox_claim_window(p_tenant,p_domain,progress.eligible_at,progress.source_seq,progress.lane,progress.through_at,p_scan_budget) ORDER BY source_seq,lane;
@@ -843,23 +845,30 @@ BEGIN
     automatic_window:=(lock_outbox_policy()).automatic_window_seconds;
     n:=clock_timestamp();
    END IF;
-   UPDATE outbox src SET status='publishing',lease_token=gen_random_uuid(),lease_until=n+(p_ttl_ms::text || ' milliseconds')::interval,automatic_retry_deadline=COALESCE(src.automatic_retry_deadline,n+automatic_window*interval '1 second') WHERE src.seq=o.seq RETURNING * INTO o;
+   UPDATE outbox src SET status='publishing',projected_group=NULL,lease_token=gen_random_uuid(),lease_until=n+(p_ttl_ms::text || ' milliseconds')::interval,automatic_retry_deadline=COALESCE(src.automatic_retry_deadline,n+automatic_window*interval '1 second') WHERE src.seq=o.seq RETURNING * INTO o;
   ELSE
    SELECT * INTO m FROM dr_members x WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq FOR UPDATE SKIP LOCKED;
    IF NOT FOUND OR NOT (m.status='pending' OR (m.status='publishing' AND m.lease_until<=n)) OR m.retry_after>n THEN contested:=true; CONTINUE; END IF;
    IF m.message_id<>o.message_id THEN RAISE EXCEPTION 'DR source identity mismatch' USING ERRCODE='PZ005'; END IF;
    IF o.automatic_retry_deadline IS NULL OR o.automatic_retry_deadline<=n THEN
-    UPDATE dr_members x SET status='blocked',block_reason='deadline_expired',lease_token=NULL,lease_until=NULL WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq; CONTINUE;
+    UPDATE dr_members x SET status='blocked',block_reason='deadline_expired',projected_group=NULL,lease_token=NULL,lease_until=NULL WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq; CONTINUE;
    END IF;
-   UPDATE dr_members x SET status='publishing',lease_token=gen_random_uuid(),lease_until=n+(p_ttl_ms::text || ' milliseconds')::interval WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq RETURNING * INTO m;
+   UPDATE dr_members x SET status='publishing',projected_group=NULL,lease_token=gen_random_uuid(),lease_until=n+(p_ttl_ms::text || ' milliseconds')::interval WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq RETURNING * INTO m;
    o.lease_token:=m.lease_token; o.lease_until:=m.lease_until;
   END IF;
   used:=used+1;
+  source_result:='ready';
+  IF NOT outbox_source_intact(o) OR (r.dr_operation IS NOT NULL AND m.fingerprint<>o.fingerprint) THEN
+   source_result:=settle_outbox(p_tenant,o.seq,o.lease_token,(extract(epoch FROM o.lease_until)*1000000)::bigint,'source_corrupt',r.dr_operation);
+   -- The source is already locked and local settlement completed in this statement.
+   -- Return only coordinates for an unavailable head.
+   o.envelope:=NULL; o.payload:=NULL; o.fingerprint:=NULL;
+  END IF;
   n:=clock_timestamp();
   RETURN QUERY SELECT o.seq,o.tenant_id,o.message_id,o.domain,o.partition_key,o.lease_token,o.lease_until,o.envelope,o.payload,o.fingerprint,r.dr_operation,
    greatest(0,(extract(epoch FROM o.lease_until-n)*1000000)::bigint),
    greatest(0,(extract(epoch FROM o.automatic_retry_deadline-n)*1000000)::bigint),
-   outbox_source_intact(o) AND (r.dr_operation IS NULL OR m.fingerprint=o.fingerprint);
+   source_result;
  END LOOP;
  -- At exact claim capacity a short window can also be exhausted. Look ahead
  -- inside the admitted metadata only; never lock or advance past this header.
@@ -988,10 +997,22 @@ ALTER FUNCTION rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,
 
 CREATE FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid,p_seq bigint,p_token uuid,p_lease_us bigint,p_disposition text,p_dr uuid)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
-DECLARE n timestamptz; remaining bigint; attempts integer; next_count integer; next_retry timestamptz; original_deadline timestamptz;
+DECLARE n timestamptz; remaining bigint; attempts integer; next_count integer; next_retry timestamptz; original_deadline timestamptz; local_group text;
 BEGIN
  SELECT delivery_us INTO remaining FROM outbox_lease(p_tenant,p_seq,p_token,p_lease_us,0,p_dr);
  IF NOT FOUND THEN RETURN 'lost_lease'; END IF;
+ IF p_disposition IN ('local_succeeded','local_rejected') THEN
+  -- Only a bound local worker with the matching terminal Inbox fact can issue
+  -- evidence for this source generation. Scheduler and broker settlements clear it.
+  SELECT s.consumer_group INTO local_group FROM outbox o
+   JOIN consumer_scope s ON s.domain=o.domain AND s.login_role=session_user
+   JOIN inbox i ON i.tenant_id=o.tenant_id AND i.message_id=o.message_id AND i.consumer_group=s.consumer_group
+   WHERE o.seq=p_seq AND o.tenant_id=p_tenant AND i.fingerprint=o.fingerprint
+    AND CASE p_disposition WHEN 'local_succeeded' THEN i.disposition='succeeded'
+        ELSE i.disposition IN ('rejected_permanent','rejected_invariant') END;
+  IF NOT FOUND THEN RAISE EXCEPTION 'local projection receipt mismatch' USING ERRCODE='PZ005'; END IF;
+  p_disposition:=CASE p_disposition WHEN 'local_succeeded' THEN 'published' ELSE 'dead_letter' END;
+ END IF;
  IF p_disposition IS NULL OR p_disposition NOT IN ('published','retry','dead_letter','source_corrupt') THEN RAISE EXCEPTION 'invalid settlement' USING ERRCODE='22023'; END IF;
  n:=clock_timestamp();
  IF p_disposition='source_corrupt' THEN
@@ -1023,12 +1044,12 @@ BEGIN
  END IF;
  IF p_dr IS NULL THEN
   UPDATE outbox SET recovery_version=recovery_version+CASE WHEN p_disposition IN ('dead_letter','source_corrupt') THEN 1 ELSE 0 END,
-   source_corrupt=p_disposition='source_corrupt',
+   projected_group=local_group,source_corrupt=p_disposition='source_corrupt',
    status=CASE p_disposition WHEN 'retry' THEN 'pending' WHEN 'source_corrupt' THEN 'dead_letter' ELSE p_disposition END,
    retry_count=coalesce(next_count,retry_count),retry_after=coalesce(next_retry,retry_after),
    lease_token=NULL,lease_until=NULL WHERE seq=p_seq AND tenant_id=p_tenant;
  ELSE
-  UPDATE dr_members SET block_reason=CASE WHEN p_disposition='source_corrupt' THEN 'source_corrupt' WHEN p_disposition='published' OR (p_disposition='retry' AND remaining>0) THEN NULL WHEN remaining<=0 THEN 'deadline_expired' ELSE 'permanent_publish_failure' END,
+  UPDATE dr_members SET projected_group=local_group,block_reason=CASE WHEN p_disposition='source_corrupt' THEN 'source_corrupt' WHEN p_disposition='published' OR (p_disposition='retry' AND remaining>0) THEN NULL WHEN remaining<=0 THEN 'deadline_expired' ELSE 'permanent_publish_failure' END,
    status=CASE WHEN p_disposition='published' THEN 'completed' WHEN p_disposition='retry' AND remaining>0 THEN 'pending' ELSE 'blocked' END,
    retry_count=coalesce(next_count,retry_count),retry_after=coalesce(next_retry,retry_after),
    lease_token=NULL,lease_until=NULL WHERE tenant_id=p_tenant AND operation_id=p_dr AND outbox_seq=p_seq;

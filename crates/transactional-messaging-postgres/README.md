@@ -535,7 +535,10 @@ body. With an intact header, corrupt content settles under its original lease as
 letter (or blocks just the DR member). The local stream emits `SourceCorrupt` with the original
 ID before ingress. Broker relay exposes only verified messages to the publisher. Recovery exposes
 the sealed header, forbids redrive and permits authorized resolution after the original deadline.
-A broken header seal fails the claim transaction. A source quarantine never proves an effect receipt.
+A broken header seal fails the claim transaction. The claimed generation records the bound
+consumer group only at local settlement with a matching terminal Inbox fact. Recovery requires
+that evidence on the ordinary source or exact DR member. Broker settlement, quarantine and
+automatic expiry cannot prove a local effect receipt.
 Each admitted event runs concurrently in its own transaction. The claim deadline covers capacity
 waiting and acquisition; each event starts its own execution budget, shared by all of its substeps.
 The batch returns an identity-bearing result per event and never fails fast after claiming. Empty

@@ -886,6 +886,7 @@ async fn renewal_and_expiry(f: &Fixture) -> anyhow::Result<()> {
 )]
 async fn scoped_permissions(f: &Fixture) -> anyhow::Result<()> {
     direct_scope_predicate(f).await?;
+    drifted_dr_output(f).await?;
     f.append("foreign-domain", "other").await?;
     let foreign: (i64,String,i64) = sqlx::query_as("SELECT seq,lease_token::text,(extract(epoch FROM lease_until)*1000000)::bigint FROM rss_transactional_messaging.claim_outbox($1::uuid,'other',1,64,5000)")
         .bind(tenant().to_string()).fetch_one(&f.owner).await?;
@@ -1274,6 +1275,37 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     .fetch_one(&f.owner)
     .await?;
     assert_eq!(state, "blocked");
+    // A new attempt sees the historical Inbox rejection but loses its settlement ACK.
+    // The next scan expires that member without performing local settlement.
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET status='pending',block_reason=NULL WHERE message_id='dr-rejected'").execute(&f.owner).await?;
+    p.inject_next_projection_fault(PgTransactionFault::CommitPending, std::future::ready(()))?;
+    let pending = uncertain_projection(only(
+        collect_batch(p.project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        ))
+        .await?,
+    )?)?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second' WHERE message_id='dr-rejected'").execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=retry_after WHERE message_id='dr-rejected' AND status='publishing'").execute(&f.owner).await?;
+    assert!(
+        collect_batch(p.project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5)
+        ))
+        .await?
+        .is_empty()
+    );
+    let expired: bool=sqlx::query_scalar("SELECT status='blocked' AND block_reason='deadline_expired' FROM rss_transactional_messaging.dr_members WHERE message_id='dr-rejected'").fetch_one(&f.owner).await?;
+    assert!(expired);
+    assert!(p.resolve(&pending, deadline()).await?.is_none());
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()+interval '1 hour' WHERE message_id='dr-rejected'").execute(&f.owner).await?;
     // Reopen this exact fixture member with its historical Inbox rejection, then damage the source.
     sqlx::query("UPDATE rss_transactional_messaging.dr_members SET status='pending',block_reason=NULL WHERE message_id='dr-rejected'").execute(&f.owner).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='dr-rejected'").execute(&f.owner).await?;
@@ -1292,6 +1324,33 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     assert_eq!(reason, "source_corrupt");
     assert_eq!(f.state("dr-rejected").await?.3, "published");
     assert!(p.resolve(&pending, deadline()).await?.is_none());
+    Ok(())
+}
+
+async fn drifted_dr_output(f: &Fixture) -> anyhow::Result<()> {
+    let ddl: String = sqlx::query_scalar("SELECT pg_get_functiondef('rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)'::regprocedure)").fetch_one(&f.owner).await?;
+    let changed = ddl.replacen("block_reason text", "wrong_reason text", 1);
+    assert_ne!(changed, ddl);
+    let mut tx = f.owner.begin().await?;
+    sqlx::raw_sql("ALTER FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) RENAME TO saved_dr_status").execute(&mut *tx).await?;
+    // SQL safety: the fixture owner reads its installed DDL and substitutes one fixed output name.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(changed))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("ALTER FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) OWNER TO rss_tmsg_relay;
+        REVOKE ALL ON FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) TO projection_worker,projection_other").execute(&mut *tx).await?;
+    tx.commit().await?;
+    let admitted =
+        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
+    sqlx::raw_sql("DROP FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid);
+        ALTER FUNCTION rss_transactional_messaging.saved_dr_status(uuid,bigint,uuid) RENAME TO local_projection_dr_status").execute(&f.owner).await?;
+    assert!(matches!(
+        admitted,
+        Err(PgError::IncompatibleStorageContract(
+            PgStorageContractFailure::Functions
+        ))
+    ));
     Ok(())
 }
 

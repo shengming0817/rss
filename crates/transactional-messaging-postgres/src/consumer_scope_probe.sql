@@ -10,6 +10,8 @@ SELECT EXISTS(SELECT FROM scope_table WHERE relkind='r' AND NOT relrowsecurity A
   (r.rolname='rss_tmsg_relay' OR pg_has_role(current_user,r.oid,'SET') OR pg_has_role(current_user,r.oid,'USAGE'))
   AND (has_table_privilege(r.oid,t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
    OR has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE,REFERENCES')))
+ AND pg_get_function_result(to_regprocedure('rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)'))
+     IS NOT DISTINCT FROM 'TABLE(status text, fingerprint bytea, block_reason text, projected_group text)'
  AND NOT EXISTS(SELECT FROM functions f LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)
   WHERE p.oid IS NULL OR p.prosrc IS DISTINCT FROM f.body OR NOT p.prosecdef OR p.provolatile<>'s'
    OR p.prorettype<>f.result OR p.proretset<>f.retset OR p.proowner<>'rss_tmsg_relay'::regrole

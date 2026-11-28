@@ -419,9 +419,11 @@ impl PgOutboxStore<()> {
         }
         let lease = claim.lease_us.lock().await;
         let disposition = match disposition {
-            rss_transactional_messaging::transaction::TerminalDisposition::Succeeded => "published",
+            rss_transactional_messaging::transaction::TerminalDisposition::Succeeded => {
+                "local_succeeded"
+            }
             rss_transactional_messaging::transaction::TerminalDisposition::Rejected(_) => {
-                "dead_letter"
+                "local_rejected"
             }
         };
         settlement_status(
@@ -448,11 +450,10 @@ pub(crate) struct SourceFault {
     pub(crate) quarantined: bool,
 }
 
-async fn classify_head(
+fn classify_head(
     row: &sqlx::postgres::PgRow,
     binding: ExecutionBinding,
     domain: &str,
-    connection: &mut sqlx::PgConnection,
     #[cfg(feature = "recovery")] started: std::time::Instant,
 ) -> Result<Result<PgOutboxClaim, SourceFault>, PgError> {
     // claim_outbox checked the append-time header seal under the source lock.
@@ -462,6 +463,17 @@ async fn classify_head(
         return Err(PgError::invariant());
     }
     let id = MessageId::parse(row.try_get("message_id")?).map_err(|_| PgError::invariant())?;
+    match row.try_get::<&str, _>("source_status")? {
+        "ready" => {}
+        status @ ("settled" | "lost_lease" | "expired") => {
+            return Ok(Err(SourceFault {
+                #[cfg(feature = "recovery")]
+                id,
+                quarantined: status == "settled",
+            }));
+        }
+        _ => return Err(PgError::OutboxIntegrity),
+    }
     let fence = ClaimFence {
         seq: row.try_get("seq")?,
         dr_operation: row.try_get("dr_operation")?,
@@ -470,36 +482,19 @@ async fn classify_head(
     let lease = row.try_get("lease_us")?;
     let partition: Option<&str> = row.try_get("partition_key")?;
     let digest: &[u8] = row.try_get("fingerprint")?;
-    let source_intact: bool = row.try_get("source_intact")?;
-    let encoded: &str = row.try_get("envelope")?;
-    let payload: Option<Vec<u8>> = row.try_get("payload")?;
-    let message = payload
-        .and_then(|body| Envelope::decode_body(encoded, body).ok())
-        .map(PendingMessage::new)
-        .filter(|message| {
-            let metadata = message.envelope().metadata();
-            source_intact
-                && message.message_id() == &id
-                && metadata.tenant_id() == binding.tenant()
-                && metadata.domain().as_str() == domain
-                && message.partition().map(|p| p.key().as_str()) == partition
-                && message.fingerprint().as_bytes().as_slice() == digest
-        });
-    let Some(message) = message else {
-        let status = fence
-            .settle_in(connection, binding, lease, "source_corrupt")
-            .await?;
-        let quarantined = match status.as_str() {
-            "settled" => true,
-            "lost_lease" | "expired" => false,
-            _ => return Err(PgError::invariant()),
-        };
-        return Ok(Err(SourceFault {
-            #[cfg(feature = "recovery")]
-            id,
-            quarantined,
-        }));
-    };
+    let message = PendingMessage::new(
+        Envelope::decode_body(row.try_get("envelope")?, row.try_get("payload")?)
+            .map_err(|_| PgError::OutboxIntegrity)?,
+    );
+    let metadata = message.envelope().metadata();
+    if message.message_id() != &id
+        || metadata.tenant_id() != binding.tenant()
+        || metadata.domain().as_str() != domain
+        || message.partition().map(|p| p.key().as_str()) != partition
+        || message.fingerprint().as_bytes().as_slice() != digest
+    {
+        return Err(PgError::OutboxIntegrity);
+    }
     Ok(Ok(PgOutboxClaim {
         #[cfg(feature = "recovery")]
         initial_window: {
@@ -537,7 +532,7 @@ impl<R> PgOutboxStore<R> {
         #[cfg(feature = "recovery")]
         let started = self.writer.runtime.timer.now();
         let (batch, progress) = self.writer.runtime.relay(binding, cutoff, move |connection| Box::pin(async move {
-                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_intact FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
+                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
                     .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
                 use rss_transactional_messaging::outbox::OutboxScanProgress;
                 let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")
@@ -550,8 +545,8 @@ impl<R> PgOutboxStore<R> {
                 };
                 let mut claims = Vec::with_capacity(rows.len());
                 for row in rows {
-                    claims.push(classify_head(&row, binding, &domain, connection,
-                        #[cfg(feature = "recovery")] started).await?);
+                    claims.push(classify_head(&row, binding, &domain,
+                        #[cfg(feature = "recovery")] started)?);
                 }
                 Ok((claims, progress))
         })).await?;
