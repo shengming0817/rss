@@ -295,6 +295,12 @@ fn classify(
     Ok((operation, outcome))
 }
 
+#[cfg(not(feature = "measure-allocations"))]
+async fn allocated<F: Future>(_: bool, future: F) -> (F::Output, u64, u64) {
+    (future.await, 0, 0)
+}
+
+#[cfg(feature = "measure-allocations")]
 async fn allocated<F: Future>(trace: bool, future: F) -> (F::Output, u64, u64) {
     if !trace {
         return (future.await, 0, 0);
@@ -497,6 +503,10 @@ pub(super) async fn run(
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "paired Identity mixed workload on three fixed revisions"]
 async fn mixed_load() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("RSS_MIX_ALLOCATIONS").is_some() == cfg!(feature = "measure-allocations"),
+        "allocation sampling requires its dedicated Cargo feature and environment"
+    );
     let network = testkit::bridge_network("identity-mixed").await?;
     let pg = testkit::postgres_tls(
         testkit::NetworkAttachment {

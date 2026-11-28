@@ -38,6 +38,16 @@ def scan(lines):
                 tx["waits"][-1][2] = relation[1]
         if level != "LOG":
             continue
+        # These diagnostic server markers are emitted after a positive guard result,
+        # or from the output row of a materialized locking query. A completed execute
+        # or a wait on another transaction is insufficient to establish a held row.
+        if message.startswith("RSS_MIX_HELD ") and tx:
+            name = message.removeprefix("RSS_MIX_HELD ").strip()
+            if name not in {"ledger", "tenant", "account", "session_guard"}:
+                raise ValueError("unknown lock marker")
+            tx["locks"].setdefault(name, ts)
+            seen_ledger |= name == "ledger"
+            continue
         acquired = ACQUIRED.match(message)
         if acquired and tx:
             tx["waits"].append([ts, round(float(acquired[1]) * 1000), None])
@@ -55,9 +65,6 @@ def scan(lines):
         for at, wait, relation in tx["waits"]:
             emit(db, at, "wait_us", wait, kind or "other_statement", relation)
         tx["waits"].clear()
-        if kind:
-            tx["locks"].setdefault(kind, ts)
-            seen_ledger |= kind == "ledger"
         if query.startswith(("commit", "rollback")):
             for name, stamp in tx["locks"].items():
                 emit(db, ts, "hold_to_settlement_us", name, ts-stamp)

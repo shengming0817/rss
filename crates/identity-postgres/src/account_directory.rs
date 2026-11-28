@@ -296,7 +296,7 @@ impl Authority {
             return Err(AuthorityError::Rejected);
         }
         actor.assurance()?;
-        let cutoff = self.budget(deadline)?.cutoff.shortened_to(actor.expires);
+        let cutoff = self.budget(deadline)?.cutoff;
         let policy = self.policy.clone();
         let instance = self.instance;
         let checks = self.session_checks.clone();

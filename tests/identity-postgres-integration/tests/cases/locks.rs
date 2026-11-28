@@ -1,5 +1,6 @@
 //! Public readers and mutations contend on the real fenced runtime connection.
 use crate::{federation_support::secret, support::*};
+use rss_identity_core::account::AccountKey;
 use rss_identity_core::{account::PasswordKdf, directory::AccountQuery};
 use rss_identity_postgres::*;
 use rss_request_context::{Clock, Deadline};
@@ -41,9 +42,25 @@ impl ManagementPolicy for GatedPolicy {
     ) -> futures::future::BoxFuture<'a, Result<ReauthenticationRequirement, ManagementDenied>> {
         Box::pin(async move {
             let result = self.0.authorize(context, c).await?;
-            if context.operation() == ManagementOperation::ReadAccount {
+            if matches!(
+                context.operation(),
+                ManagementOperation::ReadAccount | ManagementOperation::UpdateLocalProfile
+            ) {
                 sqlx::query("SELECT pg_advisory_xact_lock_shared(3375,4)")
-                    .execute(c)
+                    .execute(&mut *c)
+                    .await
+                    .map_err(|_| ManagementDenied)?;
+                use rss_identity_postgres::platform::{PlatformBinding, admit_platform_subject_on};
+                let subject = PlatformBinding {
+                    instance: context.instance(),
+                    account: context.target().ok_or(ManagementDenied)?,
+                    binding_id: uuid::Uuid::from_u128(3375),
+                    binding_epoch: 1,
+                    source_id: uuid::Uuid::from_u128(12),
+                    source_version: 1,
+                    external_identity: None,
+                };
+                admit_platform_subject_on(c, context.instance(), &subject, None)
                     .await
                     .map_err(|_| ManagementDenied)?;
             }
@@ -63,7 +80,8 @@ async fn account_read(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> 
             4usize.try_into()?,
             (128u64 * 1024 * 1024).try_into()?,
         )?),
-        f.config(),
+        f.config()
+            .with_platform(Arc::new(super::platform_page::Verifier::default())),
         binding(f.key.tenant),
         Arc::new(GatedPolicy(f.policy.clone())),
         deadline(),
@@ -79,6 +97,8 @@ async fn account_read(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> 
         )
         .await?
         .key();
+    policy_before_page(f, &guarded, target, other).await?;
+    account_expiry(f, target).await?;
     for disable in [false, true] {
         let actor = f.actor().await?;
         let writer = f.actor().await?;
@@ -111,6 +131,90 @@ async fn account_read(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> 
         assert!(read.await??.enabled);
         assert_eq!(write.await??.enabled(), !disable);
     }
+    Ok(())
+}
+
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "serialize three real host-policy entry points against a host-enabled page"
+)]
+async fn policy_before_page(
+    f: &Fixture,
+    store: &Authority,
+    target: AccountKey,
+    other: &IssuedSession,
+) -> anyhow::Result<()> {
+    let cookie = issued(f, "target-read").await?;
+    for case in ["account", "profile_write", "receipt_lookup"] {
+        let actor = f.actor().await?;
+        let page_actor = inspect(store, target.tenant, &cookie).await?;
+        let mut controller = f.owner.begin().await?;
+        let blocker = pid(&mut controller).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(3375,4)")
+            .execute(&mut *controller)
+            .await?;
+        let authority = store.clone();
+        let op = tokio::spawn(async move {
+            match case {
+                "account" => authority
+                    .read_account(actor, target, deadline())
+                    .await
+                    .map(drop),
+                "profile_write" => authority
+                    .update_local_profile(
+                        actor,
+                        target,
+                        ProfileChange {
+                            operation_id: ProfileOperationId::now(),
+                            expected_revision: 0,
+                            value: None,
+                        },
+                        deadline(),
+                    )
+                    .await
+                    .map(drop),
+                _ => authority
+                    .local_profile_receipt(&actor, target, ProfileOperationId::now(), deadline())
+                    .await
+                    .map(drop),
+            }
+        });
+        let owner = wait_for_blocked_backend(f, blocker).await?;
+        let authority = store.clone();
+        let page = tokio::spawn(async move {
+            authority
+                .list_sessions(page_actor, None, 16, deadline())
+                .await
+        });
+        wait_for_blocked_backend(f, owner).await?;
+        store
+            .authenticate_session(binding(target.tenant), secret(other), deadline())
+            .await?;
+        controller.commit().await?;
+        op.await??;
+        page.await??;
+    }
+    Ok(())
+}
+
+async fn account_expiry(f: &Fixture, target: AccountKey) -> anyhow::Result<()> {
+    use rss_request_context::ExecutionTimer;
+    let issued = f.login().await?;
+    let expires = Deadline::from_timeout(&Timer, Duration::from_secs(1))?;
+    let actor = f
+        .store
+        .inspect_session(binding(target.tenant), secret(&issued), expires)
+        .await?;
+    let mut gate = f.owner.begin().await?;
+    let blocker = pid(&mut gate).await?;
+    sqlx::query("SELECT FROM identity_authority.accounts WHERE tenant_id=$1::uuid AND principal_id=$2 FOR UPDATE")
+        .bind(target.tenant.to_string()).bind(target.principal.as_uuid()).fetch_one(&mut *gate).await?;
+    let store = f.store.clone();
+    let read = tokio::spawn(async move { store.read_account(actor, target, deadline()).await });
+    wait_for_blocked_backend(f, blocker).await?;
+    Timer.sleep_until(expires).await;
+    gate.commit().await?;
+    assert!(matches!(read.await?, Err(AuthorityError::Rejected)));
     Ok(())
 }
 

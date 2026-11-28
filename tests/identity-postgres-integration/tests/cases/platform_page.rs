@@ -10,7 +10,8 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-struct Verifier(AtomicUsize);
+#[derive(Default)]
+pub(super) struct Verifier(AtomicUsize);
 impl PlatformVerifier for Verifier {
     fn audience(&self) -> &str {
         "page-fixture"

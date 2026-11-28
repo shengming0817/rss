@@ -363,7 +363,8 @@ BEGIN
     (intent='all' AND candidate.authentication_source='platform') THEN
   PERFORM FROM identity_authority.tenants WHERE tenant_id=tenant FOR NO KEY UPDATE;
  -- A personal page can validate multiple providers and host bindings while scanning.
- ELSIF intent IN ('host','session_list') OR candidate.authentication_source='platform' THEN
+ -- A management policy may itself enter host subject admission on this connection.
+ ELSIF intent IN ('host','session_list','shared_account') OR candidate.authentication_source='platform' THEN
   PERFORM FROM identity_authority.tenants WHERE tenant_id=tenant FOR SHARE;
  ELSE
   PERFORM FROM identity_authority.tenants WHERE tenant_id=tenant FOR KEY SHARE;
