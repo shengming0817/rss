@@ -470,7 +470,7 @@ async fn classify_head(
     let lease = row.try_get("lease_us")?;
     let partition: Option<&str> = row.try_get("partition_key")?;
     let digest: &[u8] = row.try_get("fingerprint")?;
-    let dr_matches: bool = row.try_get("dr_digest_matches")?;
+    let source_intact: bool = row.try_get("source_intact")?;
     let encoded: &str = row.try_get("envelope")?;
     let payload: Option<Vec<u8>> = row.try_get("payload")?;
     let message = payload
@@ -478,7 +478,7 @@ async fn classify_head(
         .map(PendingMessage::new)
         .filter(|message| {
             let metadata = message.envelope().metadata();
-            dr_matches
+            source_intact
                 && message.message_id() == &id
                 && metadata.tenant_id() == binding.tenant()
                 && metadata.domain().as_str() == domain

@@ -780,8 +780,22 @@ LANGUAGE sql STABLE AS $f$
 $f$;
 ALTER FUNCTION rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer) OWNER TO rss_tmsg_relay;
 
+-- All comparisons refer to the append-time seals. CASE also handles JSON scalar roots.
+CREATE FUNCTION rss_transactional_messaging.outbox_source_intact(o rss_transactional_messaging.outbox)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
+ SELECT CASE WHEN jsonb_typeof(o.envelope)='object' THEN coalesce(
+  o.body_digest=sha256(o.payload) AND o.authored_evidence=
+   sha256(convert_to('rss-outbox-evidence-v1','UTF8')||convert_to((o.envelope-ARRAY['trace','tenant_authority'])::text,'UTF8')||o.fingerprint||o.body_digest)
+  AND (o.envelope->>'tenant',o.envelope->>'domain',o.envelope->>'id',o.envelope->>'partition')
+   IS NOT DISTINCT FROM (o.tenant_id::text,o.domain,o.message_id,o.partition_key)
+  AND coalesce(jsonb_typeof(o.envelope->'trace') IN ('string','null'),true)
+  AND coalesce(jsonb_typeof(o.envelope->'tenant_authority') IN ('string','null'),true),false)
+ ELSE false END
+$f$;
+ALTER FUNCTION rss_transactional_messaging.outbox_source_intact(rss_transactional_messaging.outbox) OWNER TO rss_tmsg_relay;
+
 CREATE FUNCTION rss_transactional_messaging.claim_outbox(p_tenant uuid,p_domain text,p_limit integer,p_scan_budget integer,p_ttl_ms bigint)
-RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,dr_digest_matches boolean)
+RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,source_intact boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
 DECLARE r record; o outbox; m dr_members; n timestamptz; e bigint:=nullif(current_setting('rss.execution_epoch',true),'')::bigint; l bytea:=decode(current_setting('rss.storage_lineage',true),'hex'); used integer:=0;
  automatic_window integer; progress outbox_scan; frontier outbox_scan; examined integer:=0;
@@ -821,7 +835,7 @@ BEGIN
   n:=clock_timestamp();
   -- The append-time seal covers only relational coordinates, including a null partition.
   IF o.head_digest IS DISTINCT FROM sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq)::text,'UTF8')) THEN
-   RAISE EXCEPTION 'outbox head identity mismatch' USING ERRCODE='PZ002';
+   RAISE EXCEPTION 'outbox head identity mismatch' USING ERRCODE='PZ005';
   END IF;
   IF r.dr_operation IS NULL THEN
    IF NOT (o.status='pending' OR (o.status='publishing' AND (o.lease_until<=n OR o.claim_epoch<>e OR o.claim_lineage IS DISTINCT FROM l))) OR o.retry_after>n OR NOT (o.partition_head OR o.partition_key IS NULL) THEN contested:=true; CONTINUE; END IF;
@@ -833,7 +847,7 @@ BEGIN
   ELSE
    SELECT * INTO m FROM dr_members x WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq FOR UPDATE SKIP LOCKED;
    IF NOT FOUND OR NOT (m.status='pending' OR (m.status='publishing' AND m.lease_until<=n)) OR m.retry_after>n THEN contested:=true; CONTINUE; END IF;
-   IF m.message_id<>o.message_id THEN RAISE EXCEPTION 'DR source identity mismatch' USING ERRCODE='PZ002'; END IF;
+   IF m.message_id<>o.message_id THEN RAISE EXCEPTION 'DR source identity mismatch' USING ERRCODE='PZ005'; END IF;
    IF o.automatic_retry_deadline IS NULL OR o.automatic_retry_deadline<=n THEN
     UPDATE dr_members x SET status='blocked',block_reason='deadline_expired',lease_token=NULL,lease_until=NULL WHERE x.tenant_id=p_tenant AND x.operation_id=r.dr_operation AND x.outbox_seq=o.seq; CONTINUE;
    END IF;
@@ -844,7 +858,8 @@ BEGIN
   n:=clock_timestamp();
   RETURN QUERY SELECT o.seq,o.tenant_id,o.message_id,o.domain,o.partition_key,o.lease_token,o.lease_until,o.envelope,o.payload,o.fingerprint,r.dr_operation,
    greatest(0,(extract(epoch FROM o.lease_until-n)*1000000)::bigint),
-   greatest(0,(extract(epoch FROM o.automatic_retry_deadline-n)*1000000)::bigint),r.dr_operation IS NULL OR m.fingerprint=o.fingerprint;
+   greatest(0,(extract(epoch FROM o.automatic_retry_deadline-n)*1000000)::bigint),
+   outbox_source_intact(o) AND (r.dr_operation IS NULL OR m.fingerprint=o.fingerprint);
  END LOOP;
  -- At exact claim capacity a short window can also be exhausted. Look ahead
  -- inside the admitted metadata only; never lock or advance past this header.
@@ -984,15 +999,9 @@ BEGIN
   -- turn an intact, redrivable source into a non-redrivable dead letter.
   IF NOT EXISTS(SELECT FROM outbox o WHERE o.seq=p_seq AND o.tenant_id=p_tenant
    AND o.head_digest=sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq)::text,'UTF8'))
-   AND (o.payload IS NULL OR o.body_digest IS DISTINCT FROM sha256(o.payload)
-    OR CASE WHEN jsonb_typeof(o.envelope)<>'object' THEN true ELSE
-       o.authored_evidence IS DISTINCT FROM sha256(convert_to('rss-outbox-evidence-v1','UTF8')||convert_to((o.envelope-ARRAY['trace','tenant_authority'])::text,'UTF8')||o.fingerprint||o.body_digest) END
-    OR (o.envelope->>'tenant',o.envelope->>'domain',o.envelope->>'id',o.envelope->>'partition')
-       IS DISTINCT FROM (o.tenant_id::text,o.domain,o.message_id,o.partition_key)
-    OR jsonb_typeof(o.envelope->'trace') NOT IN ('string','null')
-    OR jsonb_typeof(o.envelope->'tenant_authority') NOT IN ('string','null')
+   AND (NOT outbox_source_intact(o)
     OR EXISTS(SELECT FROM dr_members m WHERE m.tenant_id=p_tenant AND m.operation_id=p_dr AND m.outbox_seq=o.seq AND m.fingerprint<>o.fingerprint))) THEN
-   RAISE EXCEPTION 'source corruption not established' USING ERRCODE='PZ002';
+   RAISE EXCEPTION 'source corruption not established' USING ERRCODE='PZ005';
   END IF;
  END IF;
  IF p_disposition='retry' AND (p_dr IS NULL OR remaining>0) THEN

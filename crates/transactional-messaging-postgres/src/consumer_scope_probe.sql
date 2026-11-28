@@ -42,6 +42,11 @@ SELECT EXISTS(SELECT FROM scope_table WHERE relkind='r' AND NOT relrowsecurity A
   OR p.proconfig IS DISTINCT FROM f.config OR p.proowner<>'rss_tmsg_relay'::regrole
   OR p.prorettype<>'record'::regtype OR NOT p.proretset)
 
+ AND EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_source_intact(rss_transactional_messaging.outbox)')
+  AND p.prosrc=$9::text AND p.proowner='rss_tmsg_relay'::regrole AND NOT p.prosecdef
+  AND p.prorettype='boolean'::regtype AND NOT p.proretset AND p.provolatile='s'
+  AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']
+  AND NOT has_function_privilege(current_user,p.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)')
   AND (has_function_privilege(current_user,p.oid,'EXECUTE') OR EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) WHERE grantee=0 AND privilege_type='EXECUTE')))
  AND EXISTS(SELECT FROM pg_class c JOIN pg_policy p ON p.polrelid=c.oid

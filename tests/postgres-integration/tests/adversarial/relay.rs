@@ -89,9 +89,36 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         FROM rss_transactional_messaging.claim_outbox(current_setting('rss.tenant_id')::uuid,'broker-mixed',1,64,60000)")
         .fetch_all(&mut *forced).await;
     assert!(
-        matches!(denied, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("PZ002"))
+        matches!(denied, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("PZ005"))
     );
     forced.rollback().await?;
+    seed(
+        runtime.clone(),
+        "broker-replaced",
+        "broker-mixed",
+        tenant,
+        budget,
+    )
+    .await?;
+    let template = message("broker-replaced");
+    let original = template.metadata();
+    let replacement = MessageEnvelope::new(
+        template.id().clone(),
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                tenant,
+                original.occurred_at(),
+                MessagingDomain::parse("broker-mixed")?,
+                original.route().clone(),
+                original.contract().clone(),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        vec![2],
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET payload=$1,fingerprint=$2 WHERE message_id='broker-replaced'")
+        .bind(replacement.payload()).bind(MessageFingerprint::of(&replacement).as_bytes().as_slice()).execute(owner).await?;
+
     // The transplanted content has valid authored and body seals but belongs to the sibling.
     sqlx::query("UPDATE rss_transactional_messaging.outbox dst SET envelope=src.envelope,payload=src.payload,fingerprint=src.fingerprint,
         body_digest=src.body_digest,authored_evidence=src.authored_evidence FROM rss_transactional_messaging.outbox src
@@ -103,7 +130,7 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         &publisher,
         &Timer::new(),
         &Emitter,
-        std::num::NonZeroUsize::try_from(2usize)?,
+        std::num::NonZeroUsize::try_from(3usize)?,
     )
     .await?;
     assert_eq!(report.published(), 1);
@@ -113,6 +140,8 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
     );
     let isolated: bool=sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-corrupt'").fetch_one(owner).await?;
     assert!(isolated);
+    let replaced: bool = sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-replaced'").fetch_one(owner).await?;
+    assert!(replaced);
     fencing::run(runtime, owner, budget).await
 }
 
