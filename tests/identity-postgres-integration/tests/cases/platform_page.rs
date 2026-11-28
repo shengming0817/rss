@@ -54,6 +54,10 @@ impl PlatformVerifier for Verifier {
         })
     }
 }
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered host and target admissions on live connections"
+)]
 pub async fn run(f: &Fixture) -> anyhow::Result<()> {
     let verifier = Arc::new(Verifier(AtomicUsize::new(0)));
     let scope = binding(f.key.tenant);

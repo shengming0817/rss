@@ -98,6 +98,10 @@ async fn sessions(
     Ok(secrets)
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "fixed four-way workload schedule for reproducible paired runs"
+)]
 async fn request(
     input: &Inputs<'_>,
     work: Work,
@@ -220,7 +224,7 @@ async fn request(
                 .map(drop),
         ),
         (Work::Active, _) => (
-            if n / 4 % 2 == 0 {
+            if (n / 4).is_multiple_of(2) {
                 "active_at_absolute"
             } else {
                 "active_renewable"
@@ -261,6 +265,14 @@ async fn request(
                 .map(drop),
         ),
     };
+    classify(work, operation, result)
+}
+
+fn classify(
+    work: Work,
+    operation: &'static str,
+    result: Result<(), AuthorityError>,
+) -> anyhow::Result<(&'static str, &'static str)> {
     let outcome = match result {
         Ok(()) => "ok",
         Err(AuthorityError::Rejected) if operation == "failed_password" || work == Work::Active => {

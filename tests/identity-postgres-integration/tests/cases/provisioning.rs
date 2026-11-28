@@ -233,6 +233,10 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "check staged writes and final state for both owner outcomes"
+)]
 async fn borrowed_failures(
     f: &Fixture,
     runtime: &Arc<rss_transactional_messaging_postgres::PgRuntime>,

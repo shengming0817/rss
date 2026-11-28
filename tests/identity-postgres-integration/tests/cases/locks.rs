@@ -52,6 +52,10 @@ impl ManagementPolicy for GatedPolicy {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered two-transaction password and disable races"
+)]
 async fn account_read(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
     let guarded = Authority::connect_runtime(
         f.runtime.clone(),
@@ -110,6 +114,10 @@ async fn account_read(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> 
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered public session writers against one paused account page"
+)]
 async fn personal_page(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
     let tenant = f.key.tenant;
     let key = f
@@ -211,56 +219,24 @@ async fn personal_page(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()>
     Ok(())
 }
 
-// Observe the completion of the actual tenant lock statement on this future, separately
-// from policy admission, page execution, and the outer transaction acknowledgement.
-async fn collection<T>(
-    future: impl Future<Output = Result<T, AuthorityError>>,
-) -> anyhow::Result<(T, std::time::Instant)> {
-    use tracing::{
-        Event, Subscriber,
-        field::{Field, Visit},
-        instrument::WithSubscriber,
-    };
-    use tracing_subscriber::{
-        Layer,
-        layer::{Context, SubscriberExt},
-    };
-    struct Match(bool);
-    impl Visit for Match {
-        fn record_debug(&mut self, field: &Field, v: &dyn std::fmt::Debug) {
-            if matches!(field.name(), "db.statement" | "summary") {
-                let q = format!("{v:?}");
-                self.0 |= q.contains("identity_authority.tenants WHERE tenant_id=")
-                    && q.contains("FOR UPDATE");
-            }
-        }
-    }
-    struct Observer(Arc<std::sync::OnceLock<std::time::Instant>>);
-    impl<S: Subscriber> Layer<S> for Observer {
-        fn on_event(&self, e: &Event<'_>, _: Context<'_, S>) {
-            if e.metadata().target() == "sqlx::query" {
-                let mut m = Match(false);
-                e.record(&mut m);
-                if m.0 {
-                    self.0.get_or_init(|| Timer.now());
-                }
-            }
-        }
-    }
-    let acquired = Arc::new(std::sync::OnceLock::new());
-    let value = future
-        .with_subscriber(tracing_subscriber::registry().with(Observer(acquired.clone())))
-        .await?;
-    Ok((
-        value,
-        *acquired
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("missing collection lock completion"))?,
-    ))
+// Bound the held interval with a real handoff. The reader can only obtain its
+// collection lock after this controller starts committing. Its next observed
+// table wait or callback proves that it already holds the collection lock.
+async fn collection_gate(
+    f: &Fixture,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut gate = f.owner.begin().await?;
+    let id:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM identity_authority.tenants WHERE tenant_id=$1::uuid FOR UPDATE")
+        .bind(f.key.tenant.to_string()).fetch_one(&mut *gate).await?;
+    Ok((gate, id))
 }
 async fn observed_wait_us(f: &Fixture, pid: i32) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()-min(waitstart))*1000000)::bigint FROM pg_locks WHERE pid=$1 AND NOT granted").bind(pid).fetch_one(&f.owner).await?)
 }
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "independent tenant and slow-query gates for the same reader"
+)]
 async fn directory(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
     let actor = f.actor().await?;
     let tenant = f.key.tenant;
@@ -271,10 +247,15 @@ async fn directory(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
         .await?;
     let store = f.store.clone();
     let query = AccountQuery::parse(None, None, Some("login"), None, 1)?;
-    let page = tokio::spawn(async move {
-        collection(store.list_accounts(actor, query, None, deadline())).await
-    });
+    let (handoff, holder) = collection_gate(f).await?;
+    let page =
+        tokio::spawn(async move { store.list_accounts(actor, query, None, deadline()).await });
+    let pid = wait_for_blocked_backend(f, holder).await?;
+    let earliest = Timer.now();
+    handoff.commit().await?;
     let reader = wait_for_blocked_backend(f, blocker).await?;
+    assert_eq!(reader, pid);
+    let latest = Timer.now();
     let store = f.store.clone();
     let cookie = secret(other);
     let start = Timer.now();
@@ -285,14 +266,15 @@ async fn directory(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
     });
     let auth_pid = wait_for_blocked_backend(f, reader).await?;
     let wait_us = observed_wait_us(f, auth_pid).await?;
+    let held_lower = (Timer.now() - latest).as_micros();
     gate.commit().await?;
-    let (page, acquired) = page.await??;
+    let page = page.await??;
     let settled = Timer.now();
     assert_eq!(page.accounts.len(), 1);
     auth.await??;
     println!(
-        "IDENTITY_CONTROL slow_directory auth_lock_wait_lower_us={wait_us} collection_to_ack_us={} authentication_us={}",
-        (settled - acquired).as_micros(),
+        "IDENTITY_CONTROL slow_directory auth_lock_wait_lower_us={wait_us} collection_hold_lower_us={held_lower} collection_to_ack_upper_us={} authentication_us={}",
+        (settled - earliest).as_micros(),
         (Timer.now() - start).as_micros()
     );
     Ok(())
@@ -321,6 +303,10 @@ async fn stable_host_read(
     );
     Ok(())
 }
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered callbacks and explicit owner settlement"
+)]
 async fn host_collection(
     f: &Fixture,
     other: &IssuedSession,
@@ -360,25 +346,27 @@ async fn host_collection(
         "SELECT pg_backend_pid(),count(*) FROM identity_personnel WHERE active"
     };
     let store = f.store.clone();
+    let (handoff, holder) = collection_gate(f).await?;
     let reader = tokio::spawn(async move {
-        collection(async move {
-            if references {
-                store
-                    .with_session_references_read(binding(tenant), deadline(), move |r| {
-                        Box::pin(stable_host_read(r, query, ready, hold))
-                    })
-                    .await
-            } else {
-                store
-                    .with_personnel_read(&observer, deadline(), move |r| {
-                        Box::pin(stable_host_read(r, query, ready, hold))
-                    })
-                    .await
-            }
-        })
-        .await
+        if references {
+            store
+                .with_session_references_read(binding(tenant), deadline(), move |r| {
+                    Box::pin(stable_host_read(r, query, ready, hold))
+                })
+                .await
+        } else {
+            store
+                .with_personnel_read(&observer, deadline(), move |r| {
+                    Box::pin(stable_host_read(r, query, ready, hold))
+                })
+                .await
+        }
     });
+    let observed_reader = wait_for_blocked_backend(f, holder).await?;
+    let earliest = Timer.now();
+    handoff.commit().await?;
     let (reader_pid, admission) = admitted.await?;
+    assert_eq!(observed_reader, reader_pid);
     let store = f.store.clone();
     let start = Timer.now();
     let cookie = secret(other);
@@ -404,15 +392,16 @@ async fn host_collection(
         }
     }).await??;
     let wait_us = observed_wait_us(f, auth_pid).await?;
+    let held_lower = (Timer.now() - admission).as_micros();
     release
         .send(())
         .map_err(|_| anyhow::anyhow!("host transaction ended early"))?;
-    let (_, acquired) = reader.await??;
+    reader.await??;
     let settled = Timer.now();
     auth.await??;
     println!(
-        "IDENTITY_CONTROL host_references={references} auth_lock_wait_lower_us={wait_us} collection_to_ack_us={} admitted_to_ack_us={} authentication_us={}",
-        (settled - acquired).as_micros(),
+        "IDENTITY_CONTROL host_references={references} auth_lock_wait_lower_us={wait_us} collection_hold_lower_us={held_lower} collection_to_ack_upper_us={} admitted_to_ack_us={} authentication_us={}",
+        (settled - earliest).as_micros(),
         (settled - admission).as_micros(),
         (Timer.now() - start).as_micros()
     );
@@ -420,6 +409,10 @@ async fn host_collection(
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "real provider withdrawal interleaved with a paused local reader"
+)]
 async fn withdrawn_while_waiting(f: &Fixture) -> anyhow::Result<()> {
     use crate::federation_support as oidc;
     let fed = oidc::service(f);
