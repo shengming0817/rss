@@ -8,6 +8,7 @@ publish = false
 [dev-dependencies]
 tracing.workspace = true
 tracing-subscriber.workspace = true
+allocation-counter = "0.8.1"
 anyhow.workspace = true
 base64.workspace = true
 futures = { workspace = true, features = ["std", "async-await"] }
