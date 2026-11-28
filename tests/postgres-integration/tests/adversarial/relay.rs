@@ -84,7 +84,18 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         budget,
     )
     .await?;
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='broker-corrupt'").execute(owner).await?;
+    let mut forced = owner.begin().await?;
+    let denied = sqlx::query("SELECT rss_transactional_messaging.settle_outbox(tenant_id,seq,lease_token,(extract(epoch FROM lease_until)*1000000)::bigint,'source_corrupt',NULL)
+        FROM rss_transactional_messaging.claim_outbox(current_setting('rss.tenant_id')::uuid,'broker-mixed',1,64,60000)")
+        .fetch_all(&mut *forced).await;
+    assert!(
+        matches!(denied, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("PZ002"))
+    );
+    forced.rollback().await?;
+    // The transplanted content has valid authored and body seals but belongs to the sibling.
+    sqlx::query("UPDATE rss_transactional_messaging.outbox dst SET envelope=src.envelope,payload=src.payload,fingerprint=src.fingerprint,
+        body_digest=src.body_digest,authored_evidence=src.authored_evidence FROM rss_transactional_messaging.outbox src
+        WHERE dst.message_id='broker-corrupt' AND src.message_id='broker-healthy'").execute(owner).await?;
     let publisher = MemoryPublisher::new([PublishOutcome::Confirmed(())]);
     let report = relay_once(
         crate::execution(crate::fixture_tenant(), 1),

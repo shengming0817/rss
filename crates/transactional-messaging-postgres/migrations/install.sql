@@ -987,6 +987,8 @@ BEGIN
    AND (o.payload IS NULL OR o.body_digest IS DISTINCT FROM sha256(o.payload)
     OR CASE WHEN jsonb_typeof(o.envelope)<>'object' THEN true ELSE
        o.authored_evidence IS DISTINCT FROM sha256(convert_to('rss-outbox-evidence-v1','UTF8')||convert_to((o.envelope-ARRAY['trace','tenant_authority'])::text,'UTF8')||o.fingerprint||o.body_digest) END
+    OR (o.envelope->>'tenant',o.envelope->>'domain',o.envelope->>'id',o.envelope->>'partition')
+       IS DISTINCT FROM (o.tenant_id::text,o.domain,o.message_id,o.partition_key)
     OR jsonb_typeof(o.envelope->'trace') NOT IN ('string','null')
     OR jsonb_typeof(o.envelope->'tenant_authority') NOT IN ('string','null')
     OR EXISTS(SELECT FROM dr_members m WHERE m.tenant_id=p_tenant AND m.operation_id=p_dr AND m.outbox_seq=o.seq AND m.fingerprint<>o.fingerprint))) THEN
