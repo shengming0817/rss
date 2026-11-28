@@ -108,8 +108,8 @@ pub async fn borrowed(f: &Fixture) -> anyhow::Result<()> {
         revoke.await??;
         println!(
             "IDENTITY_CONTROL host={settlement} admission_us={} admission_to_release_observed_us={}",
-            after.duration_since(before).as_micros(),
-            after.elapsed().as_micros()
+            (after - before).as_micros(),
+            (rss_request_context::Clock::now(&Timer) - after).as_micros()
         );
         assert_eq!(marker_count(f).await?, i64::from(settlement == "commit"));
         assert!(

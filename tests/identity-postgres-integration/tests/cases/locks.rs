@@ -122,6 +122,12 @@ async fn personal_page(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()>
         let caller = issued(f, "paged").await?;
         let subject = issued(f, "paged").await?;
         let actor = inspect(&f.store, tenant, &caller).await?;
+        let old_idle = if action == "activity" {
+            Some(sqlx::query_scalar::<_,i64>("UPDATE identity_authority.sessions SET idle_expires_at=issued_at+60 WHERE tenant_id=$1::uuid AND session_id=$2 RETURNING idle_expires_at")
+                .bind(tenant.to_string()).bind(subject.view().id.as_uuid()).fetch_one(&f.owner).await?)
+        } else {
+            None
+        };
         let writer = inspect(&f.store, tenant, &subject).await?;
         let mut gate = f.owner.begin().await?;
         let blocker = pid(&mut gate).await?;
@@ -167,6 +173,16 @@ async fn personal_page(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()>
         let page = list.await??;
         assert!(page.sessions.iter().any(|s| s.id == subject_id));
         write.await??;
+        if let Some(old) = old_idle {
+            assert!(
+                page.sessions
+                    .iter()
+                    .any(|s| s.id == subject_id && s.idle_expires_at == old)
+            );
+            let new:i64=sqlx::query_scalar("SELECT idle_expires_at FROM identity_authority.sessions WHERE tenant_id=$1::uuid AND session_id=$2")
+                .bind(tenant.to_string()).bind(subject_id.as_uuid()).fetch_one(&f.owner).await?;
+            assert!(new > old);
+        }
     }
     // Expiry of the original proof during the account wait cannot be renewed by a fresh read.
     let issued = issued(f, "paged").await?;
@@ -242,6 +258,9 @@ async fn collection<T>(
             .ok_or_else(|| anyhow::anyhow!("missing collection lock completion"))?,
     ))
 }
+async fn observed_wait_us(f: &Fixture, pid: i32) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()-min(waitstart))*1000000)::bigint FROM pg_locks WHERE pid=$1 AND NOT granted").bind(pid).fetch_one(&f.owner).await?)
+}
 async fn directory(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
     let actor = f.actor().await?;
     let tenant = f.key.tenant;
@@ -264,16 +283,17 @@ async fn directory(f: &Fixture, other: &IssuedSession) -> anyhow::Result<()> {
             .authenticate_session(binding(tenant), cookie, deadline())
             .await
     });
-    wait_for_blocked_backend(f, reader).await?;
+    let auth_pid = wait_for_blocked_backend(f, reader).await?;
+    let wait_us = observed_wait_us(f, auth_pid).await?;
     gate.commit().await?;
     let (page, acquired) = page.await??;
     let settled = Timer.now();
     assert_eq!(page.accounts.len(), 1);
     auth.await??;
     println!(
-        "IDENTITY_CONTROL slow_directory collection_to_ack_us={} authentication_us={}",
-        settled.duration_since(acquired).as_micros(),
-        start.elapsed().as_micros()
+        "IDENTITY_CONTROL slow_directory auth_lock_wait_lower_us={wait_us} collection_to_ack_us={} authentication_us={}",
+        (settled - acquired).as_micros(),
+        (Timer.now() - start).as_micros()
     );
     Ok(())
 }
@@ -383,6 +403,7 @@ async fn host_collection(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await??;
+    let wait_us = observed_wait_us(f, auth_pid).await?;
     release
         .send(())
         .map_err(|_| anyhow::anyhow!("host transaction ended early"))?;
@@ -390,10 +411,10 @@ async fn host_collection(
     let settled = Timer.now();
     auth.await??;
     println!(
-        "IDENTITY_CONTROL host_references={references} collection_to_ack_us={} admitted_to_ack_us={} authentication_us={}",
-        settled.duration_since(acquired).as_micros(),
-        settled.duration_since(admission).as_micros(),
-        start.elapsed().as_micros()
+        "IDENTITY_CONTROL host_references={references} auth_lock_wait_lower_us={wait_us} collection_to_ack_us={} admitted_to_ack_us={} authentication_us={}",
+        (settled - acquired).as_micros(),
+        (settled - admission).as_micros(),
+        (Timer.now() - start).as_micros()
     );
     assert!(!change.await??.enabled());
     Ok(())
@@ -403,9 +424,17 @@ async fn withdrawn_while_waiting(f: &Fixture) -> anyhow::Result<()> {
     use crate::federation_support as oidc;
     let fed = oidc::service(f);
     let provider = oidc::enabled(f, &fed).await?;
+    super::federation::link_fixture(f, &provider, "source-wait").await?;
     let state = oidc::begin(f, &fed, &provider).await?;
     let session = oidc::issued(oidc::finish(&fed, state, "source-wait").await?);
-    let proof = inspect(&f.store, f.key.tenant, &session).await?;
+    let session_id = session.view().id;
+    let before = f
+        .store
+        .list_sessions(f.actor().await?, None, 100, deadline())
+        .await?;
+    assert!(before.sessions.iter().any(|s| s.id == session_id));
+    let proof = f.actor().await?;
+    let local_id = proof.view().id;
     let admin = f.actor().await?;
     let mut gate = f.owner.begin().await?;
     let blocker = pid(&mut gate).await?;
@@ -421,11 +450,13 @@ async fn withdrawn_while_waiting(f: &Fixture) -> anyhow::Result<()> {
     });
     let writer = wait_for_blocked_backend(f, blocker).await?;
     let store = f.store.clone();
-    let page = tokio::spawn(async move { store.list_sessions(proof, None, 1, deadline()).await });
+    let page = tokio::spawn(async move { store.list_sessions(proof, None, 100, deadline()).await });
     wait_for_blocked_backend(f, writer).await?;
     gate.commit().await?;
     disable.await??;
-    assert!(matches!(page.await?, Err(AuthorityError::Rejected)));
+    let after = page.await??;
+    assert!(after.sessions.iter().any(|s| s.id == local_id));
+    assert!(after.sessions.iter().all(|s| s.id != session_id));
     Ok(())
 }
 

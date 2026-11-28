@@ -112,6 +112,7 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
         .await?;
     let svc = service.clone();
     let who = actor.clone();
+    let ledger_before = super::sessions::ledger_state(f).await?;
     let outcome = runtime
         .local_tx_until(binding(target), deadline(), move |tx| {
             Box::pin(async move {
@@ -167,6 +168,11 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     );
     assert_eq!(record.event().identity().tenant().to_string(), B);
     assert!(payload.get("password").is_none());
+    let ledger_after = super::sessions::ledger_state(f).await?;
+    assert_eq!(ledger_after.0 - ledger_before.0, i64::from(ledger));
+    assert_eq!(ledger_after.1 != ledger_before.1, ledger);
+    let linked:bool=sqlx::query_scalar("SELECT ledger_sequence IS NOT NULL FROM rss_audit.records WHERE tenant_id=$1::uuid ORDER BY position DESC LIMIT 1").bind(B).fetch_one(&f.owner).await?;
+    assert_eq!(linked, ledger);
     let issued = f
         .store
         .login_local(
@@ -189,6 +195,7 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     assert_eq!(proof.account(), account.key());
     // A host failure rolls back the account and its security event together.
     let events_before_rollback = f.events().await?;
+    let before_rollback = super::sessions::ledger_state(f).await?;
     let prepared = service
         .prepare_local_account(login("rolled-back"), password(), deadline())
         .await?;
@@ -221,6 +228,7 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     assert_eq!(count, 0);
     assert_eq!(f.events().await?, events_before_rollback);
     borrowed_failures(f, &runtime, &service, &actor, target).await?;
+    assert_eq!(super::sessions::ledger_state(f).await?, before_rollback);
     runtime.close().await;
     Ok(())
 }
@@ -255,7 +263,7 @@ async fn borrowed_failures(
                 assert_eq!(staged,1);
                 Err::<(),PgError>(e)
             }
-            _=>panic!("borrowed capacity exhaustion must return the transient storage error"),
+            _=>Err(sqlx::Error::Protocol("unexpected capacity outcome".into()).into()),
         }
     })).await;
     assert!(outcome.fold(

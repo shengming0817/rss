@@ -1,4 +1,5 @@
 //! Fixed operation schedule on the public Authority paths; DB setup is outside each sample.
+//! Run paired.py with immutable driver and runtime revisions for timing, allocations and diagnostics.
 use super::*;
 use futures::{StreamExt, TryStreamExt, stream};
 use rss_identity_core::directory::AccountQuery;
@@ -23,6 +24,7 @@ struct Inputs<'a> {
     withdrawn: Federation,
     subjects: &'a [Subject],
     credentials: Vec<SessionSecret>,
+    trust: std::collections::HashMap<TenantId, tokio::sync::Mutex<bool>>,
 }
 
 pub(super) async fn configure_trace(f: &Fixture) -> anyhow::Result<()> {
@@ -101,6 +103,7 @@ async fn request(
     work: Work,
     n: usize,
     fresh: &[SessionSecret],
+    fingerprint: Option<&mut bool>,
 ) -> anyhow::Result<(&'static str, &'static str)> {
     let i = (n / 4 + if work == Work::Active { 0 } else { n % 4 }) % input.subjects.len();
     let s = &input.subjects[i];
@@ -137,6 +140,21 @@ async fn request(
             input
                 .store
                 .list_sessions(proof().await?, None, 16, deadline())
+                .await
+                .map(drop),
+        ),
+        (Work::Directory, 3) if n % 8 == 7 => (
+            "healthy_login",
+            input
+                .store
+                .login_local(
+                    binding,
+                    login(&s.name),
+                    password(),
+                    source(),
+                    None,
+                    deadline(),
+                )
                 .await
                 .map(drop),
         ),
@@ -218,15 +236,17 @@ async fn request(
                 .map(drop),
         ),
         (Work::Trust, 0 | 2) => {
-            let fed = if n % 4 == 0 {
+            let current = fingerprint.ok_or_else(|| anyhow::anyhow!("trust controller absent"))?;
+            let fed = if *current {
                 &input.withdrawn
             } else {
                 input.trusted
             };
-            (
-                "reconcile",
-                fed.reconcile_assurance_profiles(binding, deadline()).await,
-            )
+            let result = fed.reconcile_assurance_profiles(binding, deadline()).await;
+            if result.is_ok() {
+                *current = !*current;
+            }
+            ("reconcile", result)
         }
         (Work::Trust, _) => (
             "audit_writer",
@@ -247,7 +267,9 @@ async fn request(
             "credential_rejected"
         }
         Err(AuthorityError::RateLimited { .. }) if work == Work::Password => "rate_limited",
-        Err(AuthorityError::Busy) if work == Work::Password => "password_busy",
+        Err(AuthorityError::Busy) if work == Work::Password || operation == "healthy_login" => {
+            "password_busy"
+        }
         Err(AuthorityError::RolledBack(StorageFailure::Transient))
             if work == Work::Trust || work == Work::Password =>
         {
@@ -291,6 +313,13 @@ async fn round(
     count: usize,
     trace: bool,
 ) -> anyhow::Result<serde_json::Value> {
+    if work == Work::Password {
+        f.reset_attempts().await?;
+        for &tenant in input.trust.keys() {
+            sqlx::query("INSERT INTO identity_authority.attempts SELECT $1::uuid,'cap:'||i,1,clock_timestamp()+interval '1 hour' FROM generate_series(1,9990) i")
+                .bind(tenant.to_string()).execute(&f.owner).await?;
+        }
+    }
     let fresh = sessions(f, input, work, count).await?;
     let cancel = Default::default();
     let end = deadline();
@@ -298,7 +327,11 @@ async fn round(
     let held = if matches!(work, Work::Password | Work::Trust) {
         Some(
             f.audit_budget
-                .reserve(8, 1024 * 1024 - 600, &control)
+                .reserve(
+                    8,
+                    1024 * 1024 - if work == Work::Password { 1200 } else { 600 },
+                    &control,
+                )
                 .await?,
         )
     } else {
@@ -311,8 +344,14 @@ async fn round(
         .map(|n| {
             let fresh = &fresh;
             async move {
+                // One product trust publisher per tenant. Hold configuration stable across its
+                // reconciliation. Failed admission preserves the previous fingerprint.
+                let mut state=if work==Work::Trust && n%2==0 {
+                    let i=(n/4+n%4)%input.subjects.len();
+                    Some(input.trust[&input.subjects[i].key.tenant].lock().await)
+                }else{None};
                 let t = Instant::now();
-                let future = request(input, work, n, fresh);
+                let future = request(input, work, n, fresh,state.as_deref_mut());
                 let ((result, allocs, bytes), plan) = if trace {
                     let (result, plan) = mixed_plan::measure(future).await;
                     ((result, 0, 0), plan)
@@ -323,6 +362,13 @@ async fn round(
                     )
                 };
                 let (op, outcome) = result?;
+                if trace {
+                    anyhow::ensure!(plan["wire_rows"].as_u64().unwrap_or(0)>0 && plan["plans"].as_u64().unwrap_or(0)>0,
+                        "missing SQLx diagnostic overlay or PG plans; run the paired measurement driver");
+                    if (op=="reconcile" || op=="healthy_login" || op=="audit_writer") && outcome=="ok" {
+                        anyhow::ensure!(plan["prepared_bytes"].as_u64().unwrap_or(0)>0,"successful writer did not emit prepared Audit bytes");
+                    }
+                }
                 anyhow::Ok(json!([
                     n,
                     op,
@@ -338,6 +384,12 @@ async fn round(
         .try_collect::<Vec<_>>()
         .await?;
     let wall = started.elapsed().as_micros();
+    if work == Work::Directory && lanes == 1 {
+        anyhow::ensure!(
+            rows.iter().any(|r| r[1] == "healthy_login" && r[2] == "ok"),
+            "unpressured login control never committed"
+        );
+    }
     let stop = clock_us(f).await?;
     drop(held);
     Ok(
@@ -368,7 +420,7 @@ pub(super) async fn run(
         runtime.clone(),
         Arc::new(PasswordKdf::new(
             NonZeroUsize::MIN,
-            NonZeroU64::new(128 * 1024 * 1024).unwrap(),
+            (128u64 * 1024 * 1024).try_into()?,
         )?),
         config.with_oidc(oidc::ScriptedOidc::new(false)),
         binding(f.key.tenant),
@@ -388,7 +440,11 @@ pub(super) async fn run(
                 deadline(),
             )
             .await?;
-        f.policy.managers.write().unwrap().push(s.key);
+        f.policy
+            .managers
+            .write()
+            .map_err(|_| anyhow::anyhow!("fixture policy lock"))?
+            .push(s.key);
         credentials.push(oidc::secret(&issued));
     }
     let input = Inputs {
@@ -397,15 +453,13 @@ pub(super) async fn run(
         withdrawn: oidc::service_on(other, oidc::settings().redirect_uri()),
         subjects,
         credentials,
+        trust: subjects
+            .iter()
+            .map(|s| (s.key.tenant, tokio::sync::Mutex::new(true)))
+            .collect(),
     };
     let diagnostic = trace || std::env::var_os("RSS_MIX_ALLOCATIONS").is_some();
     for work in [Work::Directory, Work::Active, Work::Trust, Work::Password] {
-        if work == Work::Password {
-            for tenant in [f.key.tenant, f.system_key.tenant] {
-                sqlx::query("INSERT INTO identity_authority.attempts SELECT $1::uuid,'cap:'||i,1,clock_timestamp()+interval '1 hour' FROM generate_series(1,greatest(0,9998-(SELECT count(*)::int FROM identity_authority.attempts WHERE tenant_id=$1::uuid)-(SELECT count(*)::int FROM identity_authority.password_attempts WHERE tenant_id=$1::uuid))) i")
-                    .bind(tenant.to_string()).execute(&f.owner).await?;
-            }
-        }
         for lanes in [1, 8, 16] {
             round(f, &input, work, lanes, 16, false).await?;
             for rep in 0..if diagnostic { 1 } else { 3 } {

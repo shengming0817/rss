@@ -1,51 +1,77 @@
-"""Project isolated PG logs to timing/counter samples; never emit SQL or parameters."""
+"""Classify actual PG lock waits and client lock-statement completion to settlement."""
 import json
 import re
 import subprocess
 import sys
 from locks import ACQUIRED, DURATION, records
 
-def scope(sql):
-    for name, needle in (("receipt_clock", "kind='receipt_clock'"), ("session_guard", "identity_authority.lock_session("),
-            ("ledger", "rss_ledger.lock"), ("tenant", "identity_authority.tenants"),
-            ("account", "identity_authority.accounts"), ("session", "identity_authority.sessions")):
-        if needle in sql and ("for " in sql or name in ("ledger","session_guard")):
-            return name
+
+def scope(query):
+    if "rss_ledger.prepare_append" in query:
+        return "ledger"
+    if "identity_authority.lock_session(" in query:
+        return "session_guard"
+    if "for " in query:
+        for kind, needle in (("receipt_clock", "kind='receipt_clock'"),
+                             ("tenant", "identity_authority.tenants"),
+                             ("account", "identity_authority.accounts"),
+                             ("session", "identity_authority.sessions")):
+            if needle in query:
+                return kind
     return None
 
+
 def emit(db, ts, kind, *values):
-    print("MIX_PG", json.dumps([db,ts,kind,*values],separators=(",",":")))
+    print("MIX_PG", json.dumps([db, ts, kind, *values], separators=(",", ":")))
+
 
 def scan(lines):
-    locks={}
-    for clock,pid,db,level,msg in records(lines):
-        if level!="LOG":
+    transactions = {}
+    seen_ledger = False
+    for clock, pid, db, level, message in records(lines):
+        key = (db, pid)
+        ts = round(float(clock) * 1_000_000)
+        tx = transactions.get(key)
+        if level == "CONTEXT" and tx and tx["waits"]:
+            relation = re.search(r'(?:locking|updating) tuple .*?in relation "(\w+)"', message)
+            if relation:
+                tx["waits"][-1][2] = relation[1]
+        if level != "LOG":
             continue
-        ts=round(float(clock)*1_000_000)
-        key=(db,pid)
-        acquired=ACQUIRED.match(msg)
-        if acquired:
-            emit(db,ts,"wait_us",round(float(acquired[1])*1000))
-        match=DURATION.match(" ".join(msg.split()))
+        acquired = ACQUIRED.match(message)
+        if acquired and tx:
+            tx["waits"].append([ts, round(float(acquired[1]) * 1000), None])
+            continue
+        match = DURATION.match(" ".join(message.split()))
         if not match:
             continue
-        sql=match[2].lower().strip()
-        emit(db,ts,"client_statement",1)
-        if sql.startswith("begin"):
-            locks[key]={}
-        elif sql.startswith(("commit","rollback")):
-            for kind,stamp in locks.pop(key,{}).items():
-                emit(db,ts,"hold_to_settlement_us",kind,ts-stamp)
-        elif key in locks:
-            kind=scope(sql)
-            if kind:
-                locks[key].setdefault(kind,ts)
+        query = match[2].lower().strip()
+        if query.startswith("begin"):
+            transactions[key] = {"waits": [], "locks": {}}
+            continue
+        if not tx:
+            continue
+        kind = scope(query)
+        for at, wait, relation in tx["waits"]:
+            emit(db, at, "wait_us", wait, kind or "other_statement", relation)
+        tx["waits"].clear()
+        if kind:
+            tx["locks"].setdefault(kind, ts)
+            seen_ledger |= kind == "ledger"
+        if query.startswith(("commit", "rollback")):
+            for name, stamp in tx["locks"].items():
+                emit(db, ts, "hold_to_settlement_us", name, ts-stamp)
+            del transactions[key]
+    if not seen_ledger:
+        raise ValueError("missing Ledger head-lock SQL in mixed trace")
 
-if __name__=="__main__":
-    ids=subprocess.check_output(["docker","ps","-q","--filter","network="+sys.argv[1]],text=True).split()
-    if len(ids)!=1:
+
+if __name__ == "__main__":
+    ids = subprocess.check_output(["docker", "ps", "-q", "--filter", "network="+sys.argv[1]], text=True).split()
+    if len(ids) != 1:
         raise RuntimeError("expected one isolated PG container")
-    with subprocess.Popen(["docker","logs",ids[0]],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as child:
+    with subprocess.Popen(["docker", "logs", ids[0]], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True) as child:
         scan(child.stdout)
         if child.wait():
             raise RuntimeError("could not read PG logs")

@@ -33,7 +33,7 @@ pub async fn rotation(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn ledger_state(f: &Fixture) -> anyhow::Result<(i64, serde_json::Value)> {
+pub(super) async fn ledger_state(f: &Fixture) -> anyhow::Result<(i64, serde_json::Value)> {
     Ok(sqlx::query_as("SELECT (SELECT count(*) FROM rss_ledger.entries),coalesce(jsonb_agg(to_jsonb(h) ORDER BY tenant_id,chain_id),'[]') FROM rss_ledger.heads h").fetch_one(&f.owner).await?)
 }
 #[allow(

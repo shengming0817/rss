@@ -275,7 +275,11 @@ async fn reference_visible(
     })).await?)
 }
 
-async fn link_fixture(f: &Fixture, p: &ProviderView, subject: &str) -> anyhow::Result<()> {
+pub(super) async fn link_fixture(
+    f: &Fixture,
+    p: &ProviderView,
+    subject: &str,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO identity_authority.external_identities VALUES ($1::uuid,$2,$3,$4::uuid,$5,$6)",
     )

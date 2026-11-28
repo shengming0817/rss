@@ -296,6 +296,7 @@ pub async fn receipt_visibility_expiry_and_uncertain_writes(
     advance(&f, start).await?;
     let c = change(operation(start - 299_999), 0);
     let actor = f.actor().await?;
+    let audit = f.events().await?;
     f.runtime
         .inject_next_transaction_fault(PgTransactionFault::CommitPending);
     assert!(matches!(
@@ -315,7 +316,7 @@ pub async fn receipt_visibility_expiry_and_uncertain_writes(
             .await?
             .is_none()
     );
-    let audit = f.events().await?;
+    assert_eq!(f.events().await?, audit);
     let actor = f.actor().await?;
     f.runtime
         .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);

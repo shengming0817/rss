@@ -158,6 +158,7 @@ pub(crate) enum SessionAccess {
     Provider(rss_identity_core::federation::ProviderId),
     SharedAccount(AccountKey),
     SessionList,
+    HostSessionList,
 }
 
 pub(crate) async fn lock_session(
@@ -181,6 +182,7 @@ pub(crate) async fn lock_session(
         ),
         SessionAccess::SharedAccount(key) => ("shared_account", Some(key.principal.as_uuid())),
         SessionAccess::SessionList => ("session_list", None),
+        SessionAccess::HostSessionList => ("host_session_list", None),
     };
     let found: bool = sqlx::query_scalar("SELECT identity_authority.lock_session($1,$2,$3,$4,$5)")
         .bind(digest.map(|d| d.as_slice()))
