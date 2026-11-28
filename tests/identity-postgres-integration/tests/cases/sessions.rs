@@ -40,7 +40,7 @@ async fn ledger_state(f: &Fixture) -> anyhow::Result<(i64, serde_json::Value)> {
     clippy::cognitive_complexity,
     reason = "test fixture and ordered assertions"
 )]
-pub async fn audit_settlement(f: &Fixture) -> anyhow::Result<()> {
+pub async fn audit_settlement(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     let session = f.login().await?;
     let ledger_before = ledger_state(f).await?;
     let before = f.events().await?;
@@ -82,9 +82,12 @@ pub async fn audit_settlement(f: &Fixture) -> anyhow::Result<()> {
             .fetch_one(&f.owner)
             .await?;
     assert!(total > before);
-    assert_eq!(total, linked);
+    assert_eq!(linked, if ledger { total } else { 0 });
     let (entries, heads) = ledger_state(f).await?;
-    assert_eq!(entries - ledger_before.0, total - before);
-    assert_ne!(heads, ledger_before.1);
+    assert_eq!(
+        entries - ledger_before.0,
+        if ledger { total - before } else { 0 }
+    );
+    assert_eq!(heads != ledger_before.1, ledger);
     Ok(())
 }

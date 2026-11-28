@@ -10,9 +10,11 @@ mod cases {
     pub mod capacity;
     pub mod federation;
     pub mod federation_cost;
+    pub mod locks;
     pub mod one_time;
     pub mod platform_page;
     pub mod provisioning;
+    pub mod receipts;
     pub mod roles;
     pub mod sessions;
     pub mod transactions;
@@ -35,6 +37,7 @@ async fn identity_postgres() -> anyhow::Result<()> {
     cases::roles::check_delegation(&f).await?;
     cases::roles::capacity_definer(&f).await?;
     cases::sessions::rotation(&f).await?;
+    cases::sessions::audit_settlement(&f, false).await?;
     cases::web_credentials::run(&f).await?;
     cases::transactions::borrowed(&f).await?;
     cases::one_time::webauthn(&f).await?;
@@ -45,7 +48,7 @@ async fn identity_postgres() -> anyhow::Result<()> {
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::federation::step_up(&f).await?;
-    cases::provisioning::provisioning(&f).await?;
+    cases::provisioning::provisioning(&f, false).await?;
     f.close().await;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
@@ -65,7 +68,46 @@ async fn identity_postgres() -> anyhow::Result<()> {
     )?));
     let f = support::Fixture::new(&pg, ledger).await?;
     f.bootstrap().await?;
-    cases::sessions::audit_settlement(&f).await?;
+    cases::sessions::audit_settlement(&f, true).await?;
+    cases::provisioning::provisioning(&f, true).await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_profile_receipts() -> anyhow::Result<()> {
+    let network = testkit::bridge_network("identity-receipts").await?;
+    let pg = testkit::postgres_tls(
+        testkit::NetworkAttachment {
+            network: network.name(),
+            dns_name: "identity-pg",
+        },
+        testkit::PgTlsServerIdentity::MatchingHost,
+    )
+    .await?;
+    use cases::receipts::*;
+    admission_after_quota_changes_and_concurrent_reclamation(&pg).await?;
+    receipt_visibility_expiry_and_uncertain_writes(&pg).await?;
+    receipt_lookup_keeps_original_proof_deadline_while_waiting(&pg).await?;
+    concurrent_accounts_share_one_operation_id_namespace(&pg).await?;
+    receipt_write_deadline_covers_receipt_insert_wait(&pg).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_session_locks() -> anyhow::Result<()> {
+    let network = testkit::bridge_network("identity-locks").await?;
+    let pg = testkit::postgres_tls(
+        testkit::NetworkAttachment {
+            network: network.name(),
+            dns_name: "identity-pg",
+        },
+        testkit::PgTlsServerIdentity::MatchingHost,
+    )
+    .await?;
+    let f = support::Fixture::new(&pg, Integrity::Plain).await?;
+    f.bootstrap().await?;
+    cases::locks::run(&f).await?;
     f.close().await;
     Ok(())
 }
