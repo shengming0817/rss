@@ -87,7 +87,7 @@ pub async fn borrowed(f: &Fixture) -> anyhow::Result<()> {
             } else {
                 tx.rollback().await?;
             }
-            anyhow::Ok(())
+            anyhow::Ok(Timer.now())
         });
         let (pid, before, after) = admitted.await?;
         let store = f.store.clone();
@@ -96,21 +96,29 @@ pub async fn borrowed(f: &Fixture) -> anyhow::Result<()> {
                 async move { store.revoke_current_session(revoke_actor, deadline()).await },
             );
         wait_for_blocked_backend(f, pid).await?;
-        if settlement == "cancel" {
+        let ack = if settlement == "cancel" {
             host.abort();
             assert!(host.await.err().is_some_and(|e| e.is_cancelled()));
+            None
         } else {
             finish
                 .send(settlement == "commit")
                 .map_err(|_| anyhow::anyhow!("host ended early"))?;
-            host.await??;
-        }
+            Some(host.await??)
+        };
         revoke.await??;
-        println!(
-            "IDENTITY_CONTROL host={settlement} admission_us={} admission_to_release_observed_us={}",
-            (after - before).as_micros(),
-            (rss_request_context::Clock::now(&Timer) - after).as_micros()
-        );
+        if let Some(ack) = ack {
+            println!(
+                "IDENTITY_CONTROL host={settlement} admission_us={} admission_to_owner_ack_us={}",
+                (after - before).as_micros(),
+                (ack - after).as_micros()
+            );
+        } else {
+            println!(
+                "IDENTITY_CONTROL host=cancel admission_to_release_observed_upper_us={}",
+                (rss_request_context::Clock::now(&Timer) - after).as_micros()
+            );
+        }
         assert_eq!(marker_count(f).await?, i64::from(settlement == "commit"));
         assert!(
             f.store
