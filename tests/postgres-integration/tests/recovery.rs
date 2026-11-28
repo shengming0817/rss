@@ -899,18 +899,16 @@ async fn corrupt_outbox(
             .settle(claim, OutboxSettlement::DeadLetter, deadline())
             .await?;
     }
-    let rows = page(operator, Query::list(tenant(), Source::Outbox, 32, None)?).await?;
-    assert!(rows.entries.iter().any(
-        |e| e.message.as_str() == "inspect-neighbor" && matches!(e.details, Details::Outbox(_))
-    ));
-    let bad = rows
-        .entries
-        .into_iter()
-        .find(|e| e.message.as_str() == "inspect-bad")
-        .context("isolated header missing")?;
-    assert!(
-        matches!(bad.details,Details::CorruptOutbox{domain: ref d,partition:None,eligibility:Eligibility::WithinWindow,..} if *d==domain)
-    );
+    inspect_corrupt_outbox(operator, owner, domain).await
+}
+
+async fn inspect_corrupt_outbox(
+    operator: &PgRecoveryStore<Key>,
+    owner: &sqlx::PgPool,
+    domain: MessagingDomain,
+) -> anyhow::Result<()> {
+    let binding = crate::execution(tenant(), 1);
+    let bad = inspect_mixed_page(operator, &domain).await?;
     let retry = request(bad.target.clone(), bad.version, Action::Redrive).await?;
     assert_eq!(
         failure(operator.mutate(binding, &retry, deadline()).await),
@@ -943,6 +941,25 @@ async fn corrupt_outbox(
         }]
     ));
     Ok(())
+}
+
+async fn inspect_mixed_page(
+    operator: &PgRecoveryStore<Key>,
+    domain: &MessagingDomain,
+) -> anyhow::Result<Entry> {
+    let rows = page(operator, Query::list(tenant(), Source::Outbox, 32, None)?).await?;
+    assert!(rows.entries.iter().any(
+        |e| e.message.as_str() == "inspect-neighbor" && matches!(e.details, Details::Outbox(_))
+    ));
+    let bad = rows
+        .entries
+        .into_iter()
+        .find(|e| e.message.as_str() == "inspect-bad")
+        .context("isolated header missing")?;
+    assert!(
+        matches!(bad.details,Details::CorruptOutbox{domain: ref d,partition:None,eligibility:Eligibility::WithinWindow,..} if d==domain)
+    );
+    Ok(bad)
 }
 
 async fn concurrent_replay(

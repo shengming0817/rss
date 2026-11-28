@@ -112,58 +112,64 @@ pub(super) async fn corrupt_heads(f: &Fixture) -> anyhow::Result<()> {
     .await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET envelope='{}' WHERE message_id='quarantine-envelope'").execute(&f.owner).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET fingerprint=decode(repeat('bb',32),'hex') WHERE message_id='quarantine-digest'").execute(&f.owner).await?;
+    check_quarantine_batch(f, 3).await?;
+    f.append("quarantine-healthy-new", "orders").await?;
+    check_quarantine_batch(f, 1).await?;
+    retained_quarantine(f).await
+}
+
+async fn check_quarantine_batch(f: &Fixture, expected: usize) -> anyhow::Result<()> {
     let binding = crate::execution(tenant(), 1);
     let limit = NonZeroUsize::try_from(3usize)?;
-    for restarted in [false, true] {
-        let worker = Arc::new(
-            PgRuntime::connect_consumer(
-                f.config.clone().with_pool_limits(0, 4),
-                Timer::new(),
-                fence_fixture::storage(),
-            )
-            .await?,
-        );
-        let projection = Fixture::projection_on(
-            worker.clone(),
-            Effect {
-                gate: None,
-                reject: false,
-                fail: false,
-            },
+    let worker = Arc::new(
+        PgRuntime::connect_consumer(
+            f.config.clone().with_pool_limits(0, 4),
+            Timer::new(),
+            fence_fixture::storage(),
+        )
+        .await?,
+    );
+    let projection = Fixture::projection_on(
+        worker.clone(),
+        Effect {
+            gate: None,
+            reject: false,
+            fail: false,
+        },
+    )
+    .await?;
+    let batch = projection
+        .project_batch(
+            binding,
+            &HealthyIngress,
+            limit,
+            deadline(),
+            Duration::from_secs(5),
         )
         .await?;
-        if restarted {
-            f.append("quarantine-healthy-new", "orders").await?;
-        }
-        let batch = projection
-            .project_batch(
-                binding,
-                &HealthyIngress,
-                limit,
-                deadline(),
-                Duration::from_secs(5),
-            )
-            .await?;
-        use futures::{Stream, StreamExt};
-        let expected = if restarted { 1 } else { 3 };
-        assert_eq!(batch.size_hint(), (expected, Some(expected)));
-        let items = batch.collect::<Vec<_>>().await;
-        assert_eq!(items.len(), expected);
-        for item in items {
-            assert_eq!(item.tenant_id(), tenant());
-            match item.message_id().as_str() {
-                "quarantine-healthy" | "quarantine-healthy-new" => {
-                    committed_projection(item.into_outcome()?)?;
-                }
-                "quarantine-envelope" | "quarantine-digest" => assert!(matches!(
-                    item.into_outcome()?,
-                    PgProjectionOutcome::SourceCorrupt
-                )),
-                _ => anyhow::bail!("unexpected source"),
+    use futures::{Stream, StreamExt};
+
+    assert_eq!(batch.size_hint(), (expected, Some(expected)));
+    let items = batch.collect::<Vec<_>>().await;
+    assert_eq!(items.len(), expected);
+    for item in items {
+        assert_eq!(item.tenant_id(), tenant());
+        match item.message_id().as_str() {
+            "quarantine-healthy" | "quarantine-healthy-new" => {
+                committed_projection(item.into_outcome()?)?;
             }
+            "quarantine-envelope" | "quarantine-digest" => assert!(matches!(
+                item.into_outcome()?,
+                PgProjectionOutcome::SourceCorrupt
+            )),
+            _ => anyhow::bail!("unexpected source"),
         }
-        worker.close().await;
     }
+    worker.close().await;
+    Ok(())
+}
+
+async fn retained_quarantine(f: &Fixture) -> anyhow::Result<()> {
     for id in ["quarantine-healthy", "quarantine-healthy-new"] {
         assert_eq!(
             f.state(id).await?,

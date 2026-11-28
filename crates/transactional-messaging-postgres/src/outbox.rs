@@ -537,7 +537,7 @@ impl<R> PgOutboxStore<R> {
         #[cfg(feature = "recovery")]
         let started = self.writer.runtime.timer.now();
         let (batch, progress) = self.writer.runtime.relay(binding, cutoff, move |connection| Box::pin(async move {
-                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, dr_digest_matches FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
+                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_intact FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
                     .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
                 use rss_transactional_messaging::outbox::OutboxScanProgress;
                 let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")

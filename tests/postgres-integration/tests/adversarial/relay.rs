@@ -67,6 +67,15 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         .await?;
         assert_eq!(actual, expected);
     }
+    mixed_sources(runtime.clone(), owner, budget).await?;
+    fencing::run(runtime, owner, budget).await
+}
+
+async fn mixed_sources(
+    runtime: Arc<PgRuntime>,
+    owner: &sqlx::PgPool,
+    budget: DeliveryBudget,
+) -> anyhow::Result<()> {
     let tenant = crate::fixture_tenant();
     let store = seed(
         runtime.clone(),
@@ -84,14 +93,7 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         budget,
     )
     .await?;
-    let mut forced = owner.begin().await?;
-    let denied = sqlx::query("SELECT rss_transactional_messaging.settle_outbox(tenant_id,seq,lease_token,(extract(epoch FROM lease_until)*1000000)::bigint,'source_corrupt',NULL)
-        FROM rss_transactional_messaging.claim_outbox(current_setting('rss.tenant_id')::uuid,'broker-mixed',1,64,60000)")
-        .fetch_all(&mut *forced).await;
-    assert!(
-        matches!(denied, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("PZ005"))
-    );
-    forced.rollback().await?;
+    deny_unproven_quarantine(owner).await?;
     seed(
         runtime.clone(),
         "broker-replaced",
@@ -100,6 +102,45 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
         budget,
     )
     .await?;
+    replace_sources(owner, tenant).await?;
+    let publisher = MemoryPublisher::new([PublishOutcome::Confirmed(())]);
+    let report = relay_once(
+        crate::execution(crate::fixture_tenant(), 1),
+        &*store,
+        &publisher,
+        &Timer::new(),
+        &Emitter,
+        std::num::NonZeroUsize::try_from(3usize)?,
+    )
+    .await?;
+    assert_eq!(report.published(), 1);
+    assert_eq!(
+        publisher.message_ids(),
+        [MessageId::parse("broker-healthy")?]
+    );
+    let isolated: bool=sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-corrupt'").fetch_one(owner).await?;
+    assert!(isolated);
+    let replaced: bool = sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-replaced'").fetch_one(owner).await?;
+    assert!(replaced);
+    Ok(())
+}
+
+async fn deny_unproven_quarantine(owner: &sqlx::PgPool) -> anyhow::Result<()> {
+    let mut forced = owner.begin().await?;
+    let denied = sqlx::query("SELECT rss_transactional_messaging.settle_outbox(tenant_id,seq,lease_token,(extract(epoch FROM lease_until)*1000000)::bigint,'source_corrupt',NULL)
+        FROM rss_transactional_messaging.claim_outbox(current_setting('rss.tenant_id')::uuid,'broker-mixed',1,64,60000)")
+        .fetch_all(&mut *forced).await;
+    assert!(
+        matches!(denied, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("PZ005"))
+    );
+    forced.rollback().await?;
+    Ok(())
+}
+
+async fn replace_sources(
+    owner: &sqlx::PgPool,
+    tenant: rss_request_context::TenantId,
+) -> anyhow::Result<()> {
     let template = message("broker-replaced");
     let original = template.metadata();
     let replacement = MessageEnvelope::new(
@@ -123,26 +164,7 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
     sqlx::query("UPDATE rss_transactional_messaging.outbox dst SET envelope=src.envelope,payload=src.payload,fingerprint=src.fingerprint,
         body_digest=src.body_digest,authored_evidence=src.authored_evidence FROM rss_transactional_messaging.outbox src
         WHERE dst.message_id='broker-corrupt' AND src.message_id='broker-healthy'").execute(owner).await?;
-    let publisher = MemoryPublisher::new([PublishOutcome::Confirmed(())]);
-    let report = relay_once(
-        crate::execution(crate::fixture_tenant(), 1),
-        &*store,
-        &publisher,
-        &Timer::new(),
-        &Emitter,
-        std::num::NonZeroUsize::try_from(3usize)?,
-    )
-    .await?;
-    assert_eq!(report.published(), 1);
-    assert_eq!(
-        publisher.message_ids(),
-        [MessageId::parse("broker-healthy")?]
-    );
-    let isolated: bool=sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-corrupt'").fetch_one(owner).await?;
-    assert!(isolated);
-    let replaced: bool = sqlx::query_scalar("SELECT source_corrupt AND status='dead_letter' FROM rss_transactional_messaging.outbox WHERE message_id='broker-replaced'").fetch_one(owner).await?;
-    assert!(replaced);
-    fencing::run(runtime, owner, budget).await
+    Ok(())
 }
 
 async fn seed(
