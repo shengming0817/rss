@@ -534,7 +534,8 @@ async fn retired_receipts_and_interleaved_journal() -> anyhow::Result<()> {
     };
     assert_eq!(
         reference(rss_projection::Position::new(0)?)
-            .unwrap_err()
+            .err()
+            .context("zero journal position admitted")?
             .kind(),
         ErrorKind::InvalidInput
     );
