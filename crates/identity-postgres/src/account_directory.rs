@@ -58,13 +58,16 @@ fn column(field: Field) -> &'static str {
         _ => unreachable!("checked scalar field"),
     }
 }
-// Cursor positions and text search use the public canonical rendering of a UUID.
-fn ordered_column(field: Field) -> &'static str {
+fn search_column(field: Field) -> &'static str {
     if field == Field::PrincipalId {
         "\"principalId\"::text COLLATE \"C\""
     } else {
         column(field)
     }
+}
+
+fn uuid_operand(value: &str) -> Result<uuid::Uuid, MutationError> {
+    uuid::Uuid::parse_str(value).map_err(|_| MutationError::InvalidInput)
 }
 
 fn operand(
@@ -75,7 +78,7 @@ fn operand(
     if field.boolean() {
         sql.push_bind(value == "true");
     } else if field == Field::PrincipalId {
-        sql.push_bind(uuid::Uuid::parse_str(value).map_err(|_| MutationError::InvalidInput)?);
+        sql.push_bind(uuid_operand(value)?);
     } else {
         sql.push_bind(value.to_owned());
     }
@@ -173,7 +176,7 @@ fn filter(sql: &mut QueryBuilder<Postgres>, expression: &Expression) -> Result<(
                 });
             } else if operator == "=icontains=" {
                 sql.push("strpos(lower(")
-                    .push(ordered_column(*field))
+                    .push(search_column(*field))
                     .push("),lower(")
                     .push_bind(values[0].clone())
                     .push("))>0");
@@ -213,12 +216,11 @@ fn position(
     } else if field.boolean() {
         sql.push_bind(value.as_bool().ok_or(MutationError::InvalidInput)?);
     } else {
-        sql.push_bind(
-            value
-                .as_str()
-                .ok_or(MutationError::InvalidInput)?
-                .to_owned(),
-        );
+        operand(
+            sql,
+            field,
+            value.as_str().ok_or(MutationError::InvalidInput)?,
+        )?;
     }
     Ok(())
 }
@@ -234,21 +236,27 @@ fn after(
         }
         sql.push("(");
         for (prefix, value) in values.iter().enumerate().take(index) {
-            sql.push(ordered_column(query.sort()[prefix].field))
-                .push(" IS NOT DISTINCT FROM ");
-            position(sql, query.sort()[prefix].field, value)?;
+            let field = query.sort()[prefix].field;
+            sql.push(column(field))
+                .push(if field == Field::PrincipalId {
+                    " = "
+                } else {
+                    " IS NOT DISTINCT FROM "
+                });
+            position(sql, field, value)?;
             sql.push(" AND ");
         }
         if values[index].is_null() {
             sql.push("false");
         } else {
             sql.push("(")
-                .push(ordered_column(sort.field))
+                .push(column(sort.field))
                 .push(if sort.descending { " < " } else { " > " });
             position(sql, sort.field, &values[index])?;
-            sql.push(" OR ")
-                .push(ordered_column(sort.field))
-                .push(" IS NULL)");
+            if sort.field != Field::PrincipalId {
+                sql.push(" OR ").push(column(sort.field)).push(" IS NULL");
+            }
+            sql.push(")");
         }
         sql.push(")");
     }
@@ -420,12 +428,13 @@ impl Authority {
                             .iter()
                             .zip(&seek.position)
                             .any(|(sort, value)| {
-                                !value.is_null()
-                                    && if sort.field.boolean() {
-                                        !value.is_boolean()
-                                    } else {
-                                        !value.is_string()
-                                    }
+                                if value.is_null() {
+                                    sort.field == Field::PrincipalId
+                                } else if sort.field.boolean() {
+                                    !value.is_boolean()
+                                } else {
+                                    !value.is_string()
+                                }
                             })
                     {
                         return Err(MutationError::InvalidInput);
