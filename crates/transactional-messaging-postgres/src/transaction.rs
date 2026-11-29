@@ -387,13 +387,18 @@ impl PgRuntime {
             "reclaim_published_bodies",
             "outbox_source_intact",
         ] {
-            query = query.bind(crate::consumer_profile::function_body(crate::MIGRATION_SQL, name)?);
+            query = query.bind(crate::consumer_profile::function_body(
+                crate::MIGRATION_SQL,
+                name,
+            )?);
         }
         let valid = within(&self.timer, cutoff, |_| query.fetch_one(&self.pool))
             .await?
             .map_err(PgError::probe)?;
         if !valid {
-            return Err(PgError::IncompatibleStorageContract(PgStorageContractFailure::Functions));
+            return Err(PgError::IncompatibleStorageContract(
+                PgStorageContractFailure::Functions,
+            ));
         }
         Ok(())
     }

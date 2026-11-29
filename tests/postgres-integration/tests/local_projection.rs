@@ -9,6 +9,8 @@ mod fence_fixture;
 mod leases;
 #[path = "local_projection/scale.rs"]
 mod scale;
+#[path = "local_projection/service_identity.rs"]
+mod service_identity;
 #[path = "../../fixtures/message_recovery.rs"]
 mod support;
 use rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus as Status;
@@ -230,12 +232,20 @@ impl Fixture {
         runtime: Arc<PgRuntime>,
         effect: Effect,
     ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
+        Self::projection_for(runtime, effect, domain()?, group()?).await
+    }
+    async fn projection_for(
+        runtime: Arc<PgRuntime>,
+        effect: Effect,
+        domain: MessagingDomain,
+        group: ConsumerGroup,
+    ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
         let capture = PgRecoveryCapture::new(runtime, Arc::new(Key(1)), deadline()).await?;
         Ok(Arc::new(
             PgLocalProjection::new(
                 capture,
-                group()?,
-                domain()?,
+                group,
+                domain,
                 effect,
                 DeliveryBudget::new(
                     Duration::from_secs(2),
@@ -256,7 +266,7 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_projection_atomicity_scope_and_recovery() -> anyhow::Result<()> {
+async fn local_projection_atomicity_and_recovery() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false))).await??;
     Ok(())
 }
@@ -293,7 +303,7 @@ async fn run(scale_only: bool) -> anyhow::Result<()> {
         .max_connections(6)
         .connect_with(options.clone())
         .await?;
-    sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_other LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
+    sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
     let candidate = std::env::var("RSS_LOCAL_PROJECTION_EXAMPLE").ok();
     if let Some(binary) = &candidate {
         let mut input =
@@ -304,10 +314,8 @@ async fn run(scale_only: bool) -> anyhow::Result<()> {
     } else {
         sqlx::raw_sql(MIGRATION_SQL).execute(&owner).await?;
         let mut tx = owner.begin().await?;
-        grant_local_projection(&mut tx, "projection_worker", &domain()?, &group()?).await?;
-        grant_consumer(&mut tx, "projection_other").await?;
+        grant_consumer(&mut tx, "projection_worker").await?;
         tx.commit().await?;
-        sqlx::raw_sql("GRANT projection_other TO projection_worker; GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO projection_other").execute(&owner).await?;
     }
     sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_producer; GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO projection_producer; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO projection_producer;").execute(&owner).await?;
     sqlx::raw_sql("GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO projection_worker; CREATE TABLE public.effect_a(id text PRIMARY KEY); CREATE TABLE public.effect_b(id text PRIMARY KEY); GRANT INSERT ON public.effect_a TO projection_worker;").execute(&owner).await?;
@@ -358,17 +366,25 @@ async fn run(scale_only: bool) -> anyhow::Result<()> {
         config: worker_config,
     };
     if let Some(binary) = candidate {
-        for id in ["candidate-success", "candidate-unknown"] {
-            f.append(id, "orders").await?;
+        for (id, domain) in [
+            ("candidate-success", "orders"),
+            ("candidate-unknown", "billing"),
+        ] {
+            f.append(id, domain).await?;
         }
         let input =
             testkit::example_process::pg_input(&pg, "projection_worker", &tenant().to_string());
         testkit::example_process::run_binary(&binary, &input, Duration::from_secs(60)).await?;
-        for id in ["candidate-success", "candidate-unknown"] {
-            assert_eq!(
-                f.state(id).await?,
-                (1, 0, Some("succeeded".into()), "published".into())
-            );
+        for (id, domain, group) in [
+            ("candidate-success", "orders", "projection"),
+            ("candidate-unknown", "billing", "billing-projection"),
+        ] {
+            service_identity::receipt_matches(&f, id, domain, group).await?;
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.effect_a WHERE id=$1")
+                .bind(id)
+                .fetch_one(&f.owner)
+                .await?;
+            assert_eq!(count, 1);
         }
         eprintln!("external-provider-consumer PASS {binary}");
     } else {
@@ -425,6 +441,8 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
         Box::pin(leases::run(f)).await?;
         Box::pin(batch::run(f)).await?;
         Box::pin(success_and_duplicate(f)).await?;
+        Box::pin(service_identity::multiple_domains(f)).await?;
+        Box::pin(service_identity::broker_receipt(f)).await?;
         Box::pin(mismatched_execution_preserves_valid_source(f)).await?;
         Box::pin(ingress_rejection(f)).await?;
         Box::pin(batch::corrupt_heads(f)).await?;
@@ -435,7 +453,7 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
         Box::pin(renewal_and_expiry(f)).await?;
         Box::pin(cancellation_and_restart(f)).await?;
         Box::pin(pool_capacity(f)).await?;
-        Box::pin(scoped_permissions(f)).await?;
+        Box::pin(drifted_dr_output(f)).await?;
         Box::pin(batch::head_admission(f)).await?;
         Box::pin(dr_recovery(f)).await?;
     }
@@ -880,114 +898,6 @@ async fn renewal_and_expiry(f: &Fixture) -> anyhow::Result<()> {
     clippy::cognitive_complexity,
     reason = "Keep each sequential provider fault, its durable assertions and cleanup in one scenario."
 )]
-#[allow(
-    clippy::expect_used,
-    reason = "A forbidden real PG operation succeeding must fail this negative test immediately."
-)]
-async fn scoped_permissions(f: &Fixture) -> anyhow::Result<()> {
-    direct_scope_predicate(f).await?;
-    drifted_dr_output(f).await?;
-    f.append("foreign-domain", "other").await?;
-    let foreign: (i64,String,i64) = sqlx::query_as("SELECT seq,lease_token::text,(extract(epoch FROM lease_until)*1000000)::bigint FROM rss_transactional_messaging.claim_outbox($1::uuid,'other',1,64,5000)")
-        .bind(tenant().to_string()).fetch_one(&f.owner).await?;
-    let mut tx = f.raw_worker.begin().await?;
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.storage_target','01010101010101010101010101010101',true),set_config('rss.storage_lineage','02020202020202020202020202020202',true),set_config('rss.execution_epoch','1',true)").bind(tenant().to_string()).execute(&mut *tx).await?;
-    sqlx::query("SET LOCAL ROLE projection_other")
-        .execute(&mut *tx)
-        .await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rss_transactional_messaging.outbox WHERE domain='other'",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    assert_eq!(count, 0, "SET ROLE must not widen the login domain");
-    let claims = sqlx::query(
-        "SELECT * FROM rss_transactional_messaging.claim_outbox($1::uuid,'other',1,64,2000)",
-    )
-    .bind(tenant().to_string())
-    .fetch_all(&mut *tx)
-    .await?;
-    assert!(claims.is_empty(), "definer must enforce the same domain");
-    let status: String = sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'published',NULL)")
-        .bind(tenant().to_string()).bind(foreign.0).bind(&foreign.1).bind(foreign.2).fetch_one(&mut *tx).await?;
-    assert_eq!(
-        status, "lost_lease",
-        "even a known foreign claim cannot be settled"
-    );
-    sqlx::query("SAVEPOINT forbidden_inbox")
-        .execute(&mut *tx)
-        .await?;
-    assert!(sqlx::query("INSERT INTO rss_transactional_messaging.inbox(tenant_id,message_id,consumer_group,contract,lease_token,lease_until) VALUES($1::uuid,'foreign-domain','projection','foreign',gen_random_uuid(),clock_timestamp()+interval '5 seconds')")
-        .bind(tenant().to_string()).execute(&mut *tx).await.is_err());
-    sqlx::query("ROLLBACK TO SAVEPOINT forbidden_inbox")
-        .execute(&mut *tx)
-        .await?;
-    // Keep the source domain valid and vary only consumer_group, with table ACLs admitted.
-    let granted: bool = sqlx::query_scalar("SELECT has_table_privilege(current_user,'rss_transactional_messaging.inbox','INSERT') AND has_table_privilege(current_user,'rss_transactional_messaging.consumer_dead_letter','INSERT')")
-        .fetch_one(&mut *tx).await?;
-    assert!(granted);
-    sqlx::query("SAVEPOINT wrong_group")
-        .execute(&mut *tx)
-        .await?;
-    let error = sqlx::query("INSERT INTO rss_transactional_messaging.inbox(tenant_id,message_id,consumer_group,contract,lease_token,lease_until) VALUES($1::uuid,'atomic-success','wrong-group','foreign',gen_random_uuid(),clock_timestamp()+interval '5 seconds')")
-        .bind(tenant().to_string()).execute(&mut *tx).await.expect_err("same-domain wrong group must fail RLS");
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("42501")
-    );
-    sqlx::query("ROLLBACK TO SAVEPOINT wrong_group")
-        .execute(&mut *tx)
-        .await?;
-    let error = sqlx::query("INSERT INTO rss_transactional_messaging.consumer_dead_letter(tenant_id,id,message_id,consumer_group,contract,contract_version,schema_digest,fingerprint,capsule,reason) SELECT tenant_id,gen_random_uuid(),message_id,'wrong-group','orders.created','1','sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',fingerprint,decode('01','hex'),'rejected_permanent' FROM rss_transactional_messaging.outbox WHERE message_id='atomic-success'")
-        .execute(&mut *tx).await.expect_err("same-domain wrong dead-letter group must fail RLS");
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("42501")
-    );
-    sqlx::query("ROLLBACK TO SAVEPOINT wrong_group")
-        .execute(&mut *tx)
-        .await?;
-    tx.rollback().await?;
-    sqlx::raw_sql(
-        "ALTER TABLE rss_transactional_messaging.consumer_scope ENABLE ROW LEVEL SECURITY",
-    )
-    .execute(&f.owner)
-    .await?;
-    assert!(
-        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err(),
-        "hidden scope bindings must fail admission"
-    );
-    sqlx::raw_sql(
-        "ALTER TABLE rss_transactional_messaging.consumer_scope DISABLE ROW LEVEL SECURITY",
-    )
-    .execute(&f.owner)
-    .await?;
-    assert!(
-        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_ok()
-    );
-    sqlx::raw_sql(
-        "ALTER POLICY outbox_consumer_scope ON rss_transactional_messaging.outbox USING(true)",
-    )
-    .execute(&f.owner)
-    .await?;
-    assert!(
-        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err(),
-        "weakened restrictive policy must fail admission"
-    );
-    sqlx::raw_sql("ALTER POLICY outbox_consumer_scope ON rss_transactional_messaging.outbox USING((domain=(SELECT rss_transactional_messaging.consumer_scope_domain())) IS NOT FALSE)").execute(&f.owner).await?;
-    Ok(())
-}
-
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "Keep each sequential provider fault, its durable assertions and cleanup in one scenario."
-)]
 async fn cancellation_and_restart(f: &Fixture) -> anyhow::Result<()> {
     f.append("atomic-cancelled", "orders").await?;
     let gate = Gate::default();
@@ -1235,6 +1145,9 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
         TerminalDisposition::Succeeded
     );
     assert!(p.resolve(&pending, deadline()).await?.is_some());
+    let matched: bool = sqlx::query_scalar("SELECT d.status='completed' AND d.projected_group=i.consumer_group AND d.fingerprint=i.fingerprint AND o.status='published' AND o.projected_group=i.consumer_group FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq JOIN rss_transactional_messaging.inbox i ON i.tenant_id=d.tenant_id AND i.message_id=d.message_id AND i.consumer_group='projection' WHERE d.tenant_id=$1::uuid AND d.operation_id='00000000-0000-0000-0000-000000002891' AND d.message_id='atomic-success'")
+        .bind(tenant().to_string()).fetch_one(&f.owner).await?;
+    assert!(matched);
 
     let p = f
         .projection(Effect {
@@ -1339,7 +1252,7 @@ async fn drifted_dr_output(f: &Fixture) -> anyhow::Result<()> {
         .await?;
     sqlx::raw_sql("ALTER FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) OWNER TO rss_tmsg_relay;
         REVOKE ALL ON FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) FROM PUBLIC;
-        GRANT EXECUTE ON FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) TO projection_worker,projection_other").execute(&mut *tx).await?;
+        GRANT EXECUTE ON FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) TO projection_worker").execute(&mut *tx).await?;
     tx.commit().await?;
     let admitted =
         PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
@@ -1351,30 +1264,6 @@ async fn drifted_dr_output(f: &Fixture) -> anyhow::Result<()> {
             PgStorageContractFailure::Functions
         ))
     ));
-    Ok(())
-}
-
-async fn direct_scope_predicate(f: &Fixture) -> anyhow::Result<()> {
-    let mut tx = f.raw_worker.begin().await?;
-    for context in [
-        tenant().to_string(),
-        "22222222-2222-2222-2222-222222222222".into(),
-        String::new(),
-    ] {
-        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
-            .bind(&context)
-            .execute(&mut *tx)
-            .await?;
-        for message in ["atomic-success", "never-existed"] {
-            let permitted:bool=sqlx::query_scalar("SELECT rss_transactional_messaging.consumer_inbox_allowed($1::uuid,$2,'projection')")
-                .bind(tenant().to_string()).bind(message).fetch_one(&mut *tx).await?;
-            assert_eq!(
-                permitted,
-                context == tenant().to_string() && message == "atomic-success"
-            );
-        }
-    }
-    tx.rollback().await?;
     Ok(())
 }
 

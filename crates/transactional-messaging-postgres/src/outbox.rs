@@ -432,7 +432,13 @@ impl PgOutboxStore<()> {
         settlement_status(
             &claim
                 .fence
-                .settle_in(tx.connection, claim.binding, *lease, disposition, Some(group))
+                .settle_in(
+                    tx.connection,
+                    claim.binding,
+                    *lease,
+                    disposition,
+                    Some(group),
+                )
                 .await?,
         )
     }

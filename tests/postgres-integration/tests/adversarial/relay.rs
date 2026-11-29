@@ -127,7 +127,7 @@ async fn mixed_sources(
 
 async fn deny_unproven_quarantine(owner: &sqlx::PgPool) -> anyhow::Result<()> {
     let mut forced = owner.begin().await?;
-    let denied = sqlx::query("SELECT rss_transactional_messaging.settle_outbox(tenant_id,seq,lease_token,(extract(epoch FROM lease_until)*1000000)::bigint,'source_corrupt',NULL)
+    let denied = sqlx::query("SELECT rss_transactional_messaging.settle_outbox(tenant_id,seq,lease_token,(extract(epoch FROM lease_until)*1000000)::bigint,'source_corrupt',NULL,NULL)
         FROM rss_transactional_messaging.claim_outbox(current_setting('rss.tenant_id')::uuid,'broker-mixed',1,64,60000)")
         .fetch_all(&mut *forced).await;
     assert!(
