@@ -116,6 +116,13 @@ pub trait ObservationStore: Send + Sync {
         policy: &Policy,
         deadline: Deadline,
     ) -> impl Future<Output = Result<u64, Error>> + Send;
+    /// Permanently retire the authorized activation. A retry of the same retirement is idempotent.
+    /// New activations continue from the last activation revision. Existing receipt identities survive.
+    fn retire(
+        &self,
+        grant: &crate::RetirementGrant,
+        deadline: Deadline,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Commit complete report, receipt, sync result and any cursor update in one transaction.
     /// Resolve exact replay before active-epoch checks, without changing the old receipt or TTL.
     /// Changed facts conflict; new reports in retired streams fail. Never return success on

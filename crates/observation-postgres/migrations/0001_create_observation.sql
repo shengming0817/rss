@@ -15,6 +15,7 @@ CREATE TABLE rss_observation.streams (
  source_id text GENERATED ALWAYS AS (scope::jsonb->>'source') STORED,
  dataset_id text GENERATED ALWAYS AS (scope::jsonb->>'dataset') STORED,
  epoch_id text GENERATED ALWAYS AS (scope::jsonb->>'epoch') STORED,
+ retired boolean NOT NULL DEFAULT false,
  activation_previous numeric(20,0), activation_revision numeric(20,0) NOT NULL,
  policy text NOT NULL, state text NOT NULL,
  revision numeric(20,0) GENERATED ALWAYS AS ((state::jsonb->>'revision')::numeric) STORED,
@@ -101,6 +102,24 @@ BEGIN
  RETURN next_revision;
 END $$;
 
+-- An immutable activation identity has one stream row. Receive and reclaim lock the same row.
+CREATE FUNCTION rss_observation.retire(p_scope text,p_revision numeric)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_observation AS $$
+DECLARE t uuid := (p_scope::jsonb->>'tenant')::uuid; s rss_observation.streams;
+BEGIN
+ IF t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid THEN
+  RAISE EXCEPTION USING ERRCODE='OB007',MESSAGE='retirement scope mismatch';
+ END IF;
+ SELECT * INTO s FROM rss_observation.streams WHERE tenant_id=t AND scope=p_scope FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='OB006',MESSAGE='unknown stream'; END IF;
+ IF s.activation_revision IS DISTINCT FROM p_revision THEN
+  RAISE EXCEPTION USING ERRCODE='OB003',MESSAGE='activation revision mismatch';
+ END IF;
+ IF NOT s.retired THEN
+  UPDATE rss_observation.streams SET retired=true WHERE tenant_id=t AND scope=p_scope;
+ END IF;
+END $$;
+
 -- Lock ordering: object SHARE, then stream UPDATE. Registration switches exclude all its streams.
 CREATE FUNCTION rss_observation.lock_stream(p_scope text)
 RETURNS SETOF rss_observation.streams LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_observation AS $$
@@ -111,7 +130,7 @@ BEGIN
   RAISE EXCEPTION USING ERRCODE='OB002',MESSAGE='inactive registration';
  END IF;
  SELECT * INTO selected FROM rss_observation.streams WHERE tenant_id=t AND scope=p_scope FOR UPDATE;
- IF NOT FOUND OR selected.activation_revision<>(SELECT max(activation_revision) FROM rss_observation.streams WHERE tenant_id=t AND object_id=selected.object_id AND registration_id=selected.registration_id AND source_id=selected.source_id AND dataset_id=selected.dataset_id) THEN
+ IF NOT FOUND OR selected.retired OR selected.activation_revision<>(SELECT max(activation_revision) FROM rss_observation.streams WHERE tenant_id=t AND object_id=selected.object_id AND registration_id=selected.registration_id AND source_id=selected.source_id AND dataset_id=selected.dataset_id) THEN
   RAISE EXCEPTION USING ERRCODE='OB002',MESSAGE='inactive epoch';
  END IF;
  RETURN NEXT selected;
@@ -170,7 +189,7 @@ BEGIN
  END IF;
  SELECT * INTO s FROM rss_observation.streams WHERE tenant_id=t AND scope=p_scope FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='OB006',MESSAGE='unknown stream'; END IF;
- IF EXISTS (SELECT FROM rss_observation.objects WHERE tenant_id=t AND object_id=s.object_id AND registration_id=s.registration_id) THEN
+ IF NOT s.retired AND EXISTS (SELECT FROM rss_observation.objects WHERE tenant_id=t AND object_id=s.object_id AND registration_id=s.registration_id) THEN
   SELECT activation_revision INTO STRICT latest_revision FROM rss_observation.streams
    WHERE tenant_id=t AND object_id=s.object_id AND registration_id=s.registration_id
     AND source_id=s.source_id AND dataset_id=s.dataset_id

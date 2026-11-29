@@ -12,7 +12,7 @@ pub use retention::{MaintenanceGrant, ObservationMaintenance, RetentionPage, Sca
 mod state;
 mod store;
 pub use admission::{
-    Access, Authority, JournalReadGrant, LifecycleGrant, ReadGrant, VerifiedBatch,
+    Access, Authority, JournalReadGrant, LifecycleGrant, ReadGrant, RetirementGrant, VerifiedBatch,
 };
 pub use error::{Error, ErrorKind};
 pub use identity::{Epoch, Id, Registration, Scope};

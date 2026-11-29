@@ -66,6 +66,12 @@ return `CommitUnknown`, and during rollback they return `RollbackFailed`. Cancel
 a future closes its unconfirmed connection. Runtime budgets outside PostgreSQL's positive signed-integer millisecond range are rejected before acquisition; watchdogs use the remaining time rounded up to milliseconds. The server
 clock owns receipt time and baseline expiry; the host-injected clock owns the operation budget.
 
+A lifecycle worker that retires streams explicitly also needs
+`GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO observation_runtime`.
+After draining accepted submissions, call `ObservationStore::retire` with a `RetirementGrant`
+for the scope and its activation revision. Repeat the exact operation after uncertain settlement.
+Retirement preserves the revision for the next activation and leaves existing bodies available.
+
 ## Retired stream maintenance
 
 Provision a separate maintenance login with schema USAGE and EXECUTE on

@@ -2,7 +2,7 @@ use rss_observation::{Error, ErrorKind};
 use sqlx::PgConnection;
 // PostgreSQL 16 canonical columns/constraints/indexes/policies/functions. A change requires a
 // new component storage revision and a matching fresh-install proof, never a bypass.
-const CATALOG: &str = "ad2ad7968bffb41e0f04a1b6486dac5a";
+const CATALOG: &str = "d833fbc16a89c088a436188e4a747a46";
 pub(crate) async fn validate(
     connection: &mut PgConnection,
     maintenance: bool,

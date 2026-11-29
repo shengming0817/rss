@@ -336,6 +336,33 @@ impl<C: Clock> ObservationStore for PgStore<C> {
         }
     }
 
+    async fn retire(
+        &self,
+        grant: &rss_observation::RetirementGrant,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        let scope = grant.scope().encode()?;
+        let revision = grant.activation_revision().to_string();
+        self.transact(
+            grant.scope().tenant(),
+            deadline,
+            self.take_fault(),
+            move |connection, progress| {
+                Box::pin(async move {
+                    progress.set(Stage::Effects);
+                    sqlx::query("SELECT rss_observation.retire($1,$2::numeric)")
+                        .bind(scope)
+                        .bind(revision)
+                        .execute(connection)
+                        .await
+                        .map_err(sql_error)?;
+                    Ok(())
+                })
+            },
+        )
+        .await
+    }
+
     async fn receive(
         &self,
         input: &VerifiedBatch,
