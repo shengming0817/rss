@@ -185,6 +185,25 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
         .execute(&f.owner)
         .await?;
     let maint = PgMaintenance::new(maint_pool, Clock, deadline()).await?;
+    let restricted = PgPoolOptions::new()
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(f.options.clone())
+        .await?;
+    let missing = PgStore::new_with_retirement(restricted.clone(), Clock, deadline()).await;
+    assert_eq!(
+        missing
+            .err()
+            .context("missing retirement permission admitted")?
+            .kind(),
+        ErrorKind::Unauthorized
+    );
     let old = scope(TENANT, "device", "reg", "da", "epoch")?;
     let retire = || RetirementGrant::verify(&Trusted, old.clone(), 1);
     assert!(RetirementGrant::verify(&TenantMaintenance, old.clone(), 1).is_err());
@@ -195,7 +214,8 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
     )
     .execute(&f.owner)
     .await?;
-    let store = f.store().await?;
+    let store =
+        std::sync::Arc::new(PgStore::new_with_retirement(restricted, Clock, deadline()).await?);
     let wrong = RetirementGrant::verify(&Trusted, old.clone(), 2)?;
     assert_eq!(
         store

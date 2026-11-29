@@ -6,7 +6,7 @@ pub enum ErrorKind {
     /// Malformed, oversized or unsupported-version caller input.
     InvalidInput,
     #[error("observation authority denied")]
-    /// The product authority refused the exact requested access.
+    /// The host authority or the configured provider credential lacks the requested access.
     Unauthorized,
     #[error("observation identity conflict")]
     /// An immutable batch identity or producer sequence is already bound to different facts.

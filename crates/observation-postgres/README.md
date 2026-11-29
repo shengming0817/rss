@@ -68,7 +68,7 @@ clock owns receipt time and baseline expiry; the host-injected clock owns the op
 
 A lifecycle worker that retires streams explicitly also needs
 `GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO observation_runtime`.
-After draining accepted submissions, call `ObservationStore::retire` with a `RetirementGrant`
+Use `PgStore::new_with_retirement` to verify this permission at startup. After draining accepted submissions, call `ObservationStore::retire` with a `RetirementGrant`
 for the scope and its activation revision. Repeat the exact operation after uncertain settlement.
 Retirement preserves the object's current lifecycle revision for the next activation and leaves existing bodies available.
 
