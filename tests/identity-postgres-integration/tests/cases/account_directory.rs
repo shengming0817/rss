@@ -79,31 +79,15 @@ pub async fn run(f: &Fixture) -> Result<()> {
     let bob = observe(f, &federation, &selected, "bob").await?;
     profile_projection(f).await?;
     projection(f, &source, &tree).await?;
-    let federated = [
-        alice.identity().principal_id.as_uuid(),
-        bob.identity().principal_id.as_uuid(),
-    ];
-    ordered_pages(f, reader.principal.as_uuid(), federated).await?;
-    let mut missing = [f.key.principal.as_uuid(), reader.principal.as_uuid()];
-    let mut present = federated;
-    missing.sort();
-    present.sort();
-    let sorted = AccountQuery::parse(
-        None,
-        Some("-departmentStatus"),
-        Some("departmentStatus"),
-        Some(&source),
-        1,
-    )?;
-    assert_pages(
+    department_pages(
         f,
-        &sorted,
-        &[missing[0], missing[1], present[0], present[1]],
-        &present,
+        reader.principal.as_uuid(),
+        &source,
+        &other.id.to_string(),
+        [&alice, &bob],
+        &tree,
     )
     .await?;
-    department::replay(f, &source, &alice, &bob, missing, &tree).await?;
-    department::scope_rows(f, &source, &other.id.to_string(), &alice, present, &tree).await?;
     off_page_window(f, &source, alice.view().id.as_uuid()).await?;
     replay_writes(f, reader, &federation, &selected, &other).await?;
     deadline_during_page(
@@ -113,6 +97,41 @@ pub async fn run(f: &Fixture) -> Result<()> {
         bob.view().id.as_uuid(),
     )
     .await
+}
+
+async fn department_pages(
+    f: &Fixture,
+    reader: Uuid,
+    source: &str,
+    other: &str,
+    [alice, bob]: [&IssuedSession; 2],
+    tree: &DepartmentSnapshot,
+) -> Result<()> {
+    let federated = [
+        alice.identity().principal_id.as_uuid(),
+        bob.identity().principal_id.as_uuid(),
+    ];
+    ordered_pages(f, reader, federated).await?;
+    let mut missing = [f.key.principal.as_uuid(), reader];
+    let mut present = federated;
+    missing.sort();
+    present.sort();
+    let sorted = AccountQuery::parse(
+        None,
+        Some("-departmentStatus"),
+        Some("departmentStatus"),
+        Some(source),
+        1,
+    )?;
+    assert_pages(
+        f,
+        &sorted,
+        &[missing[0], missing[1], present[0], present[1]],
+        &present,
+    )
+    .await?;
+    department::replay(f, source, alice, bob, missing, tree).await?;
+    department::scope_rows(f, source, other, alice, present, tree).await
 }
 
 async fn observe(
