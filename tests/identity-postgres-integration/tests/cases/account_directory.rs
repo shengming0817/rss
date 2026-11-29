@@ -84,6 +84,24 @@ pub async fn run(f: &Fixture) -> Result<()> {
         bob.identity().principal_id.as_uuid(),
     ];
     ordered_pages(f, reader.principal.as_uuid(), federated).await?;
+    let mut missing = [f.key.principal.as_uuid(), reader.principal.as_uuid()];
+    let mut present = federated;
+    missing.sort();
+    present.sort();
+    let sorted = AccountQuery::parse(
+        None,
+        Some("-departmentStatus"),
+        Some("departmentStatus"),
+        Some(&source),
+        1,
+    )?;
+    assert_pages(
+        f,
+        &sorted,
+        &[missing[0], missing[1], present[0], present[1]],
+        &present,
+    )
+    .await?;
     department::replay(f, &source, &alice, &bob, &tree).await?;
     off_page_window(f, &source, alice.view().id.as_uuid()).await?;
     replay_writes(f, reader, &federation, &selected, &other).await?;

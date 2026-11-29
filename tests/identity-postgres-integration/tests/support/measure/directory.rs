@@ -107,6 +107,31 @@ async fn ordinary(f: &Fixture, store: &Authority, source: &str, trace: bool) -> 
     Ok(())
 }
 
+async fn sparse(f: &Fixture, store: &Authority, source: &str, trace: bool) -> anyhow::Result<()> {
+    sqlx::query("UPDATE identity_authority.memberships m SET active=false FROM identity_authority.external_identities e WHERE m.tenant_id=$1::uuid AND m.tenant_id=e.tenant_id AND m.principal_id=e.principal_id AND get_byte(uuid_send(m.principal_id),15)%32<>0").bind(A).execute(&f.owner).await?;
+    for sort in ["principalId", "-principalId"] {
+        let q = AccountQuery::parse(
+            Some("departmentStatus==available"),
+            Some(sort),
+            Some("departmentStatus"),
+            Some(source),
+            1,
+        )?;
+        let cursor = deep(f, store, &q).await?;
+        for pos in [None, Some(cursor)] {
+            let label = format!(
+                "sparse/{sort}/{}",
+                if pos.is_some() { "deep" } else { "first" }
+            );
+            for _ in 0..if trace { 1 } else { 7 } {
+                sample(f, store, &q, pos.clone(), &label, trace).await?;
+            }
+        }
+    }
+    sqlx::query("UPDATE identity_authority.memberships SET active=true WHERE tenant_id=$1::uuid AND NOT active").bind(A).execute(&f.owner).await?;
+    Ok(())
+}
+
 async fn isolation(f: &Fixture, store: &Authority, source: &str) -> anyhow::Result<()> {
     let now = clock_us(f).await? / 1_000_000;
     let end = now + 35;
@@ -176,13 +201,20 @@ async fn history(f: &Fixture, store: &Authority, source: &str, trace: bool) -> a
     Ok(())
 }
 
-async fn contention(f: &Fixture, store: &Authority, source: &str) -> anyhow::Result<()> {
+async fn contention(f: &Fixture, store: &Authority, source: &str) -> anyhow::Result<(i64, i64)> {
     let s = f.login().await?;
+    // Inspect and activity share lock_session SQL. Prepare all listing proofs outside
+    // the observation window so only actual activity requests enter the wait distribution.
+    let mut actors = Vec::with_capacity(48);
+    for _ in 0..48 {
+        actors.push(f.actor().await?);
+    }
     let directory = async {
-        for i in 0..48 {
+        for (i, actor) in actors.into_iter().enumerate() {
             let filter = (i % 2 == 0).then_some("departmentStatus==available");
             let q = AccountQuery::parse(filter, None, Some("departmentStatus"), Some(source), 1)?;
-            page(f, store, &q, None).await?;
+            let page = store.list_accounts(actor, q, None, deadline()).await?;
+            ensure!(page.accounts.len() == 1);
         }
         anyhow::Ok(())
     };
@@ -194,6 +226,8 @@ async fn contention(f: &Fixture, store: &Authority, source: &str) -> anyhow::Res
         }
         anyhow::Ok(())
     };
+    // PG log timestamps have millisecond resolution; separate setup from the measured transactions.
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let start = clock_us(f).await?;
     tokio::try_join!(directory, auth)?;
     let end = clock_us(f).await?;
@@ -201,7 +235,7 @@ async fn contention(f: &Fixture, store: &Authority, source: &str) -> anyhow::Res
         "DIRECTORY_MIX {}",
         json!({"db":f.database,"start":start,"end":end,"lists":48,"auth":160})
     );
-    Ok(())
+    Ok((start, end))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -279,7 +313,7 @@ async fn department_pages() -> anyhow::Result<()> {
     )
     .await?;
     if lane == "locks" {
-        contention(&f, &store, &source).await?;
+        let (start, end) = contention(&f, &store, &source).await?;
         let output = std::process::Command::new("python3")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -287,6 +321,8 @@ async fn department_pages() -> anyhow::Result<()> {
             ))
             .arg(network.name())
             .arg(&f.database)
+            .arg(start.to_string())
+            .arg(end.to_string())
             .output()?;
         ensure!(
             output.status.success(),
@@ -296,6 +332,7 @@ async fn department_pages() -> anyhow::Result<()> {
         print!("{}", String::from_utf8(output.stdout)?);
     } else {
         ordinary(&f, &store, &source, trace).await?;
+        sparse(&f, &store, &source, trace).await?;
         isolation(&f, &store, &source).await?;
         history(&f, &store, &source, trace).await?;
     }

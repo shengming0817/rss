@@ -40,10 +40,15 @@ def extract(lines, database):
 
 
 if __name__ == "__main__":
-    network, database = sys.argv[1:]
+    network, database, start, end = sys.argv[1:]
+    counts = {"list": 0, "auth": 0}
     container, = subprocess.check_output(["docker", "ps", "-q", "--filter", "network=" + network], text=True).split()
     with subprocess.Popen(["docker", "logs", container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
         for sample in extract(child.stdout, database):
-            print("DIRECTORY_LOCK", json.dumps(sample))
+            if int(start) - 1000 <= sample["end"] <= int(end) + 1000:
+                counts[sample["kind"]] += 1
+                print("DIRECTORY_LOCK", json.dumps(sample))
         if child.wait():
             raise RuntimeError("PG log read failed")
+    if counts != {"list": 48, "auth": 160}:
+        raise ValueError(f"incomplete mixed workload {counts}")
