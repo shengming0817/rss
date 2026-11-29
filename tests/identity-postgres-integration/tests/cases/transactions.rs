@@ -37,17 +37,6 @@ async fn actor(f: &Fixture, issued: &IssuedSession) -> anyhow::Result<Authentica
         )
         .await?)
 }
-async fn accepted(f: &Fixture, actor: &AuthenticatedSession) -> anyhow::Result<bool> {
-    let mut c = f.owner.acquire().await?;
-    let mut tx = transaction(&mut c, A).await?;
-    let result = f
-        .store
-        .recheck_authenticated_session_on(&mut tx, actor)
-        .await
-        .is_ok();
-    tx.rollback().await?;
-    Ok(result)
-}
 async fn marker_table(f: &Fixture) -> anyhow::Result<()> {
     sqlx::raw_sql("CREATE TABLE public.host_binding(id integer PRIMARY KEY); GRANT SELECT,INSERT ON public.host_binding TO identity_runtime").execute(&f.owner).await?;
     Ok(())
@@ -67,37 +56,84 @@ async fn marker_count(f: &Fixture) -> anyhow::Result<i64> {
 pub async fn borrowed(f: &Fixture) -> anyhow::Result<()> {
     marker_table(f).await?;
     // Admission wins. The real public revoke operation must wait for either host outcome.
-    {
-        let commit = false;
+    for settlement in ["rollback", "cancel", "commit"] {
         let issued = f.login().await?;
         let admission = actor(f, &issued).await?;
         let revoke_actor = actor(f, &issued).await?;
-        let mut c = f.owner.acquire().await?;
-        let mut tx = transaction(&mut c, A).await?;
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *tx)
-            .await?;
-        f.store
-            .recheck_authenticated_session_on(&mut tx, &admission)
-            .await?;
-        sqlx::query("INSERT INTO public.host_binding VALUES($1)")
-            .bind(i32::from(commit))
-            .execute(&mut *tx)
-            .await?;
+        let pool = f.owner.clone();
+        let receiver = f.store.clone();
+        let (send_pid, admitted) = tokio::sync::oneshot::channel();
+        let (finish, action) = tokio::sync::oneshot::channel();
+        let host = tokio::spawn(async move {
+            use rss_request_context::Clock;
+            let mut c = pool.acquire().await?;
+            let mut tx = transaction(&mut c, A).await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await?;
+            let before = Timer.now();
+            receiver
+                .recheck_authenticated_session_on(&mut tx, &admission)
+                .await?;
+            let after = Timer.now();
+            sqlx::query("INSERT INTO public.host_binding VALUES(1)")
+                .execute(&mut *tx)
+                .await?;
+            send_pid
+                .send((pid, before, after))
+                .map_err(|_| anyhow::anyhow!("observer ended early"))?;
+            if action.await? {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            anyhow::Ok(Timer.now())
+        });
+        let (pid, before, after) = admitted.await?;
         let store = f.store.clone();
         let revoke =
             tokio::spawn(
                 async move { store.revoke_current_session(revoke_actor, deadline()).await },
             );
         wait_for_blocked_backend(f, pid).await?;
-        tx.rollback().await?;
+        let ack = if settlement == "cancel" {
+            host.abort();
+            assert!(host.await.err().is_some_and(|e| e.is_cancelled()));
+            None
+        } else {
+            finish
+                .send(settlement == "commit")
+                .map_err(|_| anyhow::anyhow!("host ended early"))?;
+            Some(host.await??)
+        };
         revoke.await??;
-        assert!(!accepted(f, &admission).await?);
+        if let Some(ack) = ack {
+            println!(
+                "IDENTITY_CONTROL host={settlement} admission_us={} admission_to_owner_ack_us={}",
+                (after - before).as_micros(),
+                (ack - after).as_micros()
+            );
+        } else {
+            println!(
+                "IDENTITY_CONTROL host=cancel admission_to_release_observed_upper_us={}",
+                (rss_request_context::Clock::now(&Timer) - after).as_micros()
+            );
+        }
+        assert_eq!(marker_count(f).await?, i64::from(settlement == "commit"));
+        assert!(
+            f.store
+                .inspect_session(
+                    binding(f.key.tenant),
+                    crate::federation_support::secret(&issued),
+                    deadline()
+                )
+                .await
+                .is_err()
+        );
     }
-    assert_eq!(marker_count(f).await?, 0);
+    assert_eq!(marker_count(f).await?, 1);
     // Revocation wins. The host reader must wait for its committed revocation.
     {
-        let commit = true;
         let issued = f.login().await?;
         let admission = actor(f, &issued).await?;
         let revoker = actor(f, &issued).await?;
@@ -141,9 +177,9 @@ pub async fn borrowed(f: &Fixture) -> anyhow::Result<()> {
         });
         wait_for_blocked_backend(f, writer_pid).await?;
         controller.commit().await?;
-        assert_eq!(writer.await?.is_ok(), commit);
-        assert_eq!(reader.await??, !commit);
-        assert_eq!(marker_count(f).await?, 0);
+        writer.await??;
+        assert!(!reader.await??);
+        assert_eq!(marker_count(f).await?, 1);
         sqlx::query("DROP TRIGGER pause_revoke ON identity_authority.sessions")
             .execute(&f.owner)
             .await?;

@@ -292,22 +292,45 @@ impl Authority {
         deadline: Deadline,
     ) -> Result<AccountView, AuthorityError> {
         self.require_runtime()?;
-        if target.tenant != actor.key.tenant {
+        if target.tenant != actor.key.tenant || actor.authority != self.instance {
             return Err(AuthorityError::Rejected);
         }
-        let budget = self.budget(deadline)?;
+        actor.assurance()?;
+        let cutoff = self.budget(deadline)?.cutoff;
         let policy = self.policy.clone();
         let instance = self.instance;
         let checks = self.session_checks.clone();
-        self.read_sql(actor.binding,budget.cutoff,move |c|Box::pin(async move {
-            let loaded=crate::session_storage::recheck_collection(&checks, c,&actor).await?;
-            crate::management::authorize(policy.as_ref(),instance,&loaded,ManagementOperation::ReadAccount,Some(target),c).await?;
-            let expires=crate::sessions::checked_expiry(&loaded,budget.cutoff.instant())?;
-            let state=crate::storage::account_state_locked(c,target).await?;
-            let login=sqlx::query_scalar("SELECT login_key FROM identity_authority.local_credentials WHERE tenant_id=$1::uuid AND principal_id=$2").bind(target.tenant.to_string()).bind(target.principal.as_uuid()).fetch_optional(c).await?;
-            if loaded.timer.now()>=expires { return Err(reject().into()); }
-            Ok(AccountView::new(state,login))
-        })).await
+        self.read_sql(actor.binding, cutoff, move |c| {
+            Box::pin(async move {
+                use crate::session_storage::{SessionAccess, recheck_bound};
+                let loaded =
+                    recheck_bound(&checks, c, &actor, SessionAccess::SharedAccount(target)).await?;
+                crate::management::authorize(
+                    policy.as_ref(),
+                    instance,
+                    &loaded,
+                    ManagementOperation::ReadAccount,
+                    Some(target),
+                    c,
+                )
+                .await?;
+                let expires = crate::sessions::checked_expiry(&loaded, cutoff.instant())?;
+                let state = crate::storage::account_state_locked(c, target).await?;
+                let login = sqlx::query_scalar(
+                    "SELECT login_key FROM identity_authority.local_credentials
+                    WHERE tenant_id=$1::uuid AND principal_id=$2",
+                )
+                .bind(target.tenant.to_string())
+                .bind(target.principal.as_uuid())
+                .fetch_optional(c)
+                .await?;
+                if loaded.timer.now() >= expires {
+                    return Err(reject().into());
+                }
+                Ok(AccountView::new(state, login))
+            })
+        })
+        .await
     }
     pub async fn list_accounts(
         &self,

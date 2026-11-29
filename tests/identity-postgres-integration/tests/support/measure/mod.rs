@@ -15,6 +15,8 @@ use rss_identity_postgres::platform::PlatformPurpose;
 use serde_json::json;
 use std::num::{NonZeroU64, NonZeroUsize};
 mod controls;
+mod mixed;
+mod mixed_plan;
 mod platform;
 mod work;
 
@@ -202,6 +204,7 @@ async fn run_fixture(
     ledger: bool,
     multi: bool,
     trace: bool,
+    distribution: Option<mixed::Distribution>,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let integrity = if ledger {
         rss_audit_postgres::Integrity::Ledger(Arc::new(rss_ledger::Authenticator::new(
@@ -246,6 +249,9 @@ async fn run_fixture(
             .execute(&f.owner)
             .await?;
     }
+    if distribution.is_some() && trace {
+        mixed::configure_trace(&f).await?;
+    }
     let runtime = Arc::new(
         PgRuntime::connect_producer(
             PgConfig::new(
@@ -270,7 +276,7 @@ async fn run_fixture(
             NonZeroUsize::new(16).unwrap(),
             NonZeroU64::new(512 * 1024 * 1024).unwrap(),
         )?),
-        config,
+        config.clone(),
         binding(f.key.tenant),
         f.policy.clone(),
         deadline(),
@@ -278,6 +284,25 @@ async fn run_fixture(
     .await?;
     let federation = oidc::service_on(store.clone(), oidc::settings().redirect_uri());
     let subjects = subjects(&f, &store, &federation, multi).await?;
+    if let Some(distribution) = distribution {
+        mixed::run(
+            &f,
+            &runtime,
+            config,
+            &store,
+            &federation,
+            &subjects,
+            distribution,
+            ledger,
+            trace,
+        )
+        .await?;
+        drop(store);
+        drop(federation);
+        runtime.close().await;
+        f.close().await;
+        return Ok(vec![]);
+    }
     if trace {
         controls::observe_oidc_changes(&f).await?;
     }
@@ -355,7 +380,7 @@ async fn contention() -> anyhow::Result<()> {
     let mut controls = vec![];
     for ledger in [false, true] {
         for multi in [false, true] {
-            controls.extend(run_fixture(&pg, ledger, multi, trace).await?);
+            controls.extend(run_fixture(&pg, ledger, multi, trace, None).await?);
         }
     }
     if trace {

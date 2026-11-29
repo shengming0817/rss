@@ -46,7 +46,7 @@ async fn host_authorization(
     clippy::cognitive_complexity,
     reason = "test fixture and ordered assertions"
 )]
-pub async fn provisioning(f: &Fixture) -> anyhow::Result<()> {
+pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     // Each fixture gets its own role, avoiding shared role mutations across concurrent tests.
     let role = format!("provision_{}", uuid::Uuid::new_v4().simple());
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -56,6 +56,11 @@ pub async fn provisioning(f: &Fixture) -> anyhow::Result<()> {
     .await?;
     let mut conn = f.owner.acquire().await?;
     grant_profile(&mut conn, &role, AuthorityProfile::Provisioning).await?;
+    if ledger {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "GRANT USAGE ON SCHEMA rss_ledger TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA rss_ledger TO {role}; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO {role}"
+        ))).execute(&mut *conn).await?;
+    }
     for name in [&*role, "identity_runtime", "identity_maintenance"] {
         let can_forge:bool=sqlx::query_scalar("SELECT has_column_privilege($1::name,'identity_authority.tenant_state','occupied','UPDATE')
          OR has_column_privilege($1::name,'identity_authority.tenant_state','occupied','INSERT')").bind(name).fetch_one(&mut *conn).await?;
@@ -107,6 +112,7 @@ pub async fn provisioning(f: &Fixture) -> anyhow::Result<()> {
         .await?;
     let svc = service.clone();
     let who = actor.clone();
+    let ledger_before = super::sessions::ledger_state(f).await?;
     let outcome = runtime
         .local_tx_until(binding(target), deadline(), move |tx| {
             Box::pin(async move {
@@ -162,6 +168,11 @@ pub async fn provisioning(f: &Fixture) -> anyhow::Result<()> {
     );
     assert_eq!(record.event().identity().tenant().to_string(), B);
     assert!(payload.get("password").is_none());
+    let ledger_after = super::sessions::ledger_state(f).await?;
+    assert_eq!(ledger_after.0 - ledger_before.0, i64::from(ledger));
+    assert_eq!(ledger_after.1 != ledger_before.1, ledger);
+    let linked:bool=sqlx::query_scalar("SELECT ledger_sequence IS NOT NULL FROM rss_audit.records WHERE tenant_id=$1::uuid ORDER BY position DESC LIMIT 1").bind(B).fetch_one(&f.owner).await?;
+    assert_eq!(linked, ledger);
     let issued = f
         .store
         .login_local(
@@ -184,6 +195,7 @@ pub async fn provisioning(f: &Fixture) -> anyhow::Result<()> {
     assert_eq!(proof.account(), account.key());
     // A host failure rolls back the account and its security event together.
     let events_before_rollback = f.events().await?;
+    let before_rollback = super::sessions::ledger_state(f).await?;
     let prepared = service
         .prepare_local_account(login("rolled-back"), password(), deadline())
         .await?;
@@ -215,6 +227,101 @@ pub async fn provisioning(f: &Fixture) -> anyhow::Result<()> {
     .await?;
     assert_eq!(count, 0);
     assert_eq!(f.events().await?, events_before_rollback);
+    borrowed_failures(f, &runtime, &service, &actor, target).await?;
+    assert_eq!(super::sessions::ledger_state(f).await?, before_rollback);
     runtime.close().await;
+    Ok(())
+}
+
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "check staged writes and final state for both owner outcomes"
+)]
+async fn borrowed_failures(
+    f: &Fixture,
+    runtime: &Arc<rss_transactional_messaging_postgres::PgRuntime>,
+    service: &Arc<AccountProvisioner>,
+    actor: &Arc<AuthenticatedSession>,
+    target: TenantId,
+) -> anyhow::Result<()> {
+    use rss_transactional_messaging::error::MessagingErrorKind;
+    let before = f.events().await?;
+    let cancel = Default::default();
+    let end = deadline();
+    let control = rss_audit_postgres::Control::new(&Timer, end, end, &cancel);
+    let held = f.audit_budget.reserve(8, 1024 * 1024, &control).await?;
+    let prepared = service
+        .prepare_local_account(login("denied"), password(), deadline())
+        .await?;
+    let svc = service.clone();
+    let who = actor.clone();
+    // Holding the whole shared budget until the caller observes the outcome distinguishes
+    // immediate admission from an attempt to wait on the owner's already-open transaction.
+    let outcome=runtime.local_tx_until(binding(target),deadline(),move |tx| Box::pin(async move {
+        host_authorization(tx).await?;
+        match svc.create_local_account_in(tx,who,prepared).await {
+            Err(ProvisioningError::Storage(e)) if e.kind()==MessagingErrorKind::Transient=>{
+                let staged:i64=tx.with_connection(|c|Box::pin(async move{
+                    sqlx::query_scalar("SELECT count(*) FROM identity_authority.local_credentials WHERE login_key='denied'").fetch_one(c).await
+                })).await?;
+                assert_eq!(staged,1);
+                Err::<(),PgError>(e)
+            }
+            _=>Err(sqlx::Error::Protocol("unexpected capacity outcome".into()).into()),
+        }
+    })).await;
+    assert!(outcome.fold(
+        |_| false,
+        |_| false,
+        |e| e.kind() == MessagingErrorKind::Transient,
+        |_| false,
+        |_| false,
+        |_| false
+    ));
+    drop(held);
+
+    let prepared = service
+        .prepare_local_account(login("cancelled"), password(), deadline())
+        .await?;
+    let (ready, admitted) = tokio::sync::oneshot::channel();
+    let svc = service.clone();
+    let who = actor.clone();
+    let rt = runtime.clone();
+    let owner = tokio::spawn(async move {
+        rt.local_tx_until(binding(target), deadline(), move |tx| {
+            Box::pin(async move {
+                host_authorization(tx).await?;
+                svc.create_local_account_in(tx, who, prepared)
+                    .await
+                    .map_err(|e| PgError::from(sqlx::Error::Protocol(e.to_string())))?;
+                let pid: i32 = tx
+                    .with_connection(|c| {
+                        Box::pin(async move {
+                            sqlx::query_scalar("SELECT pg_backend_pid()")
+                                .fetch_one(c)
+                                .await
+                        })
+                    })
+                    .await?;
+                let _ = ready.send(pid);
+                std::future::pending::<Result<(), PgError>>().await
+            })
+        })
+        .await
+    });
+    let pid = tokio::time::timeout(std::time::Duration::from_secs(10), admitted).await??;
+    assert_eq!(f.events().await?, before);
+    owner.abort();
+    assert!(owner.await.err().is_some_and(|e| e.is_cancelled()));
+    tokio::time::timeout(std::time::Duration::from_secs(10),async {
+        loop {
+            let ended:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1 AND xact_start IS NOT NULL)").bind(pid).fetch_one(&f.owner).await?;
+            if ended {return anyhow::Ok(());}
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await??;
+    assert_eq!(f.events().await?, before);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM identity_authority.local_credentials WHERE login_key IN ('denied','cancelled')").fetch_one(&f.owner).await?;
+    assert_eq!(n, 0);
     Ok(())
 }

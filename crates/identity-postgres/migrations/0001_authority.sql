@@ -348,7 +348,7 @@ DECLARE
  id uuid;
 BEGIN
  IF num_nonnulls(digest,reference_id)<>1 OR intent NOT IN
-  ('inspect','activity','rotate','revoke','all','host','account','provider','profile_write') THEN
+  ('inspect','activity','rotate','revoke','all','host','account','provider','shared_account','session_list','host_session_list') THEN
   RETURN false;
  END IF;
  SELECT s.session_id,s.principal_id,s.source_provider_id,s.authentication_source,s.platform_authentication
@@ -357,10 +357,14 @@ BEGIN
  AND (s.token_hash=digest OR s.session_id=reference_id);
  IF NOT FOUND THEN RETURN false; END IF;
 
- IF intent IN ('account','provider') OR
+ -- A host-enabled page may qualify several bindings. Order it before all host
+ -- admissions (tenant SHARE), while unrelated local authentication keeps KEY SHARE.
+ IF intent IN ('account','provider','host_session_list') OR
     (intent='all' AND candidate.authentication_source='platform') THEN
   PERFORM FROM identity_authority.tenants WHERE tenant_id=tenant FOR NO KEY UPDATE;
- ELSIF intent='host' OR candidate.authentication_source='platform' THEN
+ -- A personal page can validate multiple providers and host bindings while scanning.
+ -- A management policy may itself enter host subject admission on this connection.
+ ELSIF intent IN ('host','session_list','shared_account') OR candidate.authentication_source='platform' THEN
   PERFORM FROM identity_authority.tenants WHERE tenant_id=tenant FOR SHARE;
  ELSE
   PERFORM FROM identity_authority.tenants WHERE tenant_id=tenant FOR KEY SHARE;
@@ -379,12 +383,15 @@ BEGIN
   IF NOT FOUND AND id=source_id THEN RETURN false; END IF;
  END LOOP;
 
- IF intent IN ('account','profile_write') THEN other_account:=target; END IF;
+ IF intent IN ('account','shared_account') THEN other_account:=target; END IF;
  IF intent='account' THEN write_account:=target;
  ELSIF intent='all' THEN write_account:=candidate.principal_id; END IF;
  FOR id IN SELECT DISTINCT k FROM unnest(ARRAY[candidate.principal_id,other_account]) k WHERE k IS NOT NULL ORDER BY k LOOP
   IF id=write_account THEN
    PERFORM FROM identity_authority.accounts WHERE tenant_id=tenant AND principal_id=id FOR UPDATE;
+  ELSIF intent IN ('session_list','host_session_list') THEN
+   -- Scoped session writers (including local issuance) hold at least SHARE on this parent.
+   PERFORM FROM identity_authority.accounts WHERE tenant_id=tenant AND principal_id=id FOR NO KEY UPDATE;
   ELSE
    PERFORM FROM identity_authority.accounts WHERE tenant_id=tenant AND principal_id=id FOR SHARE;
   END IF;

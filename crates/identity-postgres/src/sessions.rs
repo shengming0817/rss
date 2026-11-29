@@ -642,8 +642,12 @@ impl Authority {
         self.read_sql(actor.binding, budget.cutoff, move |c| {
             Box::pin(async move {
                 // read_sql has just verified this instance and entered the actor's exact fenced binding.
-                lock_tenant_collection(c, actor.key.tenant).await?;
-                let loaded = db::recheck_locked(&checks, c, &actor).await?;
+                let access = if checks.platform.is_some() {
+                    db::SessionAccess::HostSessionList
+                } else {
+                    db::SessionAccess::SessionList
+                };
+                let loaded = db::recheck_bound(&checks, c, &actor, access).await?;
                 let page =
                     crate::session_page::read(c, &actor, &checks, &loaded, cursor, limit).await?;
                 checked_expiry(&loaded, budget.cutoff.instant())?;

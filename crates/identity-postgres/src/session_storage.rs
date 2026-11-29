@@ -156,7 +156,9 @@ pub(crate) enum SessionAccess {
     Host,
     Account(AccountKey),
     Provider(rss_identity_core::federation::ProviderId),
-    ProfileWrite(AccountKey),
+    SharedAccount(AccountKey),
+    SessionList,
+    HostSessionList,
 }
 
 pub(crate) async fn lock_session(
@@ -178,7 +180,9 @@ pub(crate) async fn lock_session(
             "provider",
             Some(uuid::Uuid::parse_str(&id.to_string()).map_err(|_| corrupt())?),
         ),
-        SessionAccess::ProfileWrite(key) => ("profile_write", Some(key.principal.as_uuid())),
+        SessionAccess::SharedAccount(key) => ("shared_account", Some(key.principal.as_uuid())),
+        SessionAccess::SessionList => ("session_list", None),
+        SessionAccess::HostSessionList => ("host_session_list", None),
     };
     let found: bool = sqlx::query_scalar("SELECT identity_authority.lock_session($1,$2,$3,$4,$5)")
         .bind(digest.map(|d| d.as_slice()))
@@ -379,6 +383,16 @@ pub(crate) async fn recheck_for(
     access: SessionAccess,
 ) -> Result<Loaded, PgError> {
     validate_proof(c, proof).await?;
+    recheck_bound(checks, c, proof, access).await
+}
+
+/// The transaction belongs to the actor's Authority and exact fenced execution binding.
+pub(crate) async fn recheck_bound(
+    checks: &crate::session_checks::SessionChecks,
+    c: &mut PgConnection,
+    proof: &AuthenticatedSession,
+    access: SessionAccess,
+) -> Result<Loaded, PgError> {
     lock_session(
         c,
         Some(&proof.digest),
@@ -406,7 +420,8 @@ pub(crate) async fn recheck_locked(
     )
     .await?;
     loaded.expires = loaded.expires.min(proof.expires);
-    if loaded.state.key() != proof.key
+    if proof.timer.now() >= proof.expires
+        || loaded.state.key() != proof.key
         || loaded.view.id != proof.view.id
         || loaded.timer.now() >= loaded.expires
     {

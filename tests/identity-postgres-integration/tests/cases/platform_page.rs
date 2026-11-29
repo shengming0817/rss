@@ -10,7 +10,8 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-struct Verifier(AtomicUsize);
+#[derive(Default)]
+pub(super) struct Verifier(AtomicUsize);
 impl PlatformVerifier for Verifier {
     fn audience(&self) -> &str {
         "page-fixture"
@@ -42,12 +43,22 @@ impl PlatformVerifier for Verifier {
     fn recheck<'a>(
         &'a self,
         _: &'a PlatformBinding,
-        _: &'a mut PgConnection,
+        c: &'a mut PgConnection,
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            sqlx::query("SELECT pg_advisory_xact_lock(3375,12)")
+                .execute(c)
+                .await
+                .map_err(|_| PlatformError::Rejected)?;
+            Ok(())
+        })
     }
 }
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered host and target admissions on live connections"
+)]
 pub async fn run(f: &Fixture) -> anyhow::Result<()> {
     let verifier = Arc::new(Verifier(AtomicUsize::new(0)));
     let scope = binding(f.key.tenant);
@@ -88,5 +99,75 @@ pub async fn run(f: &Fixture) -> anyhow::Result<()> {
     assert!(page.sessions.iter().any(|v| v.id == first.view().id));
     assert!(page.sessions.iter().any(|v| v.id == second.view().id));
     assert_eq!(verifier.0.load(Ordering::SeqCst), 1);
+    let local = f.login().await?;
+    let page_actor = authority
+        .inspect_session(scope, secret(&local), deadline())
+        .await?;
+    let admin_key = f
+        .store
+        .create_local_account(
+            f.actor().await?,
+            login("host-admin"),
+            password(),
+            deadline(),
+        )
+        .await?
+        .key();
+    let admin_cookie = authority
+        .login_local(
+            scope,
+            login("host-admin"),
+            password(),
+            source(),
+            None,
+            deadline(),
+        )
+        .await?;
+    let independent = authority
+        .login_local(
+            scope,
+            login("host-admin"),
+            password(),
+            source(),
+            None,
+            deadline(),
+        )
+        .await?;
+    let admin_actor = authority
+        .inspect_session(scope, secret(&admin_cookie), deadline())
+        .await?;
+    assert_ne!(admin_key, f.key);
+    let mut host = f.owner.begin().await?;
+    fence(&mut host, scope).await?;
+    sqlx::query("SET LOCAL ROLE identity_runtime")
+        .execute(&mut *host)
+        .await?;
+    authority
+        .recheck_authenticated_session_on(&mut host, &admin_actor)
+        .await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(3375,12)")
+            .fetch_one(&mut *host)
+            .await?;
+    let store = authority.clone();
+    let page =
+        tokio::spawn(async move { store.list_sessions(page_actor, None, 100, deadline()).await });
+    wait_for_blocked_backend(f, pid).await?;
+    // This later, different subject admission must still succeed on the original host transaction.
+    sqlx::query("SET LOCAL lock_timeout='1s'")
+        .execute(&mut *host)
+        .await?;
+    admit_platform_subject_on(&mut host, f.instance, &binding, None).await?;
+    // KEY SHARE authentication remains independent of the queued host-enabled page.
+    authority
+        .authenticate_session(scope, secret(&independent), deadline())
+        .await?;
+    host.commit().await?;
+    assert!(
+        page.await??
+            .sessions
+            .iter()
+            .any(|v| v.id == first.view().id)
+    );
     Ok(())
 }

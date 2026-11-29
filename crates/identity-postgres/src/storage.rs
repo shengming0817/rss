@@ -23,7 +23,7 @@ pub(crate) async fn lock_tenant_collection(
     .ok_or_else(reject)?;
     Ok(())
 }
-/// One known subject or session. Collection readers exclude this entire transaction.
+/// One known subject or session. Tenant-wide collection readers exclude this transaction.
 pub(crate) async fn lock_tenant_scope(
     c: &mut PgConnection,
     tenant: TenantId,
