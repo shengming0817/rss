@@ -1,5 +1,6 @@
 //! Account queries execute before LIMIT under the authenticated tenant transaction.
 //! ref: launchbadge/sqlx v0.9.0 sqlx-core/src/query_builder.rs.
+mod department;
 mod page;
 use crate::{
     transaction::{MutationError, corrupt, reject},
@@ -441,22 +442,17 @@ impl Authority {
                     }
                 }
 
-                let mut sql = page::query(
-                    actor.key.tenant.to_string(),
-                    department_source,
-                    query.source().filter(|_| profiles),
+                let input = page::Input {
+                    tenant: actor.key.tenant.to_string(),
+                    department: department_source,
+                    profile: query.source().filter(|_| profiles),
                     max_age,
-                    window.clock.seconds(),
-                    &query,
-                    seek.as_ref(),
-                )?;
-                let rows = sql.build().fetch_all(&mut *c).await?;
-                if let Some(next) = rows
-                    .first()
-                    .map(|r| r.try_get::<Option<i64>, _>("next_change"))
-                    .transpose()?
-                    .flatten()
-                {
+                    now: window.clock.seconds(),
+                };
+                let (rows, next) = input
+                    .fetch(c, &query, seek.as_ref(), window.valid_until)
+                    .await?;
+                if let Some(next) = next {
                     window.valid_until = window.valid_until.min(next);
                     page_deadline = page_deadline.min(window.clock.deadline(window.valid_until)?);
                 }
