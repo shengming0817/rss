@@ -2,7 +2,8 @@ use super::{fixture::*, scenarios::model};
 use anyhow::Context;
 use rss_observation::{
     Access, Authority, Body, Error, ErrorKind, Id, LifecycleGrant, LookupOutcome, MaintenanceGrant,
-    ObservationMaintenance, ObservationStore, Policy, ReadGrant, ScanWindow, Scope,
+    ObservationMaintenance, ObservationStore, Policy, ReadGrant, RetirementGrant, ScanWindow,
+    Scope,
 };
 use rss_observation_postgres::{Fault, PgMaintenance, PgStore};
 use rss_projection::{Control, Execution, GenerationStart, ProjectionScope, ReplayBound, Source};
@@ -164,6 +165,137 @@ async fn maintenance_permissions_and_tenant_isolation() -> anyhow::Result<()> {
             .expired_through,
         None
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retire_without_successor_serializes_with_last_report() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let store = f.store().await?;
+    let maint_pool = maintenance_role(&f).await?;
+    sqlx::query("GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO obs_maint")
+        .execute(&f.owner)
+        .await?;
+    assert!(
+        PgMaintenance::new(maint_pool.clone(), Clock, deadline())
+            .await
+            .is_err()
+    );
+    sqlx::query("REVOKE EXECUTE ON FUNCTION rss_observation.retire(text,numeric) FROM obs_maint")
+        .execute(&f.owner)
+        .await?;
+    let maint = PgMaintenance::new(maint_pool, Clock, deadline()).await?;
+    let restricted = PgPoolOptions::new()
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(f.options.clone())
+        .await?;
+    let missing = PgStore::new_with_retirement(restricted.clone(), Clock, deadline()).await;
+    assert_eq!(
+        missing
+            .err()
+            .context("missing retirement permission admitted")?
+            .kind(),
+        ErrorKind::Unauthorized
+    );
+    let old = scope(TENANT, "device", "reg", "da", "epoch")?;
+    let retire = || RetirementGrant::verify(&Trusted, old.clone(), 1);
+    assert!(RetirementGrant::verify(&TenantMaintenance, old.clone(), 1).is_err());
+    activate(&store, &old, None).await?;
+    assert!(store.retire(&retire()?, deadline()).await.is_err());
+    sqlx::query(
+        "GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO handoff_runtime",
+    )
+    .execute(&f.owner)
+    .await?;
+    let store =
+        std::sync::Arc::new(PgStore::new_with_retirement(restricted, Clock, deadline()).await?);
+    let wrong = RetirementGrant::verify(&Trusted, old.clone(), 2)?;
+    assert_eq!(
+        store
+            .retire(&wrong, deadline())
+            .await
+            .err()
+            .context("expected rejection")?
+            .kind(),
+        ErrorKind::LifecycleConflict
+    );
+    let first = batch(&old, "one", 1, "all", Body::Snapshot(vec![]))?;
+    let (pending, blocker) = f.stage(&first).await?;
+    // The final accepted report holds the stream lock until its complete receipt commits.
+    let worker = store.clone();
+    let target = retire()?;
+    worker.inject_next_fault(Fault::CommitAckLost);
+    let closing = tokio::spawn(async move { worker.retire(&target, deadline()).await });
+    f.wait_for_blocked(blocker, 1).await?;
+    let retiring_pid: i32 = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='handoff_runtime' AND $1=ANY(pg_blocking_pids(pid))")
+        .bind(blocker).fetch_one(&f.admin).await?;
+    // The retry first sees a missing receipt and queues behind retirement on the stream row.
+    let (replayed, settled) = tokio::join!(store.receive(&first, deadline()), async {
+        f.wait_for_blocked(retiring_pid, 1).await?;
+        pending.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    settled?;
+    assert!(
+        matches!(replayed?, rss_observation::ReceiveOutcome::Replay(record) if record.received_at()==100)
+    );
+    assert_eq!(
+        closing
+            .await?
+            .err()
+            .context("expected uncertain commit")?
+            .kind(),
+        ErrorKind::CommitUnknown
+    );
+    store.retire(&retire()?, deadline()).await?;
+    activate(&store, &old, None).await?; // historical activation replay
+    assert!(matches!(
+        store.receive(&first, deadline()).await?,
+        rss_observation::ReceiveOutcome::Replay(_)
+    ));
+    let second = batch(&old, "two", 2, "all", Body::Snapshot(vec![]))?;
+    assert_eq!(
+        store
+            .receive(&second, deadline())
+            .await
+            .err()
+            .context("expected rejection")?
+            .kind(),
+        ErrorKind::StaleEpoch
+    );
+    let page = maint
+        .reclaim(
+            grant(&old, EXPIRY, 1)?,
+            ScanWindow::new(None, 1)?,
+            deadline(),
+        )
+        .await?;
+    assert_eq!(page.reclaimed, 1);
+    assert_eq!(
+        store
+            .receive(&first, deadline())
+            .await
+            .err()
+            .context("expected rejection")?
+            .kind(),
+        ErrorKind::HistoryExpired
+    );
+    let next = scope(TENANT, "device", "reg", "da", "next")?;
+    activate(&store, &next, Some(1)).await?;
+    store.retire(&retire()?, deadline()).await?;
+    store
+        .receive(
+            &batch(&next, "one", 1, "all", Body::Snapshot(vec![]))?,
+            deadline(),
+        )
+        .await?;
     Ok(())
 }
 

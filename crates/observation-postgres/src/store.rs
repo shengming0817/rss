@@ -23,7 +23,16 @@ impl<C: Clock> PgStore<C> {
     /// The host configures TLS and credentials and supplies a clock sharing the Deadline domain.
     /// Admission is bounded, executes no migrations and quarantines unconfirmed probe transactions.
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
-        Self::admit(pool, clock, deadline, None, false).await
+        Self::admit(pool, clock, deadline, None, probe::Profile::Reception).await
+    }
+    /// Admit a lifecycle worker that needs reception and explicit stream retirement.
+    /// Missing EXECUTE on retire is reported as Unauthorized during startup.
+    pub async fn new_with_retirement(
+        pool: PgPool,
+        clock: C,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        Self::admit(pool, clock, deadline, None, probe::Profile::Retirement).await
     }
     /// Integration-only admission fault; only RollbackPending is valid for this boundary.
     #[cfg(feature = "integration")]
@@ -36,14 +45,21 @@ impl<C: Clock> PgStore<C> {
         if !matches!(&fault, Fault::RollbackPending(_)) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Self::admit(pool, clock, deadline, Some(fault), false).await
+        Self::admit(
+            pool,
+            clock,
+            deadline,
+            Some(fault),
+            probe::Profile::Reception,
+        )
+        .await
     }
     pub(crate) async fn admit(
         pool: PgPool,
         clock: C,
         deadline: Deadline,
         _fault: Option<Fault>,
-        maintenance: bool,
+        profile: probe::Profile,
     ) -> Result<Self, Error> {
         let progress = Progress::new();
         within(&clock, deadline, &progress, async {
@@ -59,7 +75,7 @@ impl<C: Clock> PgStore<C> {
                     .execute(&mut *tx)
                     .await
                     .map_err(sql_error)?;
-                probe::validate(&mut tx, maintenance).await
+                probe::validate(&mut tx, profile).await
             }
             .await;
             progress.set(Stage::Rollback);
@@ -199,7 +215,11 @@ impl<C: Clock> PgStore<C> {
             settled: false,
         };
         budget()?;
-        let mut tx = lease.connection.begin().await.map_err(sql_error)?;
+        let mut tx = lease
+            .connection
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(sql_error)?;
         let result = async {
             self.setup(&mut tx, tenant, budget()?).await?;
             #[cfg(feature = "integration")]
@@ -334,6 +354,41 @@ impl<C: Clock> ObservationStore for PgStore<C> {
             }
             other => other,
         }
+    }
+
+    async fn retire(
+        &self,
+        grant: &rss_observation::RetirementGrant,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        let scope = grant.scope().encode()?;
+        let revision = grant.activation_revision().to_string();
+        self.transact(
+            grant.scope().tenant(),
+            deadline,
+            self.take_fault(),
+            move |connection, progress| {
+                Box::pin(async move {
+                    progress.set(Stage::Effects);
+                    sqlx::query("SELECT rss_observation.retire($1,$2::numeric)")
+                        .bind(scope)
+                        .bind(revision)
+                        .execute(connection)
+                        .await
+                        .map_err(|error| {
+                            if error.as_database_error().and_then(|e| e.code()).as_deref()
+                                == Some("42501")
+                            {
+                                Error::provider(ErrorKind::Unauthorized, error)
+                            } else {
+                                sql_error(error)
+                            }
+                        })?;
+                    Ok(())
+                })
+            },
+        )
+        .await
     }
 
     async fn receive(

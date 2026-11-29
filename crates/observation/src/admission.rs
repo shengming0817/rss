@@ -20,6 +20,13 @@ pub enum Access<'a> {
         /// Exact stream.
         scope: &'a Scope,
     },
+    /// Permanently close one exact activated stream to new submissions.
+    Retire {
+        /// Stream incarnation to close.
+        scope: &'a Scope,
+        /// Exact revision returned by its original activation.
+        activation_revision: u64,
+    },
     /// Release eligible history in one retired stream under host-proven tenant progress.
     Maintain {
         /// Exact tenant and retired stream.
@@ -128,3 +135,38 @@ grant!(
     Activate,
     "Product-authorized lifecycle activation; the provider still enforces revision CAS and retirement fences."
 );
+
+/// Host authorization to retire one known activation. Durable identities remain readable.
+#[derive(Debug)]
+pub struct RetirementGrant {
+    scope: Scope,
+    activation_revision: u64,
+}
+impl RetirementGrant {
+    /// Verify the authenticated host policy before passing the capability to storage.
+    pub fn verify(
+        authority: &impl Authority,
+        scope: Scope,
+        activation_revision: u64,
+    ) -> Result<Self, Error> {
+        if activation_revision == 0 {
+            return Err(crate::ErrorKind::InvalidInput.into());
+        }
+        authority.authorize(Access::Retire {
+            scope: &scope,
+            activation_revision,
+        })?;
+        Ok(Self {
+            scope,
+            activation_revision,
+        })
+    }
+    /// Exact authorized producer stream.
+    pub const fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    /// Immutable revision from the original activation.
+    pub const fn activation_revision(&self) -> u64 {
+        self.activation_revision
+    }
+}

@@ -88,3 +88,44 @@ fn bounded_retention_window() -> Result<(), rss_observation::Error> {
     assert_eq!(ScanWindow::new(Some(u64::MAX), 64)?.after(), Some(u64::MAX));
     Ok(())
 }
+
+#[test]
+fn retirement_requires_the_exact_scope_and_activation_revision() -> anyhow::Result<()> {
+    struct Permitted(Scope, u64);
+    impl Authority for Permitted {
+        fn authorize(&self, access: Access<'_>) -> Result<(), Error> {
+            match access {
+                Access::Retire {
+                    scope,
+                    activation_revision,
+                } if *scope == self.0 && activation_revision == self.1 => Ok(()),
+                _ => Err(ErrorKind::Unauthorized.into()),
+            }
+        }
+    }
+    let scope = |tenant| -> anyhow::Result<Scope> {
+        Ok(Scope::new(
+            TenantId::parse(tenant)?,
+            Id::new("object")?,
+            Registration::new("r")?,
+            Id::new("source")?,
+            Id::new("facts")?,
+            Epoch::new("e")?,
+        ))
+    };
+    let target = scope("00000000-0000-0000-0000-000000000001")?;
+    let other = scope("00000000-0000-0000-0000-000000000002")?;
+    let authority = Permitted(target.clone(), 4);
+    let grant = RetirementGrant::verify(&authority, target.clone(), 4)?;
+    assert_eq!(grant.scope(), &target);
+    assert_eq!(grant.activation_revision(), 4);
+    for (stream, revision) in [(other, 4), (target, 3)] {
+        assert_eq!(
+            RetirementGrant::verify(&authority, stream, revision)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::Unauthorized)
+        );
+    }
+    Ok(())
+}

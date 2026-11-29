@@ -14,9 +14,15 @@ pub struct PgMaintenance<C>(PgStore<C>);
 impl<C: Clock> PgMaintenance<C> {
     /// Adopt a dedicated maintenance pool after checking its privileges and schema.
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
-        PgStore::admit(pool, clock, deadline, None, true)
-            .await
-            .map(Self)
+        PgStore::admit(
+            pool,
+            clock,
+            deadline,
+            None,
+            crate::probe::Profile::Maintenance,
+        )
+        .await
+        .map(Self)
     }
     /// Close admission and await outstanding operations under this deadline.
     pub async fn close(&self, deadline: Deadline) -> Result<(), Error> {

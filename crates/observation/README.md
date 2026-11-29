@@ -9,7 +9,8 @@ collector, Inventory or projection dependency.
 
 The product implements `Authority::authorize(Access)` using authenticated context. The closed
 request variants carry their required fields: Submit has Scope/Coverage, Read and Activate have
-Scope, ReadJournal has TenantId, and Maintain binds Scope, cutoff and release position. The former multi-argument authorization signature is removed.
+Scope, ReadJournal has TenantId, and Maintain binds Scope, cutoff and release position.
+`RetirementGrant::verify` requires a separate Retire decision for the exact Scope and activation revision.
 `JournalReadGrant::verify` requires explicit tenant-wide historical journal authority; submission
 or exact-stream read permission never grants a tenant scan. Reauthorize at host operation
 boundaries; cancel/join long-lived workers before revoking an in-process grant. `VerifiedBatch::verify` requires
@@ -73,7 +74,9 @@ At `u64::MAX`, activate a new epoch and establish a snapshot; wrapping sequence 
 `ReceiveOutcome` distinguishes initial acceptance and replay. A `Record` is the immutable receipt
 plus complete batch and historical `Decision`; it is not the current stream status, Inventory
 update or compliance result. `ObservationStore::state` reads the separately maintained state.
-Exact retries return the original record, even after its epoch retires, provided read/submission
+An authorized host can retire the exact scope and activation revision after draining accepted work,
+including when the producer will never activate a successor. Retirement fences new identities
+and can be retried after an uncertain commit. Exact retries return the original record, even after its epoch retires, provided read/submission
 authority remains valid and the original record is retained. Changed content under the same identity conflicts. Neither retry changes
 cursor nor extends the baseline deadline.
 
