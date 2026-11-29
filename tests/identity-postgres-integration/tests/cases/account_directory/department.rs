@@ -91,19 +91,63 @@ pub(super) async fn replay(
     let end = now + 25;
     sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($2::bigint)) WHERE session_id=ANY($1)")
         .bind(&[aid,bid][..]).bind(end).execute(&f.owner).await?;
+    let other = bob.identity().principal_id.as_uuid();
+    duplicate_link(f, source, subject, other, end, tree).await?;
+    let copy = losing_history(f, source, aid, now + 17, end, tree).await?;
+    eligibility(f, source, subject, end, tree).await?;
+    let mut rollback = f.owner.begin().await?;
+    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($2::bigint)) WHERE session_id=$1")
+        .bind(bid).bind(now+9).execute(&mut *rollback).await?;
+    rollback.rollback().await?;
+    ensure!(
+        pages(f, source, true, "principalId", end, tree)
+            .await?
+            .len()
+            == 2
+    );
+    sqlx::query("DELETE FROM identity_authority.sessions WHERE session_id=$1")
+        .bind(copy)
+        .execute(&f.owner)
+        .await?;
+    for (id, facts) in original {
+        sqlx::query("UPDATE identity_authority.sessions SET auth_facts=$2 WHERE session_id=$1")
+            .bind(id)
+            .bind(facts)
+            .execute(&f.owner)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn duplicate_link(
+    f: &Fixture,
+    source: &str,
+    subject: Uuid,
+    other: Uuid,
+    end: i64,
+    tree: &DepartmentSnapshot,
+) -> Result<()> {
     // A second link for Alice must never produce a duplicate candidate.
     sqlx::query("INSERT INTO identity_authority.external_identities SELECT tenant_id,gen_random_uuid(),principal_id,provider_id,issuer,'oidc:alias' FROM identity_authority.external_identities WHERE principal_id=$1")
         .bind(subject).execute(&f.owner).await?;
-    let mut expected = [
-        subject.to_string(),
-        bob.identity().principal_id.as_uuid().to_string(),
-    ];
+    let mut expected = [subject.to_string(), other.to_string()];
     expected.sort();
     for sort in ["principalId", "-principalId"] {
         let rows = pages(f, source, true, sort, end, tree).await?;
         assert_eq!(rows.into_iter().map(|r| r.0).collect::<Vec<_>>(), expected);
         expected.reverse();
     }
+    Ok(())
+}
+
+async fn losing_history(
+    f: &Fixture,
+    source: &str,
+    aid: Uuid,
+    stale: i64,
+    end: i64,
+    tree: &DepartmentSnapshot,
+) -> Result<Uuid> {
     // This copy has the same sequence and epochs, but loses the session UUID tie-break.
     let copy = Uuid::max();
     sqlx::query("INSERT INTO identity_authority.sessions
@@ -113,7 +157,7 @@ pub(super) async fn replay(
          issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,facts_sequence,
          jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($3::bigint))
          FROM identity_authority.sessions WHERE session_id=$1")
-        .bind(aid).bind(copy).bind(now+17).execute(&f.owner).await?;
+        .bind(aid).bind(copy).bind(stale).execute(&f.owner).await?;
     // A credential can be revoked while its accepted department fact remains current.
     sqlx::query("UPDATE identity_authority.sessions SET revoked_at=issued_at, auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(4102444800::bigint)) WHERE session_id=$1").bind(aid).execute(&f.owner).await?;
     assert_eq!(
@@ -124,6 +168,16 @@ pub(super) async fn replay(
     );
     let rows = pages(f, source, false, "-enabled,login", end, tree).await?;
     assert_eq!(rows.iter().filter(|(_, s)| s == "missing").count(), 2);
+    Ok(copy)
+}
+
+async fn eligibility(
+    f: &Fixture,
+    source: &str,
+    subject: Uuid,
+    end: i64,
+    tree: &DepartmentSnapshot,
+) -> Result<()> {
     for change in ["active=false", "active=true,epoch=epoch+1"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE identity_authority.memberships SET {change} WHERE principal_id=$1"
@@ -151,26 +205,5 @@ pub(super) async fn replay(
             .is_empty()
     );
     sqlx::query("UPDATE identity_authority.providers SET revocation_epoch=revocation_epoch-1 WHERE provider_id=$1::uuid").bind(source).execute(&f.owner).await?;
-    let mut rollback = f.owner.begin().await?;
-    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($2::bigint)) WHERE session_id=$1")
-        .bind(bid).bind(now+9).execute(&mut *rollback).await?;
-    rollback.rollback().await?;
-    ensure!(
-        pages(f, source, true, "principalId", end, tree)
-            .await?
-            .len()
-            == 2
-    );
-    sqlx::query("DELETE FROM identity_authority.sessions WHERE session_id=$1")
-        .bind(copy)
-        .execute(&f.owner)
-        .await?;
-    for (id, facts) in original {
-        sqlx::query("UPDATE identity_authority.sessions SET auth_facts=$2 WHERE session_id=$1")
-            .bind(id)
-            .bind(facts)
-            .execute(&f.owner)
-            .await?;
-    }
     Ok(())
 }
