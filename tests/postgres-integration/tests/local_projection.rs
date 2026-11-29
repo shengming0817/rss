@@ -266,7 +266,7 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_projection_atomicity_and_recovery() -> anyhow::Result<()> {
+async fn local_projection_atomicity_scope_and_recovery() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false))).await??;
     Ok(())
 }
