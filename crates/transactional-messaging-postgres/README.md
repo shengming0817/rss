@@ -438,7 +438,7 @@ GRANT EXECUTE ON FUNCTION
  rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),
  rss_transactional_messaging.next_outbox_wakeup(uuid,text),
  rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),
- rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid),
+ rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text),
  rss_transactional_messaging.prepare_outbox_partitions(jsonb),
  rss_transactional_messaging.append_outbox(bytea,jsonb)
 TO application_runtime;
@@ -549,14 +549,18 @@ Outbox terminal state together. The effect uses `PgConsumerEffect`; it borrows t
 transaction and never commits. No broker publisher receipt or second successful settlement is
 manufactured. Other databases and independently supplied claims are not accepted by this API.
 
-The external migrator calls `grant_local_projection(connection, login, domain, group)` for a
-dedicated LOGIN and grants protected dead-letter capture plus the effect's narrowly required
-tables/functions. Connect that login with `PgRuntime::connect_consumer`, construct the capture,
-then await `PgLocalProjection::new`. Producer permissions, including SET-accessible grants,
-are rejected. The source domain and Inbox group are enforced by restrictive policies using
-`session_user`, including inside relay definers and after `SET ROLE`. The migrator owns the
-scope table; runtime roles cannot edit it. Unscoped broker consumers retain their independent
-consumer profile. Scope changes require stopping the worker and admitting a new composition.
+The external migrator calls `grant_consumer(connection, role)` for the service login and
+additionally grants protected dead-letter capture plus the effect's narrowly required tables/functions.
+Connect with `PgRuntime::connect_consumer`, construct captures sharing that runtime, then await
+`PgLocalProjection::new` for each domain/group/effect. Producer permissions, including SET-accessible
+grants, are rejected. One login and pool can serve multiple local projections and ordinary broker relay.
+
+Consumer authority is service-wide: a trusted service with consumer privileges and native SQL access
+can consume across domains and perform local settlement when it holds a valid source lease and a
+matching terminal Inbox receipt. Domain and group remain application routing and receipt identities,
+not per-domain database authorization boundaries. Tenant RLS, host-bound tenant context and execution
+fencing still apply. Local settlement takes the group from the original Inbox claim or verified receipt;
+ordinary broker settlement carries no group and cannot establish local projection evidence.
 
 `PgProjectionOutcome::Attempt` contains a component-issued pair. Consume `into_parts()` and
 fold the canonical `TransactionOutcome`: its committed branch retains the provider proof and
