@@ -377,6 +377,27 @@ impl PgRuntime {
     ) -> Result<Self, PgError> {
         Self::connect_profile(config, timer, storage, Profile::Consumer).await
     }
+    async fn check_outbox_storage(&self, cutoff: Deadline) -> Result<(), PgError> {
+        let mut query = sqlx::query_scalar::<_, bool>(include_str!("outbox_storage_probe.sql"));
+        for name in [
+            "local_projection_dr_status",
+            "outbox_candidates",
+            "claim_outbox",
+            "outbox_claim_window",
+            "reclaim_published_bodies",
+            "outbox_source_intact",
+        ] {
+            query = query.bind(crate::consumer_profile::function_body(crate::MIGRATION_SQL, name)?);
+        }
+        let valid = within(&self.timer, cutoff, |_| query.fetch_one(&self.pool))
+            .await?
+            .map_err(PgError::probe)?;
+        if !valid {
+            return Err(PgError::IncompatibleStorageContract(PgStorageContractFailure::Functions));
+        }
+        Ok(())
+    }
+
     async fn check_outbox_policy(&self, cutoff: Deadline) -> Result<(), PgError> {
         let mut query = sqlx::query_scalar::<_, bool>(include_str!("outbox_policy_probe.sql"));
         for name in [
@@ -457,7 +478,7 @@ impl PgRuntime {
             crate::fence::probe(&runtime, profile, cutoff).await?;
             runtime.check_relay_role(cutoff).await?;
             // Keep the additional catalog probe out of every caller's inline startup future.
-            Box::pin(crate::consumer_profile::verify_scope(&runtime, cutoff)).await?;
+            Box::pin(runtime.check_outbox_storage(cutoff)).await?;
             Box::pin(runtime.check_outbox_policy(cutoff)).await?;
             #[cfg(feature = "recovery")]
             if profile == Profile::Dr {

@@ -189,12 +189,6 @@ CREATE POLICY scan_tenant ON rss_transactional_messaging.outbox_scan
  USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
  WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 
-CREATE TABLE rss_transactional_messaging.consumer_scope (
- login_role name PRIMARY KEY,
- domain text NOT NULL CHECK (length(domain)>0),
- consumer_group text NOT NULL CHECK (length(consumer_group)>0)
-);
-
 -- These optional transaction settings are consumed only by the fresh installer.
 INSERT INTO rss_transactional_messaging.policy
  (revision,automatic_window_seconds,safety_seconds,receipt_retention_seconds,retry_initial_seconds,retry_max_seconds)
@@ -326,7 +320,7 @@ GRANT INSERT ON rss_transactional_messaging.outbox TO rss_tmsg_relay;
 
 GRANT USAGE ON SEQUENCE rss_transactional_messaging.outbox_seq_seq TO rss_tmsg_relay;
 
-GRANT SELECT ON rss_transactional_messaging.consumer_scope,rss_transactional_messaging.policy TO rss_tmsg_relay;
+GRANT SELECT ON rss_transactional_messaging.policy TO rss_tmsg_relay;
 GRANT EXECUTE ON FUNCTION rss_transactional_messaging.lock_outbox_policy() TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.check_execution() RETURNS void
@@ -481,34 +475,6 @@ EXCEPTION WHEN character_not_in_repertoire OR untranslatable_character THEN
 END $f$;
 
 ALTER FUNCTION rss_transactional_messaging.decode_outbox_message(bytea) OWNER TO rss_tmsg_relay;
-
-CREATE FUNCTION rss_transactional_messaging.consumer_scope_domain()
-RETURNS text LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
- SELECT domain FROM consumer_scope WHERE login_role=session_user
-$f$;
-
-ALTER FUNCTION rss_transactional_messaging.consumer_scope_domain() OWNER TO rss_tmsg_relay;
-
-CREATE FUNCTION rss_transactional_messaging.consumer_inbox_allowed(p_tenant uuid,p_message text,p_group text)
-RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
- SELECT CASE WHEN p_tenant=nullif(current_setting('rss.tenant_id',true),'')::uuid THEN
-  NOT EXISTS(SELECT FROM consumer_scope s WHERE s.login_role=session_user)
-  OR EXISTS(SELECT FROM consumer_scope s JOIN outbox o ON o.domain=s.domain
-   WHERE s.login_role=session_user AND s.consumer_group=p_group AND o.tenant_id=p_tenant AND o.message_id=p_message)
- ELSE false END
-$f$;
-
-ALTER FUNCTION rss_transactional_messaging.consumer_inbox_allowed(uuid,text,text) OWNER TO rss_tmsg_relay;
-
-CREATE FUNCTION rss_transactional_messaging.projection_scope_matches(p_domain text,p_group text)
-RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
- SELECT EXISTS(SELECT FROM consumer_scope WHERE login_role=session_user AND domain=p_domain AND consumer_group=p_group)
-$f$;
-
-ALTER FUNCTION rss_transactional_messaging.projection_scope_matches(text,text) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.local_projection_dr_status(p_tenant uuid,p_seq bigint,p_operation uuid)
 RETURNS TABLE(status text,fingerprint bytea,block_reason text,projected_group text) LANGUAGE sql STABLE SECURITY DEFINER
@@ -809,7 +775,6 @@ BEGIN
  IF p_domain IS NULL OR octet_length(p_domain) NOT BETWEEN 1 AND 255 OR (p_domain COLLATE "C") ~ '[^A-Za-z0-9_.:-]' OR p_tenant IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid OR p_limit IS NULL OR p_limit < 1 OR p_scan_budget IS NULL OR p_scan_budget NOT BETWEEN 1 AND 1024 OR p_ttl_ms IS NULL OR p_ttl_ms NOT BETWEEN 1 AND 9223372036854775 THEN RAISE EXCEPTION 'invalid claim' USING ERRCODE='22023'; END IF;
  -- Transaction-local result metadata, read by the private adapter before commit.
  PERFORM set_config('rss.outbox_scan_progress','complete',true);
- IF consumer_scope_domain() IS NOT NULL AND consumer_scope_domain()<>p_domain THEN RETURN; END IF;
  -- FETCH NEXT avoids PL/pgSQL FOR's prefetch locks and never reopens an exhausted scan.
  -- ref: PostgreSQL REL_17_6 src/pl/plpgsql/src/pl_exec.c exec_stmt_fetch/exec_for_query.
  -- Contention may repeat metadata work, but never serializes relay transactions.
@@ -859,7 +824,7 @@ BEGIN
   used:=used+1;
   source_result:='ready';
   IF NOT outbox_source_intact(o) OR (r.dr_operation IS NOT NULL AND m.fingerprint<>o.fingerprint) THEN
-   source_result:=settle_outbox(p_tenant,o.seq,o.lease_token,(extract(epoch FROM o.lease_until)*1000000)::bigint,'source_corrupt',r.dr_operation);
+   source_result:=settle_outbox(p_tenant,o.seq,o.lease_token,(extract(epoch FROM o.lease_until)*1000000)::bigint,'source_corrupt',r.dr_operation,NULL);
    -- The source is already locked and local settlement completed in this statement.
    -- Return only coordinates for an unavailable head.
    o.envelope:=NULL; o.payload:=NULL; o.fingerprint:=NULL;
@@ -995,23 +960,24 @@ END $f$;
 
 ALTER FUNCTION rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid) OWNER TO rss_tmsg_relay;
 
-CREATE FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid,p_seq bigint,p_token uuid,p_lease_us bigint,p_disposition text,p_dr uuid)
+CREATE FUNCTION rss_transactional_messaging.settle_outbox(p_tenant uuid,p_seq bigint,p_token uuid,p_lease_us bigint,p_disposition text,p_dr uuid,p_group text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
 DECLARE n timestamptz; remaining bigint; attempts integer; next_count integer; next_retry timestamptz; original_deadline timestamptz; local_group text;
 BEGIN
  SELECT delivery_us INTO remaining FROM outbox_lease(p_tenant,p_seq,p_token,p_lease_us,0,p_dr);
  IF NOT FOUND THEN RETURN 'lost_lease'; END IF;
  IF p_disposition IN ('local_succeeded','local_rejected') THEN
-  -- Only a bound local worker with the matching terminal Inbox fact can issue
-  -- evidence for this source generation. Scheduler and broker settlements clear it.
-  SELECT s.consumer_group INTO local_group FROM outbox o
-   JOIN consumer_scope s ON s.domain=o.domain AND s.login_role=session_user
-   JOIN inbox i ON i.tenant_id=o.tenant_id AND i.message_id=o.message_id AND i.consumer_group=s.consumer_group
+  -- Service-level consumers supply the original Inbox group. Only its matching
+  -- terminal receipt can establish local evidence for this leased source generation.
+  SELECT i.consumer_group INTO local_group FROM outbox o
+   JOIN inbox i ON i.tenant_id=o.tenant_id AND i.message_id=o.message_id AND i.consumer_group=p_group
    WHERE o.seq=p_seq AND o.tenant_id=p_tenant AND i.fingerprint=o.fingerprint
     AND CASE p_disposition WHEN 'local_succeeded' THEN i.disposition='succeeded'
         ELSE i.disposition IN ('rejected_permanent','rejected_invariant') END;
   IF NOT FOUND THEN RAISE EXCEPTION 'local projection receipt mismatch' USING ERRCODE='PZ005'; END IF;
   p_disposition:=CASE p_disposition WHEN 'local_succeeded' THEN 'published' ELSE 'dead_letter' END;
+ ELSIF p_group IS NOT NULL THEN
+  RAISE EXCEPTION 'consumer group requires local settlement' USING ERRCODE='22023';
  END IF;
  IF p_disposition IS NULL OR p_disposition NOT IN ('published','retry','dead_letter','source_corrupt') THEN RAISE EXCEPTION 'invalid settlement' USING ERRCODE='22023'; END IF;
  n:=clock_timestamp();
@@ -1057,7 +1023,7 @@ BEGIN
  RETURN 'settled';
 END $f$;
 
-ALTER FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid) OWNER TO rss_tmsg_relay;
+ALTER FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.archive_fence(p_op uuid,p_token uuid,p_digest bytea)
 RETURNS rss_transactional_messaging.archive_jobs LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
@@ -1321,18 +1287,6 @@ CREATE POLICY outbox_partition_tenant ON rss_transactional_messaging.outbox_part
  USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
  WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 
-CREATE POLICY inbox_consumer_scope ON rss_transactional_messaging.inbox AS RESTRICTIVE
- USING(rss_transactional_messaging.consumer_inbox_allowed(tenant_id,message_id,consumer_group))
- WITH CHECK(rss_transactional_messaging.consumer_inbox_allowed(tenant_id,message_id,consumer_group));
-
-CREATE POLICY dead_letter_consumer_scope ON rss_transactional_messaging.consumer_dead_letter AS RESTRICTIVE
- USING(rss_transactional_messaging.consumer_inbox_allowed(tenant_id,message_id,consumer_group))
- WITH CHECK(rss_transactional_messaging.consumer_inbox_allowed(tenant_id,message_id,consumer_group));
-
-CREATE POLICY outbox_consumer_scope ON rss_transactional_messaging.outbox AS RESTRICTIVE
- USING((domain=(SELECT rss_transactional_messaging.consumer_scope_domain())) IS NOT FALSE)
- WITH CHECK((domain=(SELECT rss_transactional_messaging.consumer_scope_domain())) IS NOT FALSE);
-
 DO $f$ DECLARE tab text; BEGIN
  FOREACH tab IN ARRAY ARRAY['inbox','outbox','consumer_dead_letter','recovery_operations','archive_jobs','archive_objects','dr_members'] LOOP
  EXECUTE format('CREATE TRIGGER execution_fence BEFORE INSERT OR UPDATE OR DELETE ON rss_transactional_messaging.%I FOR EACH ROW EXECUTE FUNCTION rss_transactional_messaging.guard_execution()',tab);
@@ -1347,6 +1301,6 @@ CREATE TRIGGER dr_consumer AFTER INSERT OR UPDATE ON rss_transactional_messaging
 
 REVOKE ALL ON ALL TABLES IN SCHEMA rss_transactional_messaging FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA rss_transactional_messaging FROM PUBLIC;
--- Caller-scope predicates are the only public entrypoints, including inside restrictive RLS.
-GRANT EXECUTE ON FUNCTION rss_transactional_messaging.consumer_scope_domain(),rss_transactional_messaging.consumer_inbox_allowed(uuid,text,text),rss_transactional_messaging.projection_scope_matches(text,text),rss_transactional_messaging.outbox_policy_present() TO PUBLIC;
+-- Policy presence is public; mutation and settlement remain explicitly granted.
+GRANT EXECUTE ON FUNCTION rss_transactional_messaging.outbox_policy_present() TO PUBLIC;
 REVOKE CREATE ON SCHEMA rss_transactional_messaging FROM rss_tmsg_relay;

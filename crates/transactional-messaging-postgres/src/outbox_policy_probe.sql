@@ -5,7 +5,7 @@ WITH policy_table AS (
  ('protect_policy_change()',$1::text,false,'v',(SELECT relowner FROM policy_table),false),
  ('lock_outbox_policy()',$2::text,true,'v',(SELECT relowner FROM policy_table),false),
  ('outbox_policy_present()',$3::text,true,'s',(SELECT relowner FROM policy_table),true),
- ('settle_outbox(uuid,bigint,uuid,bigint,text,uuid)',$4::text,true,'v','rss_tmsg_relay'::regrole::oid,false),
+ ('settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text)',$4::text,true,'v','rss_tmsg_relay'::regrole::oid,false),
  ('archive_claim(uuid,uuid,bigint,bytea,bigint,bigint,boolean,bigint,integer)',$5::text,true,'v',(SELECT relowner FROM policy_table),false),
  ('archive_purge(uuid,uuid,bytea,jsonb)',$6::text,true,'v',(SELECT relowner FROM policy_table),false)
 ), constraints(name,definition) AS (VALUES

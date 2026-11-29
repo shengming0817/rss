@@ -177,7 +177,7 @@ pub(crate) async fn execute_transaction<
         let disposition = effect_body(effect, mode, &mut tx, claim, message, &intent).await?;
         if let (Some(disposition), Some((store, source))) = (disposition, source) {
             store
-                .settle_local_in(&mut tx, source, disposition)
+                .settle_local_in(&mut tx, source, disposition, claim.identity.group())
                 .await
                 .map_err(PgConsumerEffectFailure::infrastructure)?;
         }
