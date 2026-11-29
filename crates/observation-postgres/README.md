@@ -70,7 +70,7 @@ A lifecycle worker that retires streams explicitly also needs
 `GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO observation_runtime`.
 After draining accepted submissions, call `ObservationStore::retire` with a `RetirementGrant`
 for the scope and its activation revision. Repeat the exact operation after uncertain settlement.
-Retirement preserves the revision for the next activation and leaves existing bodies available.
+Retirement preserves the object's current lifecycle revision for the next activation and leaves existing bodies available.
 
 ## Retired stream maintenance
 

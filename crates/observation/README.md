@@ -9,7 +9,8 @@ collector, Inventory or projection dependency.
 
 The product implements `Authority::authorize(Access)` using authenticated context. The closed
 request variants carry their required fields: Submit has Scope/Coverage, Read and Activate have
-Scope, ReadJournal has TenantId, and Maintain binds Scope, cutoff and release position. The former multi-argument authorization signature is removed.
+Scope, ReadJournal has TenantId, and Maintain binds Scope, cutoff and release position.
+`RetirementGrant::verify` requires a separate Retire decision for the exact Scope and activation revision.
 `JournalReadGrant::verify` requires explicit tenant-wide historical journal authority; submission
 or exact-stream read permission never grants a tenant scan. Reauthorize at host operation
 boundaries; cancel/join long-lived workers before revoking an in-process grant. `VerifiedBatch::verify` requires

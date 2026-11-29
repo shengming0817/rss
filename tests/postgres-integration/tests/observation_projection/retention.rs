@@ -172,7 +172,19 @@ async fn maintenance_permissions_and_tenant_isolation() -> anyhow::Result<()> {
 async fn retire_without_successor_serializes_with_last_report() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let store = f.store().await?;
-    let maint = PgMaintenance::new(maintenance_role(&f).await?, Clock, deadline()).await?;
+    let maint_pool = maintenance_role(&f).await?;
+    sqlx::query("GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO obs_maint")
+        .execute(&f.owner)
+        .await?;
+    assert!(
+        PgMaintenance::new(maint_pool.clone(), Clock, deadline())
+            .await
+            .is_err()
+    );
+    sqlx::query("REVOKE EXECUTE ON FUNCTION rss_observation.retire(text,numeric) FROM obs_maint")
+        .execute(&f.owner)
+        .await?;
+    let maint = PgMaintenance::new(maint_pool, Clock, deadline()).await?;
     let old = scope(TENANT, "device", "reg", "da", "epoch")?;
     let retire = || RetirementGrant::verify(&Trusted, old.clone(), 1);
     assert!(RetirementGrant::verify(&TenantMaintenance, old.clone(), 1).is_err());
@@ -183,6 +195,7 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
     )
     .execute(&f.owner)
     .await?;
+    let store = f.store().await?;
     let wrong = RetirementGrant::verify(&Trusted, old.clone(), 2)?;
     assert_eq!(
         store
@@ -201,7 +214,18 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
     worker.inject_next_fault(Fault::CommitAckLost);
     let closing = tokio::spawn(async move { worker.retire(&target, deadline()).await });
     f.wait_for_blocked(blocker, 1).await?;
-    pending.commit().await?;
+    let retiring_pid: i32 = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='handoff_runtime' AND $1=ANY(pg_blocking_pids(pid))")
+        .bind(blocker).fetch_one(&f.admin).await?;
+    // The retry first sees a missing receipt and queues behind retirement on the stream row.
+    let (replayed, settled) = tokio::join!(store.receive(&first, deadline()), async {
+        f.wait_for_blocked(retiring_pid, 1).await?;
+        pending.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    settled?;
+    assert!(
+        matches!(replayed?, rss_observation::ReceiveOutcome::Replay(record) if record.received_at()==100)
+    );
     assert_eq!(
         closing
             .await?
