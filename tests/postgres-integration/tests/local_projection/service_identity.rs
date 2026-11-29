@@ -117,6 +117,18 @@ async fn settle_as_broker(f: &Fixture, id: &str) -> anyhow::Result<()> {
     let claim: (i64, String, i64) = sqlx::query_as("SELECT seq,lease_token::text,(extract(epoch FROM lease_until)*1000000)::bigint FROM rss_transactional_messaging.claim_outbox($1::uuid,'broker-evidence',1,64,60000)")
         .bind(tenant().to_string()).fetch_one(&mut *tx).await?;
     reject_mismatched_receipts(&mut tx, &claim).await?;
+    for (group, valid) in [
+        (String::new(), false),
+        ("x".repeat(256), false),
+        ("é".repeat(128), false),
+        ("group\n".into(), false),
+        ("group\u{7f}".into(), false),
+        ("x".repeat(255), true),
+        (format!("{}x", "é".repeat(127)), true),
+        ("\u{85}".into(), true),
+    ] {
+        check_group_identity(&mut tx, &claim, &group, valid).await?;
+    }
     let result: String = sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'published',NULL,NULL)")
         .bind(tenant().to_string()).bind(claim.0).bind(&claim.1).bind(claim.2).fetch_one(&mut *tx).await?;
     assert_eq!(result, "settled");
@@ -132,7 +144,7 @@ async fn reject_mismatched_receipts(
     claim: &(i64, String, i64),
 ) -> anyhow::Result<()> {
     for (disposition, group, damage, code) in [
-        ("local_succeeded", None, None, "PZ005"),
+        ("local_succeeded", None, None, "22023"),
         ("local_succeeded", Some("other-group"), None, "PZ005"),
         ("local_rejected", Some("projection"), None, "PZ005"),
         (
@@ -176,8 +188,59 @@ async fn reject_mismatched_receipts(
             .execute(&mut *tx)
             .await?;
     }
-    let stale: String = sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'local_succeeded',NULL,'projection')")
-        .bind(tenant().to_string()).bind(claim.0).bind(&claim.1).bind(claim.2 - 1).fetch_one(&mut *tx).await?;
-    assert_eq!(stale, "lost_lease");
+    for lease in [None, Some(claim.2 - 1)] {
+        let stale: String = sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'local_succeeded',NULL,'projection')")
+            .bind(tenant().to_string()).bind(claim.0).bind(&claim.1).bind(lease).fetch_one(&mut *tx).await?;
+        assert_eq!(stale, "lost_lease");
+        unchanged_claim(tx, claim).await?;
+    }
     Ok(())
+}
+
+async fn unchanged_claim(
+    tx: &mut sqlx::PgConnection,
+    claim: &(i64, String, i64),
+) -> anyhow::Result<()> {
+    let unchanged: bool = sqlx::query_scalar("SELECT status='publishing' AND projected_group IS NULL AND lease_token=$2::uuid AND (extract(epoch FROM lease_until)*1000000)::bigint=$3 FROM rss_transactional_messaging.outbox WHERE seq=$1")
+        .bind(claim.0).bind(&claim.1).bind(claim.2).fetch_one(tx).await?;
+    assert!(unchanged);
+    Ok(())
+}
+
+async fn check_group_identity(
+    tx: &mut sqlx::PgConnection,
+    claim: &(i64, String, i64),
+    group: &str,
+    valid: bool,
+) -> anyhow::Result<()> {
+    assert_eq!(ConsumerGroup::parse(group).is_ok(), valid);
+    sqlx::query("SAVEPOINT group_identity")
+        .execute(&mut *tx)
+        .await?;
+    // Native SQL can author this otherwise matching terminal Inbox row.
+    sqlx::query("UPDATE rss_transactional_messaging.inbox SET consumer_group=$1 WHERE message_id='broker-receipt'")
+        .bind(group).execute(&mut *tx).await?;
+    let result = sqlx::query_scalar::<_, String>("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'local_succeeded',NULL,$5)")
+        .bind(tenant().to_string()).bind(claim.0).bind(&claim.1).bind(claim.2).bind(group).fetch_one(&mut *tx).await;
+    if valid {
+        assert_eq!(result?, "settled");
+        let marker: String = sqlx::query_scalar("SELECT projected_group FROM rss_transactional_messaging.outbox WHERE seq=$1 AND status='published'")
+            .bind(claim.0).fetch_one(&mut *tx).await?;
+        assert_eq!(marker, group);
+    } else {
+        let error = result
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("invalid consumer group was accepted"))?;
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("22023")
+        );
+    }
+    sqlx::query("ROLLBACK TO SAVEPOINT group_identity")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT group_identity")
+        .execute(&mut *tx)
+        .await?;
+    unchanged_claim(tx, claim).await
 }

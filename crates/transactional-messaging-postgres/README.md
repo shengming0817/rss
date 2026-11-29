@@ -554,6 +554,10 @@ additionally grants protected dead-letter capture plus the effect's narrowly req
 Connect with `PgRuntime::connect_consumer`, construct captures sharing that runtime, then await
 `PgLocalProjection::new` for each domain/group/effect. Producer permissions, including SET-accessible
 grants, are rejected. One login and pool can serve multiple local projections and ordinary broker relay.
+For each tenant/domain, the host selects one delivery path: ordinary broker relay or local projection
+with one logical consumer group. Each source has a single lease and terminal state; different groups
+or broker/local paths compete for it rather than receiving independent copies. Workers of the same
+group can run concurrently. Independent deliveries require explicit host routing to separate sources.
 
 Consumer authority is service-wide: a trusted service with consumer privileges and native SQL access
 can consume across domains and perform local settlement when it holds a valid source lease and a

@@ -949,7 +949,7 @@ BEGIN
   deadline:=m.lease_until;
  END IF;
  n:=clock_timestamp();
- IF deadline<=n OR (extract(epoch FROM deadline)*1000000)::bigint<>p_lease_us THEN RETURN; END IF;
+ IF deadline<=n OR (extract(epoch FROM deadline)*1000000)::bigint IS DISTINCT FROM p_lease_us THEN RETURN; END IF;
  IF p_extend_ms>0 THEN
   deadline:=n+(p_extend_ms::text || ' milliseconds')::interval;
   IF p_dr IS NULL THEN UPDATE outbox SET lease_until=deadline WHERE outbox.seq=p_seq;
@@ -967,6 +967,10 @@ BEGIN
  SELECT delivery_us INTO remaining FROM outbox_lease(p_tenant,p_seq,p_token,p_lease_us,0,p_dr);
  IF NOT FOUND THEN RETURN 'lost_lease'; END IF;
  IF p_disposition IN ('local_succeeded','local_rejected') THEN
+  -- Match ConsumerGroup: 1-255 UTF-8 bytes, excluding ASCII control characters.
+  IF p_group IS NULL OR octet_length(p_group) NOT BETWEEN 1 AND 255 OR (p_group COLLATE "C") ~ '[[:cntrl:]]' THEN
+   RAISE EXCEPTION 'invalid consumer group' USING ERRCODE='22023';
+  END IF;
   -- Service-level consumers supply the original Inbox group. Only its matching
   -- terminal receipt can establish local evidence for this leased source generation.
   SELECT i.consumer_group INTO local_group FROM outbox o
