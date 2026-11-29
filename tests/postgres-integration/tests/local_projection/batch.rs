@@ -203,8 +203,8 @@ async fn concurrent_heads(f: &Fixture) -> anyhow::Result<()> {
     append(
         f,
         vec![
-            ("batch-first".into(), "batch-shared".into()),
-            ("batch-next".into(), "batch-shared".into()),
+            ("batch-first".into(), "batch-shared\u{85}".into()),
+            ("batch-next".into(), "batch-shared\u{85}".into()),
             ("batch-failure".into(), "batch-other".into()),
         ],
     )

@@ -223,7 +223,10 @@ async fn check_group_identity(
     let result = sqlx::query_scalar::<_, String>("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'local_succeeded',NULL,$5)")
         .bind(tenant().to_string()).bind(claim.0).bind(&claim.1).bind(claim.2).bind(group).fetch_one(&mut *tx).await;
     if valid {
-        assert_eq!(result?, "settled");
+        assert_eq!(
+            result.map_err(|error| anyhow::anyhow!("valid consumer group {group:?}: {error}"))?,
+            "settled"
+        );
         let marker: String = sqlx::query_scalar("SELECT projected_group FROM rss_transactional_messaging.outbox WHERE seq=$1 AND status='published'")
             .bind(claim.0).fetch_one(&mut *tx).await?;
         assert_eq!(marker, group);
