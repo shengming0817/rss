@@ -122,7 +122,7 @@ impl Input<'_> {
                 directory(&mut sql, plan);
                 sql.push(", page AS (SELECT ")
                     .push(SCALARS)
-                    .push(",accepted_session FROM directory WHERE ");
+                    .push(",accepted_session FROM directory r WHERE ");
                 bounded(&mut sql, query, seek.filter(|_| range.is_none()))?;
             }
         }
