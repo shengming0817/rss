@@ -41,7 +41,7 @@ pub(super) fn query(
     args.add(now).map_err(|_| corrupt())?;
     args.add(profile).map_err(|_| corrupt())?;
     args.add(i64::from(max_age)).map_err(|_| corrupt())?;
-    // Only a single-key continuation bounds every input independently of the other rows.
+    // Push a principal-only cursor into the three base relations for basic directory pages.
     let range = if let (None, None, [sort], Some(cursor)) =
         (department, profile, query.sort(), seek)
         && sort.field == Field::PrincipalId
