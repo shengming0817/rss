@@ -4,9 +4,9 @@
  CASE WHEN pv.status='available' AND o.value->'displayName'->>'status'='available' THEN o.value->'displayName'->>'value' END AS "displayName",
  CASE WHEN pv.status='available' AND o.value->'email'->>'status'='available' THEN o.value->'email'->>'value' END AS email,
  pv.status AS "profileStatus"
- FROM identity_authority.accounts a
- JOIN identity_authority.memberships m USING(tenant_id,principal_id)
- LEFT JOIN identity_authority.local_credentials l USING(tenant_id,principal_id)
+ FROM (SELECT tenant_id,principal_id,enabled FROM identity_authority.accounts{range}) a
+ JOIN (SELECT tenant_id,principal_id,active FROM identity_authority.memberships{range}) m USING(tenant_id,principal_id)
+ LEFT JOIN (SELECT tenant_id,principal_id,login_key FROM identity_authority.local_credentials{range}) l USING(tenant_id,principal_id)
  LEFT JOIN profile_facts o ON o.tenant_id=a.tenant_id AND o.principal_id=a.principal_id AND o.source=$4
  CROSS JOIN LATERAL (SELECT CASE
   WHEN $4::text IS NULL THEN 'unavailable'

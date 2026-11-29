@@ -1,5 +1,5 @@
 //! Select the bounded candidate page before fetching any output-only snapshot.
-use super::{AccountDirectoryRow, Cursor, after, filter, ordered_column};
+use super::{AccountDirectoryRow, Cursor, after, column, filter, uuid_operand};
 use crate::transaction::{MutationError, corrupt};
 use rss_identity_core::directory::{AccountQuery, Field};
 use serde_json::Value;
@@ -18,12 +18,11 @@ fn ordering(sql: &mut QueryBuilder<Postgres>, query: &AccountQuery) {
         if i > 0 {
             sql.push(",");
         }
-        sql.push(ordered_column(sort.field))
-            .push(if sort.descending {
-                " DESC NULLS LAST"
-            } else {
-                " ASC NULLS LAST"
-            });
+        sql.push(column(sort.field))
+            .push(if sort.descending { " DESC" } else { " ASC" });
+        if sort.field != Field::PrincipalId {
+            sql.push(" NULLS LAST");
+        }
     }
 }
 
@@ -42,6 +41,25 @@ pub(super) fn query(
     args.add(now).map_err(|_| corrupt())?;
     args.add(profile).map_err(|_| corrupt())?;
     args.add(i64::from(max_age)).map_err(|_| corrupt())?;
+    // Push a principal-only cursor into the three base relations for basic directory pages.
+    let range = if let (None, None, [sort], Some(cursor)) =
+        (department, profile, query.sort(), seek)
+        && sort.field == Field::PrincipalId
+    {
+        let id = uuid_operand(
+            cursor.position[0]
+                .as_str()
+                .ok_or(MutationError::InvalidInput)?,
+        )?;
+        args.add(id).map_err(|_| corrupt())?;
+        Some(if sort.descending {
+            " WHERE principal_id < $6"
+        } else {
+            " WHERE principal_id > $6"
+        })
+    } else {
+        None
+    };
     let mut sql = QueryBuilder::with_arguments("WITH ", args);
     if department.is_some() {
         sql.push(include_str!("../department-facts.sql"));
@@ -49,9 +67,13 @@ pub(super) fn query(
     sql.push(concat!(
         " profile_facts AS NOT MATERIALIZED (",
         include_str!("../profile-facts.sql"),
-        ")",
-        include_str!("../account-directory.sql")
+        ")"
+    ))
+    .push(format_args!(
+        include_str!("../account-directory.sql"),
+        range = range.unwrap_or("")
     ));
+
     sql.push(", directory AS (SELECT b.*,");
     if department.is_some() {
         sql.push(r#"coalesce(d.status,CASE WHEN b.enabled AND b."memberActive" THEN 'missing' ELSE 'unavailable' END) AS "departmentStatus",
@@ -72,7 +94,9 @@ pub(super) fn query(
     } else {
         sql.push("true");
     }
-    if let Some(cursor) = seek {
+    if let Some(cursor) = seek
+        && range.is_none()
+    {
         after(&mut sql, query, &cursor.position)?;
     }
     sql.push(" ORDER BY ");
