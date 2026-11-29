@@ -73,6 +73,7 @@ pub(super) async fn replay(
     source: &str,
     alice: &IssuedSession,
     bob: &IssuedSession,
+    missing: [Uuid; 2],
     tree: &DepartmentSnapshot,
 ) -> Result<()> {
     let aid = alice.view().id.as_uuid();
@@ -92,7 +93,7 @@ pub(super) async fn replay(
     sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($2::bigint)) WHERE session_id=ANY($1)")
         .bind(&[aid,bid][..]).bind(end).execute(&f.owner).await?;
     let other = bob.identity().principal_id.as_uuid();
-    duplicate_link(f, source, subject, other, end, tree).await?;
+    duplicate_link(f, source, [subject, other], missing, end, tree).await?;
     let copy = losing_history(f, source, aid, now + 17, end, tree).await?;
     eligibility(f, source, subject, end, tree).await?;
     let mut rollback = f.owner.begin().await?;
@@ -122,17 +123,29 @@ pub(super) async fn replay(
 async fn duplicate_link(
     f: &Fixture,
     source: &str,
-    subject: Uuid,
-    other: Uuid,
+    present: [Uuid; 2],
+    missing: [Uuid; 2],
     end: i64,
     tree: &DepartmentSnapshot,
 ) -> Result<()> {
     // A second link for Alice must never produce a duplicate candidate.
     sqlx::query("INSERT INTO identity_authority.external_identities SELECT tenant_id,gen_random_uuid(),principal_id,provider_id,issuer,'oidc:alias' FROM identity_authority.external_identities WHERE principal_id=$1")
-        .bind(subject).execute(&f.owner).await?;
-    let mut expected = [subject.to_string(), other.to_string()];
+        .bind(present[0]).execute(&f.owner).await?;
+    let mut expected = present.map(|id| id.to_string());
     expected.sort();
+    let mut display: Vec<_> = missing
+        .into_iter()
+        .map(|id| (id.to_string(), "missing".to_owned()))
+        .chain(
+            expected
+                .iter()
+                .map(|id| (id.clone(), "available".to_owned())),
+        )
+        .collect();
+    display.sort();
     for sort in ["principalId", "-principalId"] {
+        assert_eq!(pages(f, source, false, sort, end, tree).await?, display);
+        display.reverse();
         let rows = pages(f, source, true, sort, end, tree).await?;
         assert_eq!(rows.into_iter().map(|r| r.0).collect::<Vec<_>>(), expected);
         expected.reverse();
@@ -205,5 +218,124 @@ async fn eligibility(
             .is_empty()
     );
     sqlx::query("UPDATE identity_authority.providers SET revocation_epoch=revocation_epoch-1 WHERE provider_id=$1::uuid").bind(source).execute(&f.owner).await?;
+    Ok(())
+}
+
+/// Three current observations share a principal. Both foreign records outrank the local
+/// record by sequence if either the source or tenant constraint is lost.
+pub(super) async fn scope_rows(
+    f: &Fixture,
+    source: &str,
+    other: &str,
+    alice: &IssuedSession,
+    present: [Uuid; 2],
+    tree: &DepartmentSnapshot,
+) -> Result<()> {
+    let subject = alice.identity().principal_id.as_uuid();
+    sqlx::query(
+        "INSERT INTO identity_authority.accounts(tenant_id,principal_id) VALUES($1::uuid,$2)",
+    )
+    .bind(SYSTEM)
+    .bind(subject)
+    .execute(&f.owner)
+    .await?;
+    sqlx::query(
+        "INSERT INTO identity_authority.memberships(tenant_id,principal_id) VALUES($1::uuid,$2)",
+    )
+    .bind(SYSTEM)
+    .bind(subject)
+    .execute(&f.owner)
+    .await?;
+    sqlx::query("INSERT INTO identity_authority.providers SELECT $1::uuid,provider_id,config_version,revocation_epoch,enabled,settings,assurance_profile,credential_version
+        FROM identity_authority.providers WHERE tenant_id=$2::uuid AND provider_id=$3::uuid")
+        .bind(SYSTEM).bind(A).bind(source).execute(&f.owner).await?;
+    for (tenant, provider, label) in [(A, other, "other-source"), (SYSTEM, source, "other-tenant")]
+    {
+        let ext = Uuid::new_v4();
+        sqlx::query("INSERT INTO identity_authority.external_identities VALUES($1::uuid,$2,$3,$4::uuid,'https://idp.example.test','oidc:scoped')")
+            .bind(tenant).bind(ext).bind(subject).bind(provider).execute(&f.owner).await?;
+        sqlx::query("INSERT INTO identity_authority.sessions
+          (tenant_id,principal_id,session_id,authentication_source,credential_kind,token_hash,auth_epoch,membership_epoch,issued_at,idle_timeout,absolute_timeout,
+           idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,facts_sequence,auth_facts)
+          SELECT $1::uuid,principal_id,gen_random_uuid(),authentication_source,credential_kind,sha256(uuid_send($2)),auth_epoch,membership_epoch,issued_at,idle_timeout,absolute_timeout,
+           idle_expires_at,absolute_expires_at,$2,$3::uuid,provider_epoch,facts_sequence+1,
+           jsonb_set(auth_facts,'{department_snapshot,snapshot,sourceRevision}',to_jsonb($4::text))
+          FROM identity_authority.sessions WHERE tenant_id=$5::uuid AND session_id=$6")
+            .bind(tenant).bind(ext).bind(provider).bind(label).bind(A).bind(alice.view().id.as_uuid()).execute(&f.owner).await?;
+    }
+    let system = f
+        .store
+        .login_local(
+            binding(f.system_key.tenant),
+            login("platform"),
+            password(),
+            super::source(),
+            None,
+            deadline(),
+        )
+        .await?;
+    for (provider, system_actor, label, expected) in [
+        (source, false, tree.source_revision(), present.as_slice()),
+        (other, false, "other-source", std::slice::from_ref(&subject)),
+        (source, true, "other-tenant", std::slice::from_ref(&subject)),
+    ] {
+        check_scope(
+            f,
+            provider,
+            system_actor.then_some(&system),
+            subject,
+            label,
+            expected,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn check_scope(
+    f: &Fixture,
+    source: &str,
+    system: Option<&IssuedSession>,
+    subject: Uuid,
+    revision: &str,
+    present: &[Uuid],
+) -> Result<()> {
+    let by_id = format!("principalId=={subject}");
+    for (filter, expected) in [
+        (by_id.as_str(), std::slice::from_ref(&subject)),
+        ("departmentStatus==available", present),
+    ] {
+        let actor = if let Some(system) = system {
+            f.store
+                .inspect_session(
+                    binding(f.system_key.tenant),
+                    oidc::secret(system),
+                    deadline(),
+                )
+                .await?
+        } else {
+            f.actor().await?
+        };
+        let q = AccountQuery::parse(
+            Some(filter),
+            None,
+            Some("departmentStatus,departmentSnapshot"),
+            Some(source),
+            8,
+        )?;
+        let page = f.store.list_accounts(actor, q, None, deadline()).await?;
+        assert!(page.next_cursor.is_none());
+        assert_eq!(page.accounts.len(), expected.len());
+        for (row, id) in page.accounts.iter().zip(expected) {
+            assert_eq!(row.principal_id, id.to_string());
+            assert_eq!(row.department_status, "available");
+            assert_eq!(
+                row.department_snapshot
+                    .as_ref()
+                    .map(DepartmentSnapshot::source_revision),
+                Some(revision)
+            );
+        }
+    }
     Ok(())
 }

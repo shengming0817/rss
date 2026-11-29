@@ -102,7 +102,8 @@ pub async fn run(f: &Fixture) -> Result<()> {
         &present,
     )
     .await?;
-    department::replay(f, &source, &alice, &bob, &tree).await?;
+    department::replay(f, &source, &alice, &bob, missing, &tree).await?;
+    department::scope_rows(f, &source, &other.id.to_string(), &alice, present, &tree).await?;
     off_page_window(f, &source, alice.view().id.as_uuid()).await?;
     replay_writes(f, reader, &federation, &selected, &other).await?;
     deadline_during_page(
