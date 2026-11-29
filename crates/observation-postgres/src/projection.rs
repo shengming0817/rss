@@ -375,7 +375,12 @@ struct Reference<'a> {
     batch_id: &'a Id,
     fingerprint: [u8; 32],
 }
-fn reference_event(
+/// Reconstruct the canonical journal reference from retained batch identity fields.
+///
+/// An archive verifier can compare the returned event fingerprint with its Projection receipt
+/// after the raw Observation payload has expired. The caller authenticates the header's
+/// provenance and independently proves completeness of the journal prefix.
+pub fn reference_event(
     source: &SourceScope,
     position: Position,
     scope: &Scope,

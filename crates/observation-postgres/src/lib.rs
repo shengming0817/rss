@@ -4,7 +4,7 @@
 #[cfg(feature = "projection")]
 mod projection;
 #[cfg(feature = "projection")]
-pub use projection::{JournalBounds, PgSource};
+pub use projection::{JournalBounds, PgSource, reference_event};
 #[cfg(all(feature = "projection", feature = "integration"))]
 pub mod read_profile;
 #[cfg(feature = "projection-postgres")]
