@@ -99,7 +99,7 @@ async fn settle(
     tenant: TenantId,
     claim: &(i64, String, i64),
 ) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'published',NULL)")
+    sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'published',NULL,NULL)")
         .bind(tenant.to_string()).bind(claim.0).bind(&claim.1).bind(claim.2).fetch_one(tx).await
 }
 
@@ -266,7 +266,7 @@ async fn crossed_declarations(raw: &PgPool) -> anyhow::Result<()> {
         .bind(tenant.to_string()).bind(domain).fetch_all(&mut *seed).await?;
     seed.commit().await?;
     assert_eq!(claims.len(), 2);
-    let settle = "SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'published',NULL)";
+    let settle = "SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'published',NULL,NULL)";
     let mut left = sql_tx(raw, tenant).await?;
     let mut right = sql_tx(raw, tenant).await?;
     for (tx, key) in [(&mut left, "b"), (&mut right, "a")] {

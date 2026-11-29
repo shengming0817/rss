@@ -63,8 +63,11 @@ PG 持有控制事实与临时恢复内容，不保留第二份长期时序数�
 不恢复 Inventory、通用采集平台或消息平台。能力准入与实际发布分别提供证据。
 
 同库消息投影由 `rss-transactional-messaging-postgres` 持有：静态 effect、Inbox 回执和源
-Outbox 终态在同一实际 PostgreSQL 事务中结算，复用租约、fencing、隔离和恢复；固定消费
-domain/group 的数据库权限归该 provider。宿主持有 effect 含义、来源真实性和 worker 生命周期，
+Outbox 终态在同一实际 PostgreSQL 事务中结算，复用租约、fencing、租户隔离和恢复。
+消费授权以可信服务为边界：持有 consumer 权限并可执行原生 SQL 的服务具有跨域消费能力，
+持有有效源租约和匹配终态 Inbox 回执时可执行本地结算。每个投影绑定 domain/group/effect，
+其中 domain/group 承担应用路由与回执身份，不提供逐域数据库授权隔离。
+宿主持有 effect 含义、来源真实性、租户上下文和 worker 生命周期，
 不引入跨数据库原子提交或通用审计平台。
 
 设备命令核心持有每条命令的投递选择、直接下发身份、设备回执和效果状态；PG adapter 持有同事务领取与换代围栏。产品认证设备、冻结载荷、选取候选、复验授权并决定协议重发。

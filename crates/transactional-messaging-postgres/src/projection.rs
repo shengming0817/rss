@@ -165,8 +165,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             .map_err(|_| PgError::invariant())?;
         let valid = within(&runtime.timer, cutoff, |_| async {
             let _slot = runtime.ordinary_slot().await?;
-            sqlx::query_scalar::<_,bool>("SELECT rss_transactional_messaging.projection_scope_matches($1,$2) AND has_function_privilege(current_user,'rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)','EXECUTE') AND NOT EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND (has_function_privilege(r.oid,'rss_transactional_messaging.append_outbox(bytea,jsonb)','EXECUTE') OR has_function_privilege(r.oid,'rss_transactional_messaging.prepare_outbox_partitions(jsonb)','EXECUTE')))")
-                .bind(domain.as_str()).bind(group.as_str()).fetch_one(&runtime.pool).await
+            sqlx::query_scalar::<_,bool>("SELECT has_function_privilege(current_user,'rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)','EXECUTE') AND NOT EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND (has_function_privilege(r.oid,'rss_transactional_messaging.append_outbox(bytea,jsonb)','EXECUTE') OR has_function_privilege(r.oid,'rss_transactional_messaging.prepare_outbox_partitions(jsonb)','EXECUTE')))")
+                .fetch_one(&runtime.pool).await
         }).await??;
         if !valid {
             return Err(PgError::IncompatibleStorageContract(
@@ -502,7 +502,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 let receipt = crate::inbox::receipt(&row, identity)?.ok_or_else(PgError::invariant)?;
                 if !receipt.matches(identity, *fingerprint) { return Err(PgError::invariant()); }
                 let disposition = receipt.disposition();
-                owner.outbox.settle_local_in(tx, source, disposition).await?;
+                owner.outbox.settle_local_in(tx, source, disposition, identity.group()).await?;
                 Ok(disposition)
             })).await;
         let recovery = PgProjectionRecovery {

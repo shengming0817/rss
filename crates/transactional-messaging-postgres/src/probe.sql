@@ -22,7 +22,7 @@ functions(signature) AS (VALUES
  ('rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint)'),
  ('rss_transactional_messaging.next_outbox_wakeup(uuid,text)'),
  ('rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid)'),
- ('rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid)')),
+ ('rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text)')),
 write_functions(signature,result) AS (VALUES
  ('rss_transactional_messaging.prepare_outbox_partitions(jsonb)','void'::regtype),
  ('rss_transactional_messaging.append_outbox(bytea,jsonb)','text'::regtype)),
@@ -32,8 +32,6 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
  UNION ALL SELECT 'rss_transactional_messaging.outbox'::regclass, 'outbox_tenant', ARRAY[0]::oid[], value, true FROM tenant_predicate
  UNION ALL SELECT 'rss_transactional_messaging.outbox_partitions'::regclass, 'outbox_partition_tenant', ARRAY[0]::oid[], value, true FROM tenant_predicate
  UNION ALL SELECT 'rss_transactional_messaging.outbox'::regclass, 'outbox_relay', ARRAY[oid], 'true', true FROM relay_role
- UNION ALL SELECT 'rss_transactional_messaging.outbox'::regclass, 'outbox_consumer_scope', ARRAY[0]::oid[], '((domain = ( SELECT rss_transactional_messaging.consumer_scope_domain() AS consumer_scope_domain)) IS NOT FALSE)', false
- UNION ALL SELECT 'rss_transactional_messaging.inbox'::regclass, 'inbox_consumer_scope', ARRAY[0]::oid[], 'rss_transactional_messaging.consumer_inbox_allowed(tenant_id, message_id, consumer_group)', false
 ), actual_policies AS (
  SELECT * FROM pg_policy WHERE polrelid IN ('rss_transactional_messaging.inbox'::regclass, 'rss_transactional_messaging.outbox'::regclass, 'rss_transactional_messaging.outbox_partitions'::regclass)
 ), expected_constraints(relation, name, definition) AS (VALUES

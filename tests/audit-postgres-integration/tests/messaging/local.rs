@@ -57,7 +57,7 @@ pub(super) async fn run(
     sqlx::raw_sql("CREATE ROLE audit_projection LOGIN PASSWORD 'fixture-password' NOSUPERUSER NOBYPASSRLS; GRANT USAGE ON SCHEMA rss_audit,rss_ledger TO audit_projection; GRANT SELECT ON ALL TABLES IN SCHEMA rss_audit,rss_ledger TO audit_projection; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_audit,rss_ledger TO audit_projection; GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO audit_projection;").execute(admin).await?;
     {
         let mut tx = admin.begin().await?;
-        grant_local_projection(&mut tx, "audit_projection", &domain, &group).await?;
+        grant_consumer(&mut tx, "audit_projection").await?;
         tx.commit().await?;
     }
     let p = fixture.params();

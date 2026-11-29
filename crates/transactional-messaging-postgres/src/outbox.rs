@@ -160,9 +160,10 @@ impl ClaimFence {
         binding: ExecutionBinding,
         lease: i64,
         disposition: &str,
+        group: Option<&rss_transactional_messaging::inbox::ConsumerGroup>,
     ) -> Result<String, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,$5,$6::uuid)",
+            "SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,$5,$6::uuid,$7)",
         )
         .bind(binding.tenant().to_string())
         .bind(self.seq)
@@ -170,6 +171,7 @@ impl ClaimFence {
         .bind(lease)
         .bind(disposition)
         .bind(&self.dr_operation)
+        .bind(group.map(rss_transactional_messaging::inbox::ConsumerGroup::as_str))
         .fetch_one(connection)
         .await
     }
@@ -412,6 +414,7 @@ impl PgOutboxStore<()> {
         tx: &mut PgTransaction<'_>,
         claim: &PgOutboxClaim,
         disposition: rss_transactional_messaging::transaction::TerminalDisposition,
+        group: &rss_transactional_messaging::inbox::ConsumerGroup,
     ) -> Result<(), PgError> {
         self.writer.validate_transaction(tx)?;
         if !self.valid_claim(claim) || *tx.binding() != claim.binding {
@@ -429,7 +432,13 @@ impl PgOutboxStore<()> {
         settlement_status(
             &claim
                 .fence
-                .settle_in(tx.connection, claim.binding, *lease, disposition)
+                .settle_in(
+                    tx.connection,
+                    claim.binding,
+                    *lease,
+                    disposition,
+                    Some(group),
+                )
                 .await?,
         )
     }
@@ -637,7 +646,7 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
                         Box::pin(async move {
                             let result = claim
                                 .fence
-                                .settle_in(tx.connection, claim.binding, lease, disposition)
+                                .settle_in(tx.connection, claim.binding, lease, disposition, None)
                                 .await;
                             if let Err(sqlx::Error::Database(error)) = &result {
                                 **allocator_busy = error.code().as_deref() == Some("55P03")

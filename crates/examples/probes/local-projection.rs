@@ -1,4 +1,4 @@
-//! Run a committed effect and an unknown-commit recovery using a fixed consumer login.
+//! Run two domains and unknown-commit recovery on one consumer login and runtime.
 use futures::StreamExt as _;
 use rss_examples::{
     ephemeral::EphemeralKey,
@@ -64,13 +64,7 @@ async fn main() -> anyhow::Result<()> {
         let pool = input.pool().await?;
         let mut tx = pool.begin().await?;
         sqlx::raw_sql(MIGRATION_SQL).execute(&mut *tx).await?;
-        grant_local_projection(
-            &mut tx,
-            "projection_worker",
-            &MessagingDomain::parse("orders")?,
-            &ConsumerGroup::parse("projection")?,
-        )
-        .await?;
+        grant_consumer(&mut tx, "projection_worker").await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -95,26 +89,12 @@ async fn main() -> anyhow::Result<()> {
             .await?,
         )
     };
-    for (domain, group) in [
-        ("orders", "another-group"),
-        ("another-domain", "projection"),
-    ] {
-        let result = projection(domain, group).await;
-        anyhow::ensure!(matches!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|e| e.downcast_ref::<PgError>()),
-            Some(PgError::IncompatibleStorageContract(
-                PgStorageContractFailure::RuntimeAcl
-            ))
-        ));
-    }
-    let worker = projection("orders", "projection").await?;
+    let orders = projection("orders", "projection").await?;
+    let billing = projection("billing", "billing-projection").await?;
     let validator = Validator(binding);
-    for (id, expected) in [
-        ("candidate-success", Status::Committed),
-        ("candidate-unknown", Status::CommitUnknown),
+    for (worker, id, expected) in [
+        (&orders, "candidate-success", Status::Committed),
+        (&billing, "candidate-unknown", Status::CommitUnknown),
     ] {
         if expected == Status::CommitUnknown {
             worker.inject_next_projection_fault(

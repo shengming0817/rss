@@ -112,7 +112,7 @@ async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-// A fixed read-only query runs with the exact login scope and effective relay role of claim.
+// A fixed read-only query runs with the same service login and effective relay role as claim.
 // No generic SQL execution or broader table grants are exposed to the consumer fixture.
 pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
     let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)'::regprocedure").fetch_one(&f.owner).await?;
