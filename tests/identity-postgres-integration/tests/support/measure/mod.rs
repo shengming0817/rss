@@ -15,6 +15,7 @@ use rss_identity_postgres::platform::PlatformPurpose;
 use serde_json::json;
 use std::num::{NonZeroU64, NonZeroUsize};
 mod controls;
+mod directory;
 mod mixed;
 mod mixed_plan;
 mod platform;
