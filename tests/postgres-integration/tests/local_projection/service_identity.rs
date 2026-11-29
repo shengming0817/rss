@@ -100,6 +100,16 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
     )?)?;
     receipt_matches(f, id, "broker-evidence", "projection").await?;
     assert!(p.resolve(&pending, deadline()).await?.is_some());
+    settle_as_broker(f, id).await?;
+    assert!(p.resolve(&pending, deadline()).await?.is_none());
+    assert_eq!(
+        f.state(id).await?,
+        (1, 1, Some("succeeded".into()), "published".into())
+    );
+    Ok(())
+}
+
+async fn settle_as_broker(f: &Fixture, id: &str) -> anyhow::Result<()> {
     // Reopen only this fixture source; its original matching Inbox fact remains durable.
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',retry_after=clock_timestamp() WHERE message_id=$1")
         .bind(id).execute(&f.owner).await?;
@@ -114,11 +124,6 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
     let ordinary: bool = sqlx::query_scalar("SELECT status='published' AND projected_group IS NULL FROM rss_transactional_messaging.outbox WHERE message_id=$1")
         .bind(id).fetch_one(&f.owner).await?;
     assert!(ordinary);
-    assert!(p.resolve(&pending, deadline()).await?.is_none());
-    assert_eq!(
-        f.state(id).await?,
-        (1, 1, Some("succeeded".into()), "published".into())
-    );
     Ok(())
 }
 
