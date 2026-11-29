@@ -7,7 +7,10 @@ use rss_identity_core::{
     department::{DepartmentSnapshot, DepartmentSnapshotClaim, UpstreamDepartmentSnapshot},
     directory::AccountQuery,
 };
-use rss_identity_postgres::{AccountPage, AuthenticatedSession, AuthorityError, Federation};
+use rss_identity_postgres::{
+    AccountPage, AuthenticatedSession, AuthorityError, Federation, IssuedSession,
+};
+use uuid::Uuid;
 
 async fn read(f: &Fixture, q: &AccountQuery, cursor: Option<&str>) -> Result<AccountPage> {
     Ok(f.store
@@ -68,10 +71,20 @@ pub async fn run(f: &Fixture) -> Result<()> {
     let bob = observe(f, &federation, &selected, "bob").await?;
     profile_projection(f).await?;
     projection(f, &source, &tree).await?;
-    hidden_sort(f).await?;
-    off_page_window(f, &source, alice).await?;
+    let federated = [
+        alice.identity().principal_id.as_uuid(),
+        bob.identity().principal_id.as_uuid(),
+    ];
+    ordered_pages(f, reader.principal.as_uuid(), federated).await?;
+    off_page_window(f, &source, alice.view().id.as_uuid()).await?;
     replay_writes(f, reader, &federation, &selected, &other).await?;
-    deadline_during_page(f, reader.principal.as_uuid(), &source, bob).await
+    deadline_during_page(
+        f,
+        reader.principal.as_uuid(),
+        &source,
+        bob.view().id.as_uuid(),
+    )
+    .await
 }
 
 async fn observe(
@@ -79,14 +92,11 @@ async fn observe(
     federation: &Federation,
     provider: &ProviderView,
     subject: &str,
-) -> Result<uuid::Uuid> {
+) -> Result<IssuedSession> {
     let state = oidc::begin(f, federation, provider).await?;
-    Ok(
-        oidc::issued(oidc::finish(federation, state, subject).await?)
-            .view()
-            .id
-            .as_uuid(),
-    )
+    Ok(oidc::issued(
+        oidc::finish(federation, state, subject).await?,
+    ))
 }
 
 struct SavedPage {
@@ -277,29 +287,59 @@ async fn projection(f: &Fixture, source: &str, tree: &DepartmentSnapshot) -> Res
     Ok(())
 }
 
-async fn hidden_sort(f: &Fixture) -> Result<()> {
-    // Hidden boolean and nullable text sort keys, including two NULL logins.
-    let q = AccountQuery::parse(None, Some("-enabled,login"), Some("memberActive"), None, 1)?;
-    let mut seen = Vec::new();
+async fn assert_pages(
+    f: &Fixture,
+    query: &AccountQuery,
+    expected: &[Uuid],
+    federated: &[Uuid],
+) -> Result<()> {
     let mut cursor = None;
-    loop {
-        let page = read(f, &q, cursor.as_deref()).await?;
-        assert_eq!(page.accounts.len(), 1);
-        seen.push((
-            page.accounts[0].principal_id.clone(),
-            page.accounts[0].login.clone(),
-        ));
+    for (index, id) in expected.iter().enumerate() {
+        let page = read(f, query, cursor.as_deref()).await?;
+        let [row] = page.accounts.as_slice() else {
+            anyhow::bail!("expected one account")
+        };
+        assert_eq!(row.principal_id, id.to_string());
+        assert_eq!(row.has_local_password, !federated.contains(id));
+        assert_eq!(row.login.is_none(), federated.contains(id));
         cursor = page.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-        ensure!(seen.len() < 5, "pagination did not advance");
+        assert_eq!(cursor.is_some(), index + 1 < expected.len());
     }
-    assert_eq!(seen.len(), 4);
-    assert_eq!(seen[0].1.as_deref(), Some("admin"));
-    assert_eq!(seen[1].1.as_deref(), Some("reader"));
-    assert!(seen[2].1.is_none() && seen[3].1.is_none() && seen[2].0 < seen[3].0);
     Ok(())
+}
+
+async fn ordered_pages(f: &Fixture, reader: Uuid, mut federated: [Uuid; 2]) -> Result<()> {
+    let admin = f.key.principal.as_uuid();
+    federated.sort();
+    let mut ids = [admin, reader, federated[0], federated[1]];
+    ids.sort();
+    for sort in ["principalId", "-principalId"] {
+        let query = AccountQuery::parse(Some("enabled==true"), Some(sort), None, None, 1)?;
+        assert_pages(f, &query, &ids, &federated).await?;
+        ids.reverse();
+    }
+
+    // Both logins are NULL in the last group. All ordering fields are hidden by the projection.
+    let mixed = |sort| AccountQuery::parse(None, Some(sort), Some("memberActive"), None, 1);
+    let expected = [admin, reader, federated[0], federated[1]];
+    assert_pages(f, &mixed("-enabled,login")?, &expected, &federated).await?;
+
+    // The second local account must have a greater UUID, despite the descending UUID tie-breaker.
+    let (sort, first, second) = if admin < reader {
+        ("login,-principalId", admin, reader)
+    } else {
+        ("-login,-principalId", reader, admin)
+    };
+    let expected = [first, second, federated[1], federated[0]];
+    assert_pages(f, &mixed(sort)?, &expected, &federated).await?;
+    assert_pages(f, &mixed("principalId,login")?, &ids, &federated).await?;
+
+    let filter = format!(
+        "principalId=icontains={}",
+        reader.to_string().to_ascii_uppercase()
+    );
+    let search = AccountQuery::parse(Some(&filter), None, None, None, 1)?;
+    assert_pages(f, &search, &[reader], &federated).await
 }
 
 async fn actor_binding(
