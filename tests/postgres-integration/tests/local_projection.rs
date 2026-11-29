@@ -267,14 +267,17 @@ impl Fixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_projection_atomicity_scope_and_recovery() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false))).await??;
+    tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false, false))).await??;
+    if std::env::var_os("RSS_LOCAL_PROJECTION_EXAMPLE").is_none() {
+        tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false, true))).await??;
+    }
     Ok(())
 }
 #[allow(
     clippy::cognitive_complexity,
     reason = "Keep each sequential provider fault, its durable assertions and cleanup in one scenario."
 )]
-async fn run(scale_only: bool) -> anyhow::Result<()> {
+async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
     let network = testkit::bridge_network("local-projection").await?;
     let pg = testkit::postgres_tls(
         testkit::NetworkAttachment {
@@ -284,8 +287,8 @@ async fn run(scale_only: bool) -> anyhow::Result<()> {
         testkit::PgTlsServerIdentity::MatchingHost,
     )
     .await?;
-    let params = pg.params();
-    let options = PgConnectOptions::new()
+    let mut params = pg.params();
+    let mut options = PgConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .database(&params.database)
@@ -299,10 +302,38 @@ async fn run(scale_only: bool) -> anyhow::Result<()> {
         .password(&params.password)
         .ssl_mode(PgSslMode::VerifyFull)
         .ssl_root_cert_from_pem(pg.ca_pem().as_bytes().to_vec());
-    let owner = PgPoolOptions::new()
+    let mut owner = PgPoolOptions::new()
         .max_connections(6)
         .connect_with(options.clone())
         .await?;
+    if latin1 {
+        // Exercise installation and first function compilation with non-default SQL settings.
+        sqlx::raw_sql("CREATE DATABASE projection_latin1 TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'")
+            .execute(&owner).await?;
+        sqlx::raw_sql("ALTER DATABASE projection_latin1 SET standard_conforming_strings=off")
+            .execute(&owner)
+            .await?;
+        owner.close().await;
+        params.database = "projection_latin1".into();
+        options = options.database(&params.database);
+        owner = PgPoolOptions::new()
+            .max_connections(6)
+            .connect_with(options.clone())
+            .await?;
+    }
+    let settings: (String, String) = sqlx::query_as(
+        "SELECT current_setting('server_encoding'),current_setting('standard_conforming_strings')",
+    )
+    .fetch_one(&owner)
+    .await?;
+    assert_eq!(
+        settings,
+        if latin1 {
+            ("LATIN1".into(), "off".into())
+        } else {
+            ("UTF8".into(), "on".into())
+        }
+    );
     sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
     let candidate = std::env::var("RSS_LOCAL_PROJECTION_EXAMPLE").ok();
     if let Some(binary) = &candidate {
@@ -1274,7 +1305,7 @@ fn only(mut batch: Vec<PgProjectionItem>) -> Result<PgProjectionOutcome, PgError
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbox_partition_head_scale() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(1200), Box::pin(run(true))).await??;
+    tokio::time::timeout(Duration::from_secs(1200), Box::pin(run(true, false))).await??;
     Ok(())
 }
 

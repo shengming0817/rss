@@ -459,11 +459,11 @@ BEGIN
   RAISE EXCEPTION 'invalid correlation' USING ERRCODE='22023';
  END IF;
  value:=result->>'partition';
- IF value IS NOT NULL AND (octet_length(value) NOT BETWEEN 1 AND 255 OR (value COLLATE "C") ~ '[\x00-\x1f\x7f]') THEN
+ IF value IS NOT NULL AND (octet_length(convert_to(value,'UTF8')) NOT BETWEEN 1 AND 255 OR (value COLLATE "C") ~ $re$[\x00-\x1f\x7f]$re$) THEN
   RAISE EXCEPTION 'invalid partition' USING ERRCODE='22023';
  END IF;
  value:=result->>'contract';
- IF octet_length(value)>255 OR (value COLLATE "C") !~ '^[a-z][a-z0-9]*(-[a-z0-9]+)*(\.[a-z][a-z0-9]*(-[a-z0-9]+)*)+$' THEN
+ IF octet_length(value)>255 OR (value COLLATE "C") !~ '^[a-z][a-z0-9]*(-[a-z0-9]+)*([.][a-z][a-z0-9]*(-[a-z0-9]+)*)+$' THEN
   RAISE EXCEPTION 'invalid contract id' USING ERRCODE='22023';
  END IF;
  IF (result->>'schema' COLLATE "C") !~ '^sha256:[0-9a-f]{64}$' THEN
@@ -505,8 +505,8 @@ BEGIN
    RAISE EXCEPTION 'invalid partition declaration' USING ERRCODE='22023';
   END IF;
   IF jsonb_array_length(item)<>2 OR jsonb_typeof(item->0) IS DISTINCT FROM 'string' OR jsonb_typeof(item->1) IS DISTINCT FROM 'string'
-   OR octet_length(item->>0) NOT BETWEEN 1 AND 255 OR octet_length(item->>1) NOT BETWEEN 1 AND 255
-   OR ((item->>0) COLLATE "C") ~ '[^A-Za-z0-9_.:-]' OR ((item->>1) COLLATE "C") ~ '[\x00-\x1f\x7f]' THEN
+   OR octet_length(item->>0) NOT BETWEEN 1 AND 255 OR octet_length(convert_to(item->>1,'UTF8')) NOT BETWEEN 1 AND 255
+   OR ((item->>0) COLLATE "C") ~ '[^A-Za-z0-9_.:-]' OR ((item->>1) COLLATE "C") ~ $re$[\x00-\x1f\x7f]$re$ THEN
    RAISE EXCEPTION 'invalid partition declaration' USING ERRCODE='22023';
   END IF;
  END LOOP;
@@ -968,7 +968,7 @@ BEGIN
  IF NOT FOUND THEN RETURN 'lost_lease'; END IF;
  IF p_disposition IN ('local_succeeded','local_rejected') THEN
   -- Match ConsumerGroup: 1-255 UTF-8 bytes, excluding ASCII control characters.
-  IF p_group IS NULL OR octet_length(p_group) NOT BETWEEN 1 AND 255 OR (p_group COLLATE "C") ~ '[\x00-\x1f\x7f]' THEN
+  IF p_group IS NULL OR octet_length(convert_to(p_group,'UTF8')) NOT BETWEEN 1 AND 255 OR (p_group COLLATE "C") ~ $re$[\x00-\x1f\x7f]$re$ THEN
    RAISE EXCEPTION 'invalid consumer group' USING ERRCODE='22023';
   END IF;
   -- Service-level consumers supply the original Inbox group. Only its matching
