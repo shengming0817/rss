@@ -287,7 +287,12 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         testkit::PgTlsServerIdentity::MatchingHost,
     )
     .await?;
-    let mut params = pg.params();
+    let params = pg.params();
+    let database = if latin1 {
+        "projection_latin1"
+    } else {
+        &params.database
+    };
     let mut options = PgConnectOptions::new()
         .host(&params.host)
         .port(params.port)
@@ -314,8 +319,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
             .execute(&owner)
             .await?;
         owner.close().await;
-        params.database = "projection_latin1".into();
-        options = options.database(&params.database);
+        options = options.database(database);
         owner = PgPoolOptions::new()
             .max_connections(6)
             .connect_with(options.clone())
@@ -358,7 +362,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         Ok(PgConfig::new(
             &params.host,
             params.port,
-            &params.database,
+            database,
             user,
             PgPassword::new("fixture-only"),
             PgPrivateCa::from_pem(pg.ca_pem().as_bytes().to_vec())?,
