@@ -518,15 +518,27 @@ async fn retired_receipts_and_interleaved_journal() -> anyhow::Result<()> {
     let (scope_json,id,identity):(String,String,Vec<u8>)=sqlx::query_as(
         "SELECT scope,batch_id,fingerprint FROM rss_observation.batches WHERE scope=$1 AND log_position=2 AND raw IS NULL")
         .bind(b.encode()?).fetch_one(&f.admin).await?;
-    let archived = rss_observation_postgres::reference_event(
-        source.scope(),
-        second.as_ref().position(),
-        &serde_json::from_str(&scope_json)?,
-        &Id::new(id)?,
-        identity
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid retained fingerprint"))?,
-    )?;
+    let scope = serde_json::from_str(&scope_json)?;
+    let batch_id = Id::new(id)?;
+    let identity = identity
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid retained fingerprint"))?;
+    let reference = |position| {
+        rss_observation_postgres::reference_event(
+            source.scope(),
+            position,
+            &scope,
+            &batch_id,
+            identity,
+        )
+    };
+    assert_eq!(
+        reference(rss_projection::Position::new(0)?)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let archived = reference(second.as_ref().position())?;
     assert_eq!(&archived, second.as_ref());
     let repeat = maint.reclaim(release()?, w, deadline()).await?;
     assert_eq!(

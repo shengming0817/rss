@@ -379,7 +379,8 @@ struct Reference<'a> {
 ///
 /// An archive verifier can compare the returned event fingerprint with its Projection receipt
 /// after the raw Observation payload has expired. The caller authenticates the header's
-/// provenance and independently proves completeness of the journal prefix.
+/// provenance, checks its source and one-based position, and proves prefix completeness.
+/// Projection receipt fingerprints identify event contents and exclude source and position.
 pub fn reference_event(
     source: &SourceScope,
     position: Position,
@@ -387,6 +388,9 @@ pub fn reference_event(
     batch_id: &Id,
     fingerprint: [u8; 32],
 ) -> Result<Event, Error> {
+    if position.get() == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     if source.tenant() != scope.tenant() {
         return Err(ErrorKind::Invariant.into());
     }

@@ -213,4 +213,4 @@ The source and candidate consumers run the same handoff with real PostgreSQL. Us
 from the same clean candidate revision. Core and independent adapter/projection capability graphs
 remain separate; the handoff asserts durable reception, replay and projection progress.
 
-With the projection feature, `reference_event` reconstructs the exact projection event from its retained position, scope, batch ID and Observation fingerprint. A backup verifier can compare its event ID and fingerprint against the durable Projection receipt after raw-body expiry. The backup owner authenticates these inputs and checks prefix completeness.
+With the projection feature, `reference_event` reconstructs the exact projection event from its retained position, scope, batch ID and Observation fingerprint. A backup verifier can compare its event ID and fingerprint against the durable Projection receipt after raw-body expiry. The backup owner authenticates these inputs and verifies source, contiguous one-based positions and prefix completeness separately from the receipt fingerprint.
