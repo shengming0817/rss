@@ -1,4 +1,5 @@
 //! Replay signed continuations through the public directory and its normal RLS role.
+mod department;
 use crate::{federation_support as oidc, support::*};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -51,10 +52,17 @@ pub async fn run(f: &Fixture) -> Result<()> {
         .create_local_account(f.actor().await?, login("reader"), password(), deadline())
         .await?
         .key();
+    let mut nodes = vec![
+        serde_json::json!({"id":"root","parentId":null,"displayName":"Root"}),
+        serde_json::json!({"id":"leaf","parentId":"root","displayName":"Leaf"}),
+    ];
+    nodes.extend(
+        (2..512)
+            .map(|i| serde_json::json!({"id":i.to_string(),"parentId":"root","displayName":"n"})),
+    );
     let tree: DepartmentSnapshot = serde_json::from_value(serde_json::json!({
         "version":1,"sourceRevision":"revision","memberships":["leaf"],
-        "nodes":[{"id":"root","parentId":null,"displayName":"Root"},
-                 {"id":"leaf","parentId":"root","displayName":"Leaf"}]
+        "nodes":nodes
     }))?;
     *f.oidc
         .department
@@ -71,11 +79,15 @@ pub async fn run(f: &Fixture) -> Result<()> {
     let bob = observe(f, &federation, &selected, "bob").await?;
     profile_projection(f).await?;
     projection(f, &source, &tree).await?;
-    let federated = [
-        alice.identity().principal_id.as_uuid(),
-        bob.identity().principal_id.as_uuid(),
-    ];
-    ordered_pages(f, reader.principal.as_uuid(), federated).await?;
+    department_pages(
+        f,
+        reader.principal.as_uuid(),
+        &source,
+        &other.id.to_string(),
+        [&alice, &bob],
+        &tree,
+    )
+    .await?;
     off_page_window(f, &source, alice.view().id.as_uuid()).await?;
     replay_writes(f, reader, &federation, &selected, &other).await?;
     deadline_during_page(
@@ -85,6 +97,41 @@ pub async fn run(f: &Fixture) -> Result<()> {
         bob.view().id.as_uuid(),
     )
     .await
+}
+
+async fn department_pages(
+    f: &Fixture,
+    reader: Uuid,
+    source: &str,
+    other: &str,
+    [alice, bob]: [&IssuedSession; 2],
+    tree: &DepartmentSnapshot,
+) -> Result<()> {
+    let federated = [
+        alice.identity().principal_id.as_uuid(),
+        bob.identity().principal_id.as_uuid(),
+    ];
+    ordered_pages(f, reader, federated).await?;
+    let mut missing = [f.key.principal.as_uuid(), reader];
+    let mut present = federated;
+    missing.sort();
+    present.sort();
+    let sorted = AccountQuery::parse(
+        None,
+        Some("-departmentStatus"),
+        Some("departmentStatus"),
+        Some(source),
+        1,
+    )?;
+    assert_pages(
+        f,
+        &sorted,
+        &[missing[0], missing[1], present[0], present[1]],
+        &present,
+    )
+    .await?;
+    department::replay(f, source, alice, bob, missing, tree).await?;
+    department::scope_rows(f, source, other, alice, present, tree).await
 }
 
 async fn observe(
@@ -459,13 +506,36 @@ async fn deadline_during_page(
         CREATE POLICY wait_page ON identity_authority.local_credentials AS RESTRICTIVE FOR SELECT USING (CASE WHEN principal_id='{target}'::uuid THEN public.wait_page() ELSE true END)"))).execute(&f.owner).await?;
     cross_page_boundary(f, renewed, q.clone(), Some(cursor), end).await?;
 
-    // The filtered-out Bob is the only clock transition. Force a fresh, unsigned
-    // first page to cross it after authorization and the database time sample.
-    let end:i64=sqlx::query_scalar("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint+5)) WHERE session_id=$1 RETURNING (auth_facts #>> '{department_snapshot,expires_at}')::bigint")
-        .bind(off_page).fetch_one(&f.owner).await?;
+    fresh_page_deadlines(f, source, off_page, q).await
+}
+
+async fn off_page_expiry(f: &Fixture, session: Uuid) -> Result<i64> {
+    Ok(sqlx::query_scalar("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint+5)) WHERE session_id=$1 RETURNING (auth_facts #>> '{department_snapshot,expires_at}')::bigint")
+        .bind(session).fetch_one(&f.owner).await?)
+}
+
+async fn fresh_page_deadlines(
+    f: &Fixture,
+    source: &str,
+    off_page: Uuid,
+    q: AccountQuery,
+) -> Result<()> {
+    // Filtered-out Bob is the sole transition. Cross it on both a populated and an empty page.
+    let end = off_page_expiry(f, off_page).await?;
     let cursor = first(f, &q).await?;
     cross_page_boundary(f, f.actor().await?, q.clone(), None, end).await?;
-    rejects(f, f.actor().await?, &q, &cursor).await
+    rejects(f, f.actor().await?, &q, &cursor).await?;
+    let end = off_page_expiry(f, off_page).await?;
+    let empty = AccountQuery::parse(
+        Some("login=icontains=no-such-login"),
+        Some("login"),
+        Some("departmentStatus"),
+        Some(source),
+        1,
+    )?;
+    cross_page_boundary(f, f.actor().await?, empty.clone(), None, end).await?;
+    ensure!(read(f, &empty, None).await?.accounts.is_empty());
+    Ok(())
 }
 
 async fn cross_page_boundary(

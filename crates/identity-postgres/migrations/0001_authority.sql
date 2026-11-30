@@ -131,9 +131,16 @@ CREATE TABLE identity_authority.sessions (
  CHECK ((external_identity_id IS NULL) = (source_provider_id IS NULL)),
  provider_epoch bigint,
  auth_facts jsonb,
- -- Keep the accepted state and clock readable without detoasting the organization tree.
- department_metadata jsonb GENERATED ALWAYS AS (
-   (auth_facts->'department_snapshot') - 'snapshot' - 'snapshot_id'
+ -- Directory reads classify the accepted observation without fetching its snapshot.
+ department_raw_status text GENERATED ALWAYS AS (auth_facts #>> '{department_snapshot,status}') STORED,
+ department_reason text GENERATED ALWAYS AS (auth_facts #>> '{department_snapshot,reason}') STORED,
+ department_observed_at bigint GENERATED ALWAYS AS (
+   CASE WHEN auth_facts #>> '{department_snapshot,status}'='available'
+     THEN (auth_facts #>> '{department_snapshot,observed_at}')::bigint END
+ ) STORED,
+ department_expires_at bigint GENERATED ALWAYS AS (
+   CASE WHEN auth_facts #>> '{department_snapshot,status}'='available'
+     THEN (auth_facts #>> '{department_snapshot,expires_at}')::bigint END
  ) STORED,
  provider_config_version bigint GENERATED ALWAYS AS (
    CASE WHEN jsonb_typeof(auth_facts->'provider_config_version')='number'
@@ -490,6 +497,10 @@ CREATE INDEX directory_profile_start ON identity_authority.profile_observations(
 CREATE INDEX directory_profile_end ON identity_authority.profile_observations(tenant_id,source,expires_at);
 CREATE INDEX personnel_profile_start ON identity_authority.profile_observations(tenant_id,observed_at);
 CREATE INDEX personnel_profile_end ON identity_authority.profile_observations(tenant_id,expires_at);
+CREATE INDEX directory_department_start ON identity_authority.sessions(tenant_id,source_provider_id,department_observed_at)
+ WHERE department_observed_at IS NOT NULL;
+CREATE INDEX directory_department_end ON identity_authority.sessions(tenant_id,source_provider_id,department_expires_at)
+ WHERE department_expires_at IS NOT NULL;
 CREATE INDEX directory_link_source ON identity_authority.external_identities(tenant_id,provider_id,principal_id);
 
 CREATE INDEX personnel_session_idle ON identity_authority.sessions(tenant_id,idle_expires_at) WHERE revoked_at IS NULL;

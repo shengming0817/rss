@@ -22,6 +22,7 @@ use tracing_subscriber::{
 
 #[derive(Default)]
 struct Cost {
+    directory: Option<Vec<Value>>,
     statements: u64,
     plans: u64,
     session_updates: u64,
@@ -91,6 +92,14 @@ impl Visit for Notice<'_> {
         {
             let plan: Value = serde_json::from_str(body.trim())
                 .expect("PostgreSQL JSON plan in single wire notice");
+            if let Some(raw) = &mut self.0.directory {
+                let sql = plan["Query Text"].as_str().unwrap_or_default();
+                if sql.starts_with("WITH earliest AS")
+                    || sql.contains(" AS snapshot") && sql.contains("account_base AS")
+                {
+                    raw.push(plan.clone());
+                }
+            }
             self.0.plans += 1;
             visit_node(&plan["Plan"], self.0);
         }
@@ -116,12 +125,26 @@ impl<S: Subscriber> Layer<S> for Observer {
 
 #[allow(clippy::unwrap_used, reason = "synchronous diagnostic counters")]
 pub(super) async fn measure<F: Future>(future: F) -> (F::Output, Value) {
-    let cost = Arc::new(Mutex::new(Cost::default()));
+    observe(future, false).await
+}
+
+pub(super) async fn directory<F: Future>(future: F) -> (F::Output, Value) {
+    observe(future, true).await
+}
+
+async fn observe<F: Future>(future: F, directory: bool) -> (F::Output, Value) {
+    let cost = Arc::new(Mutex::new(Cost {
+        directory: directory.then(Vec::new),
+        ..Cost::default()
+    }));
     let listener = tracing_subscriber::registry().with(Observer(cost.clone()));
     let result = future.with_subscriber(listener).await;
     let cost = cost.lock().unwrap();
-    let sample = json!({"statements":cost.statements,"plans":cost.plans,"table_rows_loops":cost.scans,
+    let mut sample = json!({"statements":cost.statements,"plans":cost.plans,"table_rows_loops":cost.scans,
         "wire_rows":cost.wire_rows,"json_bytes":cost.json_bytes,"prepared_bytes":cost.prepared_bytes,"prepare_us":cost.prepare_us,"audit_busy":cost.busy,"statements_before_admission":cost.statements_before_admission,
         "session_updates":cost.session_updates,"session_update_wal":cost.session_wal});
+    if let Some(raw) = &cost.directory {
+        sample["directory_plans"] = json!(raw);
+    }
     (result, sample)
 }
