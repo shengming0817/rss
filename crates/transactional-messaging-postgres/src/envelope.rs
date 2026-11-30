@@ -29,6 +29,20 @@ pub(crate) struct Envelope {
 }
 impl Envelope {
     #[cfg(feature = "recovery")]
+    pub(crate) fn decode_contract(encoded: &str) -> Result<ContractIdentity, PgError> {
+        let value: Self = serde_json::from_str(encoded).map_err(|_| PgError::invariant())?;
+        value.contract_identity()
+    }
+
+    fn contract_identity(&self) -> Result<ContractIdentity, PgError> {
+        let invalid = |_| PgError::invariant();
+        Ok(ContractIdentity::new(
+            ContractId::parse(&self.contract).map_err(invalid)?,
+            ContractVersion::parse(&self.version).map_err(invalid)?,
+            SchemaDigest::parse(&self.schema).map_err(invalid)?,
+        ))
+    }
+    #[cfg(feature = "recovery")]
     pub(crate) fn cold_evidence(
         row: &PgRow,
         tenant: TenantId,
@@ -55,11 +69,7 @@ impl Envelope {
     fn with_payload(self, payload: Vec<u8>) -> Result<MessageEnvelope<Vec<u8>>, PgError> {
         let value = self;
         let invalid = |_| PgError::invariant();
-        let contract = ContractIdentity::new(
-            ContractId::parse(&value.contract).map_err(invalid)?,
-            ContractVersion::parse(&value.version).map_err(invalid)?,
-            SchemaDigest::parse(&value.schema).map_err(invalid)?,
-        );
+        let contract = value.contract_identity()?;
         let required = AuthoredMessageMetadata::new(
             TenantId::parse(&value.tenant).map_err(|_| PgError::invariant())?,
             Timepoint::try_from(value.occurred_at).map_err(|_| PgError::invariant())?,

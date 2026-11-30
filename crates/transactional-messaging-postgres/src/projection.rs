@@ -487,10 +487,11 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         self.outbox.resolve_settlement(recovery, deadline).await
     }
 
-    /// Read a normal-delivery goal after an uncertain claim or Retry settlement.
+    /// Read a delivery goal after an uncertain claim or Retry settlement.
     /// Both the exact source and this projection's terminal Inbox must match in one SQL
     /// snapshot. Ordinary relay publication is insufficient. This grants no retry authority
-    /// and does not reinterpret the original transaction outcome. DR attempts use `resolve`.
+    /// and does not reinterpret the original transaction outcome. The original execution binding
+    /// selects its immutable DR member when present; historical ordinary success cannot confirm it.
     pub async fn resolve_message(
         &self,
         message: &rss_transactional_messaging::outbox::OutboxMessage,
@@ -501,21 +502,29 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         }
         crate::transaction::settled(self.runtime.local_tx_with_context(message.binding, deadline,
             (message, &self.group), |(message, group), tx| Box::pin(async move {
-                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,o.projected_group,o.envelope::text,o.payload FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND i.consumer_group=$3")
+                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.envelope::text,
+                    CASE WHEN d.status IS NULL THEN o.status WHEN d.status='completed' THEN 'published' WHEN d.status='blocked' THEN 'dead_letter' ELSE d.status END AS status,
+                    CASE WHEN d.status IS NULL THEN o.projected_group ELSE d.projected_group END AS projected_group,
+                    coalesce(d.fingerprint,o.fingerprint) AS goal_fingerprint,
+                    o.source_corrupt OR coalesce(d.block_reason='source_corrupt',false) AS source_corrupt
+                    FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id)
+                    LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,NULL) d ON true
+                    WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND i.consumer_group=$3")
                     .bind(message.binding.tenant().to_string()).bind(message.id.as_str()).bind(group.as_str())
                     .fetch_optional(&mut *tx.connection).await?;
                 let Some(row) = row else { return Ok(None); };
                 if row.try_get::<String,_>("domain")? != message.domain.as_str()
-                    || crate::inbox::fingerprint(row.try_get("source_fingerprint")?)? != message.fingerprint {
+                    || crate::inbox::fingerprint(row.try_get("source_fingerprint")?)? != message.fingerprint
+                    || crate::inbox::fingerprint(row.try_get("goal_fingerprint")?)? != message.fingerprint {
                     return Err(PgError::invariant());
                 }
                 if row.try_get::<bool,_>("source_corrupt")?
                     || row.try_get::<Option<&str>,_>("projected_group")? != Some(group.as_str()) {
                     return Ok(None);
                 }
-                let envelope = crate::envelope::Envelope::decode(&row)?;
+                let contract = crate::envelope::Envelope::decode_contract(row.try_get("envelope")?)?;
                 let identity = ConsumerIdentity::new(message.binding.tenant(), (*group).clone(),
-                    message.id.clone(), envelope.metadata().contract().clone());
+                    message.id.clone(), contract);
                 let Some(receipt) = crate::inbox::receipt(&row, &identity)? else { return Ok(None); };
                 if !receipt.matches(&identity, message.fingerprint) { return Err(PgError::invariant()); }
                 let expected = match receipt.disposition() {
@@ -620,7 +629,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         }
         crate::transaction::settled(self.runtime.local_tx_with_context(pending.binding, deadline, pending,
             |pending, tx| Box::pin(async move {
-                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,o.projected_group,d.projected_group AS dr_group,d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.block_reason FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id) LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,$4::uuid) d ON true WHERE o.seq=$5 AND i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group=$3")
+                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,o.projected_group,d.projected_group AS dr_group,d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.block_reason FROM rss_transactional_messaging.inbox i JOIN rss_transactional_messaging.outbox o USING(tenant_id,message_id) LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,$4::uuid) d ON $4::uuid IS NOT NULL WHERE o.seq=$5 AND i.tenant_id=$1::uuid AND i.message_id=$2 AND i.consumer_group=$3")
                     .bind(pending.identity.tenant_id().to_string()).bind(pending.identity.message_id().as_str()).bind(pending.identity.group().as_str()).bind(&pending.source.dr_operation).bind(pending.source.seq)
                     .fetch_optional(&mut *tx.connection).await?;
                 let Some(row) = row else { return Ok(None); };

@@ -905,6 +905,17 @@ async fn unknown_commit(f: &Fixture) -> anyhow::Result<()> {
     sqlx::query("SELECT * FROM rss_transactional_messaging.reclaim_published_bodies((extract(epoch FROM clock_timestamp())*1000000)::bigint,0,1024,1048576)").execute(&f.owner).await?;
     let cold:bool=sqlx::query_scalar("SELECT payload IS NULL FROM rss_transactional_messaging.outbox WHERE message_id='atomic-unknown'").fetch_one(&f.owner).await?;
     assert!(cold);
+    let original = rss_transactional_messaging::outbox::OutboxMessage::new(
+        crate::execution(tenant(), 1),
+        &PendingMessage::new(message("atomic-unknown", "orders")?),
+    );
+    assert_eq!(
+        p.resolve_message(&original, deadline())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("body retention lost the goal receipt"))?
+            .disposition(),
+        TerminalDisposition::Succeeded
+    );
     let receipt = p
         .resolve(&pending, deadline())
         .await?
@@ -1236,6 +1247,36 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
             fail: false,
         })
         .await?;
+    f.worker
+        .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
+    let error = match p
+        .project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        Err(PgError::Outbox(error)) => error,
+        _ => anyhow::bail!("expected unknown DR claim"),
+    };
+    assert!(error.recovery().is_none());
+    let goal = error
+        .attempt()
+        .error()
+        .messages()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("DR claim must retain original source"))?
+        .clone();
+    assert_eq!(goal.id.as_str(), "atomic-success");
+    assert!(
+        p.resolve_message(&goal, deadline()).await?.is_none(),
+        "historical ordinary receipt cannot confirm an unacknowledged DR claim"
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=clock_timestamp(),retry_after=clock_timestamp() WHERE message_id='atomic-success' AND status='publishing'")
+        .execute(&f.owner).await?;
     p.inject_next_projection_fault(PgTransactionFault::CommitPending, std::future::ready(()))?;
     let pending = uncertain_projection(only(
         collect_batch(p.project_batch(
@@ -1273,6 +1314,13 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
         TerminalDisposition::Succeeded
     );
     assert!(p.resolve(&pending, deadline()).await?.is_some());
+    assert_eq!(
+        p.resolve_message(&goal, deadline())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("DR goal receipt missing"))?
+            .disposition(),
+        TerminalDisposition::Succeeded
+    );
     let matched: bool = sqlx::query_scalar("SELECT d.status='completed' AND d.projected_group=i.consumer_group AND d.fingerprint=i.fingerprint AND o.status='published' AND o.projected_group=i.consumer_group FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq JOIN rss_transactional_messaging.inbox i ON i.tenant_id=d.tenant_id AND i.message_id=d.message_id AND i.consumer_group='projection' WHERE d.tenant_id=$1::uuid AND d.operation_id='00000000-0000-0000-0000-000000002891' AND d.message_id='atomic-success'")
         .bind(tenant().to_string()).fetch_one(&f.owner).await?;
     assert!(matched);

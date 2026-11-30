@@ -163,6 +163,10 @@ async fn scenario(
 ) -> anyhow::Result<()> {
     let original = claim(outbox, epoch).await?;
     let old_recovery = outbox.settlement_recovery(&original, case.disposition());
+    assert!(
+        !delivery_goal(runtime, outbox, old_recovery.message()).await?,
+        "ordinary publication cannot confirm an unfinished DR delivery"
+    );
     if matches!(case, Case::PublishedTakeover | Case::DeadLetterTakeover) {
         expire_claim(owner, epoch, id).await?;
         let replacement = claim(outbox, epoch).await?;
@@ -197,6 +201,10 @@ async fn scenario(
                 .await
                 .into_result()?,
             None
+        );
+        assert_eq!(
+            delivery_goal(runtime, outbox, old_recovery.message()).await?,
+            case == Case::PublishedTakeover
         );
     } else {
         let mut tx = fixture_tx(owner, epoch).await?;
@@ -243,6 +251,24 @@ async fn scenario(
         assert_eq!(reason, "deadline_expired");
     }
     Ok(())
+}
+
+async fn delivery_goal(
+    runtime: &PgRuntime,
+    store: &PgOutboxStore<()>,
+    message: &rss_transactional_messaging::outbox::OutboxMessage,
+) -> anyhow::Result<bool> {
+    Ok(runtime
+        .local_tx_with_context(
+            message.binding,
+            deadline(),
+            (store.writer(), message),
+            |(writer, message), tx| {
+                Box::pin(async move { writer.is_delivery_published(tx, message).await })
+            },
+        )
+        .await
+        .into_result()?)
 }
 
 async fn expire_claim(owner: &sqlx::PgPool, epoch: i64, id: &MessageId) -> anyhow::Result<()> {

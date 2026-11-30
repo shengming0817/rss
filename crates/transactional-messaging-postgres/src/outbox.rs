@@ -69,6 +69,48 @@ impl PgOutboxWriter {
             .ok_or_else(PgError::invariant)
     }
 
+    /// Confirm the original external-delivery goal, including its execution binding's DR member.
+    /// Historical ordinary publication and local projection receipts cannot confirm a DR relay.
+    /// Unlike authored publication state, this read requires the consumer role's readback grant.
+    pub async fn is_delivery_published(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        message: &OutboxMessage,
+    ) -> Result<bool, PgError> {
+        self.validate_transaction(tx)?;
+        if *tx.binding() != message.binding || self.domain != message.domain {
+            return Err(PgError::invariant());
+        }
+        let row = sqlx::query("SELECT o.domain,o.fingerprint,o.status,o.source_corrupt,o.projected_group,
+            d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.projected_group AS dr_group
+            FROM rss_transactional_messaging.outbox o
+            LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,NULL) d ON true
+            WHERE o.tenant_id=$1::uuid AND o.message_id=$2")
+            .bind(message.binding.tenant().to_string()).bind(message.id.as_str())
+            .fetch_optional(&mut *tx.connection).await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.try_get::<&str, _>("domain")? != message.domain.as_str()
+            || fingerprint(row.try_get("fingerprint")?)? != message.fingerprint
+        {
+            return Err(PgError::invariant());
+        }
+        if row.try_get::<bool, _>("source_corrupt")? {
+            return Ok(false);
+        }
+        match row.try_get::<Option<&str>, _>("dr_status")? {
+            Some(status) => {
+                if fingerprint(row.try_get("dr_fingerprint")?)? != message.fingerprint {
+                    return Err(PgError::invariant());
+                }
+                Ok(status == "completed" && row.try_get::<Option<&str>, _>("dr_group")?.is_none())
+            }
+            None => Ok(row.try_get::<&str, _>("status")? == "published"
+                && row.try_get::<Option<&str>, _>("projected_group")?.is_none()),
+        }
+    }
+
     /// Verify each exact dispatch in the borrowed transaction, in request order.
     /// Missing rows are invariant failures even if another request in the batch matches.
     pub async fn publication_states(

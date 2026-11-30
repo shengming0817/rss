@@ -491,8 +491,14 @@ CREATE FUNCTION rss_transactional_messaging.local_projection_dr_status(p_tenant 
 RETURNS TABLE(status text,fingerprint bytea,block_reason text,projected_group text,attempt_id uuid,settlement_disposition text) LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
  SELECT d.status,d.fingerprint,d.block_reason,d.projected_group,d.attempt_id,d.settlement_disposition FROM dr_members d JOIN outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq
+ JOIN dr_plans p ON p.tenant_id=d.tenant_id AND p.operation_id=d.operation_id
  WHERE p_tenant=nullif(current_setting('rss.tenant_id',true),'')::uuid
- AND d.tenant_id=p_tenant AND d.outbox_seq=p_seq AND d.operation_id=p_operation
+ AND d.tenant_id=p_tenant AND d.outbox_seq=p_seq
+ -- A goal is identified by the original execution binding: one immutable plan per
+ -- (tenant,lineage,epoch), and one source member per plan. No lane inference by the host.
+ AND (d.operation_id=p_operation OR (p_operation IS NULL
+  AND p.epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint
+  AND p.lineage=decode(current_setting('rss.storage_lineage',true),'hex')))
 $f$;
 
 ALTER FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) OWNER TO rss_tmsg_relay;
