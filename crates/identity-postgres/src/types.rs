@@ -77,6 +77,8 @@ pub enum AuthorityError {
     },
     #[error("password computation capacity exhausted")]
     Busy,
+    #[error("database permission denied")]
+    PermissionDenied,
     #[error("authority unavailable")]
     Unavailable,
     #[error("incompatible Identity storage: {0}")]
@@ -100,17 +102,30 @@ pub enum StorageMismatch {
     #[error("unsupported authentication schema version")]
     SchemaVersion,
     #[error(
-        "database role does not match the operation; use the matching runtime or maintenance configuration"
+        "database role can administer or delegate protected Identity resources, or the personnel connection is not authenticated as this role"
     )]
-    Role,
+    UnsafeRole,
     #[error(
-        "database privileges differ from the required profile; ask the deployment owner to check grants"
+        "controlled Identity function owner or privileges differ from the installation contract"
     )]
-    Privileges,
+    FunctionSecurity,
     #[error(
         "schema constraints or tenant policies differ from the required contract; ask the deployment owner to check the schema"
     )]
     SchemaContract,
+}
+
+impl AuthorityError {
+    pub(crate) fn from_sql(error: sqlx::Error) -> Self {
+        if matches!(
+            rss_transactional_messaging_postgres::PgError::from(error),
+            rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
+        ) {
+            Self::PermissionDenied
+        } else {
+            Self::Unavailable
+        }
+    }
 }
 
 impl From<PasswordError> for AuthorityError {

@@ -67,8 +67,7 @@ use rss_transactional_messaging_postgres::PgRuntime;
 pub use schema::{
     MIGRATION_SQL, SCHEMA_SIGNATURE, SCHEMA_VERSION, grant_personnel_fact_read,
     grant_platform_subject_admission, grant_profile, grant_profile_source_admission, install,
-    schema_signature, verify_personnel_fact_read, verify_platform_subject_admission,
-    verify_profile, verify_profile_source_admission,
+    schema_signature, verify_personnel_connection, verify_storage_on,
 };
 pub use session_reference::{RevalidatedSession, SessionReference};
 pub use sessions::{
@@ -274,7 +273,7 @@ impl Authority {
             provider_capacity: config.provider_capacity,
         };
         let integrity = authority.runtime.audit.clone();
-        let valid = Self::read_bundle(
+        Self::read_bundle(
             authority.runtime.clone(),
             probe,
             budget.cutoff,
@@ -285,14 +284,17 @@ impl Authority {
                         .await
                         .map_err(rss_transactional_messaging_postgres::PgError::from)?;
                     transaction::connection(tx, move |c| {
-                        Box::pin(schema::probe(c, profile, instance))
+                        Box::pin(async move {
+                            Ok::<_, rss_transactional_messaging_postgres::PgError>(
+                                verify_storage_on(c, instance).await,
+                            )
+                        })
                     })
                     .await
                 })
             },
         )
-        .await;
-        check_probe(valid)?;
+        .await??;
         Ok(authority)
     }
     /// Observe the host timer used by the fenced PG runtime.
@@ -318,66 +320,6 @@ impl Authority {
         Ok(())
     }
 }
-fn check_probe(result: Result<Option<String>, AuthorityError>) -> Result<(), AuthorityError> {
-    let reason = match result?.as_deref() {
-        Some("ok") => return Ok(()),
-        Some("schema-version") => StorageMismatch::SchemaVersion,
-        Some("role") => StorageMismatch::Role,
-        Some("deployment-identity") => StorageMismatch::DeploymentIdentity,
-        Some("privileges") => StorageMismatch::Privileges,
-        _ => StorageMismatch::SchemaContract,
-    };
-    Err(AuthorityError::StorageIncompatible(reason))
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[allow(clippy::unwrap_used, reason = "test fixture")]
-    fn probe_preserves_settlement_and_retry_class() {
-        for reason in [
-            StorageFailure::Transient,
-            StorageFailure::DeadlineElapsed,
-            StorageFailure::Permanent,
-            StorageFailure::Invariant,
-        ] {
-            for error in [
-                AuthorityError::NotStarted(reason),
-                AuthorityError::RolledBack(reason),
-                AuthorityError::RollbackFailed(reason),
-                AuthorityError::CommitUnknown(reason),
-            ] {
-                assert_eq!(check_probe(Err(error)), Err(error));
-            }
-        }
-        assert_eq!(
-            check_probe(Err(AuthorityError::Fenced)),
-            Err(AuthorityError::Fenced)
-        );
-        for (code, reason) in [
-            ("schema-version", StorageMismatch::SchemaVersion),
-            ("role", StorageMismatch::Role),
-            ("privileges", StorageMismatch::Privileges),
-            ("schema-contract", StorageMismatch::SchemaContract),
-            (
-                "private unexpected provider value",
-                StorageMismatch::SchemaContract,
-            ),
-        ] {
-            let error = check_probe(Ok(Some(code.into()))).unwrap_err();
-            assert_eq!(error, AuthorityError::StorageIncompatible(reason));
-            assert!(!error.to_string().contains("private unexpected"));
-        }
-        assert_eq!(
-            check_probe(Ok(None)),
-            Err(AuthorityError::StorageIncompatible(
-                StorageMismatch::SchemaContract
-            ))
-        );
-        assert_eq!(check_probe(Ok(Some("ok".into()))), Ok(()));
-    }
-}
-
 mod provisioning;
 pub use provisioning::{AccountProvisioner, PreparedLocalAccount, ProvisioningError};
 
