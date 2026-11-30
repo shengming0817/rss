@@ -171,7 +171,7 @@ impl std::fmt::Debug for AppendRequest {
     }
 }
 /// Decoded entry. Construction is not authentication or durable-commit evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     request: AppendRequest,
     salt: [u8; 32],
@@ -180,6 +180,14 @@ pub struct Entry {
     pub(crate) tag: AuthenticationTag,
     encoding: EncodingVersion,
     key_id: KeyId,
+}
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("sequence", &self.sequence)
+            .field("encoding", &self.encoding)
+            .finish_non_exhaustive()
+    }
 }
 impl Entry {
     /// Rehydrate bounded persisted fields; call `Authenticator::verify` before trusting them.
@@ -238,7 +246,7 @@ impl Entry {
     pub const fn key_id(&self) -> &KeyId {
         &self.key_id
     }
-    /// Logical encoded read charge, including the canonical input and this record's tag.
+    /// Logical encoded read charge, including full record framing, payload, predecessor, salt and tag.
     /// This does not allocate and is not an allocator or process-memory measurement.
     pub fn encoded_len(&self) -> usize {
         V2_ENTRY_FIXED_BYTES

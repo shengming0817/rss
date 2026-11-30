@@ -189,6 +189,7 @@ fn every_authenticated_field_is_bound() -> anyhow::Result<()> {
         assert!(AuthenticationTag::from_bytes(&vec![0; size]).is_err());
     }
     assert!(!format!("{a:?} {e:?}").contains("payload"));
+    assert!(!format!("{e:?}").contains(&format!("{:?}", e.salt())));
     assert!(
         AppendRequest::new(
             scope()?,

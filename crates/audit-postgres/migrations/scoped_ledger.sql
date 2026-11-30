@@ -47,7 +47,7 @@ END $fn$;
 CREATE FUNCTION rss_audit_writer.ledger_append(t uuid, scope uuid, b bytea, salt bytea, tag bytea, proof bytea)
 RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
 DECLARE g rss_audit_writer.grants := rss_audit_writer.authority(t,scope,true); fact record; h record;
-    n bigint; id text; digest bytea; expected bytea; pos bigint;
+    n bigint; id text; digest bytea; expected bytea; pos bigint; difference integer := 0;
 BEGIN
     SELECT * INTO fact FROM rss_audit_writer.inspect(b,t,g);
     SELECT * INTO h FROM rss_audit_writer.ledger_head(t,scope);
@@ -58,9 +58,13 @@ BEGIN
         ||uuid_send(scope)||uuid_send(t)||int8send(n)||convert_to(h.xid,'UTF8')||decode('00','hex')
         ||digest||tag,g.write_key,'sha256');
     IF octet_length(salt) IS DISTINCT FROM 32 OR octet_length(tag) IS DISTINCT FROM 32
-        OR proof IS NULL OR expected IS DISTINCT FROM proof THEN
+        OR octet_length(proof) IS DISTINCT FROM 32 OR expected IS NULL THEN
         RAISE EXCEPTION 'ledger write authorization failed' USING ERRCODE='PA001';
     END IF;
+    FOR i IN 0..31 LOOP
+        difference := difference | (get_byte(expected,i) # get_byte(proof,i));
+    END LOOP;
+    IF difference<>0 THEN RAISE EXCEPTION 'ledger write authorization failed' USING ERRCODE='PA001'; END IF;
     INSERT INTO rss_audit.records(tenant_id,source_id,event_id,position,recorded_at,canonical,ledger_sequence,writer_scope)
     VALUES(t,g.source_id,fact.event_id,nextval('rss_audit.positions'),fact.recorded,b,n,scope)
     ON CONFLICT ON CONSTRAINT records_pkey DO NOTHING RETURNING position INTO pos;

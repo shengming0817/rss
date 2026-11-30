@@ -214,6 +214,8 @@ append reports `WriteLimit`. Another writer's temporary occupation reports `Writ
 
 ## Source-scoped message writers
 
+Use a UTF-8 PostgreSQL database. The login can select the active tenant through the tenant GUC.
+The host supplies and fences the tenant in each original message transaction.
 Install `SCOPED_SQL` in the Audit owner's installation transaction. Construct one
 `WriterGrant` per physical login from a stable grant UUID, a `SourceIdentity` and
 an `Action`. Call its `install` method through the installation owner. Grant that

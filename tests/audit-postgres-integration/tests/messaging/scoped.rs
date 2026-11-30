@@ -13,7 +13,7 @@ pub(super) async fn run(
     control: &Control<'_, TestClock>,
 ) -> anyhow::Result<()> {
     let mut tx = admin.begin().await?;
-    sqlx::raw_sql("CREATE ROLE scoped_plain LOGIN PASSWORD 'fixture-password'; CREATE ROLE scoped_ledger LOGIN PASSWORD 'fixture-password';
+    sqlx::raw_sql("CREATE ROLE \"ScopedPlain\" LOGIN PASSWORD 'fixture-password'; CREATE ROLE scoped_ledger LOGIN PASSWORD 'fixture-password';
         CREATE SCHEMA rss_audit_crypto AUTHORIZATION audit_owner; CREATE EXTENSION pgcrypto WITH SCHEMA rss_audit_crypto;
         SET LOCAL ROLE audit_owner").execute(&mut *tx).await?;
     sqlx::raw_sql(rss_audit_postgres::SCOPED_SQL)
@@ -22,18 +22,23 @@ pub(super) async fn run(
     sqlx::raw_sql(rss_audit_postgres::SCOPED_LEDGER_SQL)
         .execute(&mut *tx)
         .await?;
-    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_audit_writer TO scoped_plain,scoped_ledger;
-        GRANT EXECUTE ON FUNCTION rss_audit_writer.profile(uuid,uuid,boolean) TO scoped_plain,scoped_ledger;
-        GRANT EXECUTE ON FUNCTION rss_audit_writer.plain_append(uuid,uuid,bytea),rss_audit_writer.plain_receipt(uuid,uuid,bytea) TO scoped_plain;
+    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_audit_writer TO \"ScopedPlain\",scoped_ledger;
+        GRANT EXECUTE ON FUNCTION rss_audit_writer.profile(uuid,uuid,boolean) TO \"ScopedPlain\",scoped_ledger;
+        GRANT EXECUTE ON FUNCTION rss_audit_writer.plain_append(uuid,uuid,bytea),rss_audit_writer.plain_receipt(uuid,uuid,bytea) TO \"ScopedPlain\";
         GRANT EXECUTE ON FUNCTION rss_audit_writer.ledger_head(uuid,uuid),rss_audit_writer.ledger_append(uuid,uuid,bytea,bytea,bytea,bytea),rss_audit_writer.ledger_receipt(uuid,uuid,bytea) TO scoped_ledger;
-        RESET ROLE; GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO scoped_plain,scoped_ledger").execute(&mut *tx).await?;
+        RESET ROLE; GRANT INSERT ON public.business_changes TO \"ScopedPlain\",scoped_ledger; GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO \"ScopedPlain\",scoped_ledger").execute(&mut *tx).await?;
     tx.commit().await?;
     for (role, id, store, enhanced) in [
-        ("scoped_plain", PLAIN_ID, plain, false),
+        ("ScopedPlain", PLAIN_ID, plain, false),
         ("scoped_ledger", LEDGER_ID, ledger, true),
     ] {
+        let source = if enhanced {
+            "scoped-ledger"
+        } else {
+            "scoped-plain"
+        };
         let seed = prepare(
-            event(tenant()?, role, "accepted", vec![1])?,
+            event(tenant()?, source, "accepted", vec![1])?,
             Timepoint::try_from(33_i64)?,
         )?;
         let grant = WriterGrant::plain(
@@ -62,6 +67,27 @@ pub(super) async fn run(
             })
             .await
             .fold(Ok, Err, Err, Err, Err, Err)?;
+        if !enhanced {
+            sqlx::query("ALTER TABLE rss_audit_writer.grants DROP CONSTRAINT grants_login_key")
+                .execute(admin)
+                .await?;
+            let check = writer.clone();
+            let admitted = runtime
+                .local_tx(execution()?, deadline()?, move |tx| {
+                    Box::pin(async move {
+                        Ok(matches!(
+                            check.validate_in(tx).await,
+                            Err(Error::Admission(_))
+                        ))
+                    })
+                })
+                .await
+                .fold(Ok, Err, Err, Err, Err, Err)?;
+            assert!(admitted);
+            sqlx::query("ALTER TABLE rss_audit_writer.grants ADD UNIQUE(login)")
+                .execute(admin)
+                .await?;
+        }
         raw_boundary(fixture, role, id, &seed, enhanced).await?;
         let (a, b) = tokio::join!(
             stage(&runtime, &writer, &seed, false),
@@ -73,14 +99,14 @@ pub(super) async fn run(
         assert_eq!(a.2, b.2);
         assert_eq!(a.2.is_some(), enhanced);
         let external = prepare(
-            event(tenant()?, role, "generic-origin", vec![3])?,
+            event(tenant()?, source, "generic-origin", vec![3])?,
             seed.recorded_at(),
         )?;
         assert!(committed(store.append(&external, control).await)?.inserted());
         assert!(lookup(&runtime, &writer, &external).await?.is_none());
         assert!(stage(&runtime, &writer, &external, false).await.is_err());
         let changed = prepare(
-            event(tenant()?, role, "accepted", vec![2])?,
+            event(tenant()?, source, "accepted", vec![2])?,
             seed.recorded_at(),
         )?;
         assert!(lookup(&runtime, &writer, &changed).await?.is_none());
@@ -105,12 +131,32 @@ pub(super) async fn run(
         )?;
         assert!(stage(&runtime, &writer, &foreign, false).await.is_err());
         let rolled = prepare(
-            event(tenant()?, role, "rollback", vec![])?,
+            event(tenant()?, source, "rollback", vec![])?,
             seed.recorded_at(),
         )?;
         assert!(stage(&runtime, &writer, &rolled, true).await.is_err());
         assert!(lookup(&runtime, &writer, &rolled).await?.is_none());
+        let business_id = format!("{source}:rollback");
+        let changes = |id: String| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM public.business_changes WHERE id=$1")
+                .bind(id)
+                .fetch_one(admin)
+                .await
+        };
+        assert_eq!(changes(business_id.clone()).await?, 0);
+        let ledger_id = format!("v1:{source}:rollback");
+        let links = |id: String| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM rss_ledger.entries WHERE record_id=$1",
+            )
+            .bind(id)
+            .fetch_one(admin)
+            .await
+        };
+        assert_eq!(links(ledger_id.clone()).await?, 0);
         assert!(stage(&runtime, &writer, &rolled, false).await?.0);
+        assert_eq!(changes(business_id).await?, 1);
+        assert_eq!(links(ledger_id).await?, i64::from(enhanced));
         assert_eq!(lookup(&runtime, &writer, &seed).await?, Some(a.1));
         runtime.close().await;
     }
@@ -142,6 +188,23 @@ async fn stage(
             Box::pin(async move {
                 w.lock_in(tx).await?;
                 let staged = w.append_in(tx, &r).await?;
+                if staged.inserted() {
+                    let business_id = format!(
+                        "{}:{}",
+                        r.identity().source().source_id().as_str(),
+                        r.identity().event_id().as_str()
+                    );
+                    tx.with_connection(move |c| {
+                        Box::pin(async move {
+                            sqlx::query("INSERT INTO public.business_changes(id) VALUES($1)")
+                                .bind(business_id)
+                                .execute(c)
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .await?;
+                }
                 if rollback {
                     return Err(PgError::from(Error::Conflict));
                 }
@@ -203,6 +266,8 @@ async fn raw_boundary(
             .fetch_one(&mut *tx)
             .await?;
         assert_eq!(h.len(), 4);
+        assert!(h.try_get::<Option<i64>, _>("seq")?.is_some());
+        assert_eq!(h.try_get::<Vec<u8>, _>("digest")?.len(), 32);
         let sql = "SELECT rss_audit_writer.ledger_append($1::uuid,$2::uuid,$3,$4,$4,$4)";
         let denied = sqlx::query(sql)
             .bind(&tenant)

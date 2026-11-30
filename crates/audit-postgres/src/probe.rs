@@ -37,6 +37,7 @@ pub async fn validate_structure(connection: &mut PgConnection) -> Result<(), Err
     check(
         &row,
         &[
+            ("sequence", Violation::Shape),
             ("indexes", Violation::Shape),
             ("columns", Violation::Shape),
             ("constraints", Violation::Shape),

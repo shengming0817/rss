@@ -1,4 +1,9 @@
 -- Install in the Audit owner's transaction. Only the product installer populates grants.
+DO $encoding$ BEGIN
+    IF current_setting('server_encoding')<>'UTF8' THEN
+        RAISE EXCEPTION 'source-scoped Audit requires UTF8' USING ERRCODE='PA002';
+    END IF;
+END $encoding$;
 CREATE SCHEMA rss_audit_writer;
 REVOKE ALL ON SCHEMA rss_audit_writer FROM PUBLIC;
 CREATE TABLE rss_audit_writer.grants (
@@ -20,7 +25,7 @@ RETURNS rss_audit_writer.grants LANGUAGE plpgsql STABLE SET search_path=pg_catal
 DECLARE g rss_audit_writer.grants;
 BEGIN
     SELECT * INTO g FROM rss_audit_writer.grants
-    WHERE scope_id=scope AND login=session_user::regrole AND (key_id IS NOT NULL)=ledger
+    WHERE scope_id=scope AND login=(SELECT oid FROM pg_roles WHERE rolname=session_user) AND (key_id IS NOT NULL)=ledger
       AND login=(SELECT usesysid FROM pg_stat_activity WHERE pid=pg_backend_pid());
     IF NOT FOUND OR t IS NULL OR t='00000000-0000-0000-0000-000000000000'::uuid OR t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid
        OR current_setting('transaction_isolation') <> 'read committed' THEN

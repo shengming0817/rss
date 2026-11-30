@@ -64,16 +64,26 @@ pub enum Error {
     #[error("ledger storage unavailable")]
     Storage(#[source] RedactedSource),
 }
+/// Decode a Ledger definer protocol rejection when its SQL call is composed by another adapter.
+pub fn protocol_error(code: &str) -> Option<rss_ledger::Error> {
+    match code {
+        "PL001" => Some(rss_ledger::Error::ScopeMismatch),
+        "PL002" => Some(rss_ledger::Error::UnsupportedKey),
+        "PL003" => Some(rss_ledger::Error::UnsupportedEncoding),
+        "PL004" => Some(rss_ledger::Error::SequenceExhausted),
+        "PL005" => Some(rss_ledger::Error::SequenceGap),
+        _ => None,
+    }
+}
 pub(crate) fn sql_error(e: sqlx::Error) -> Error {
-    match e.as_database_error().and_then(|e| e.code()).as_deref() {
+    let code = e.as_database_error().and_then(|e| e.code());
+    if let Some(reason) = code.as_deref().and_then(protocol_error) {
+        return reason.into();
+    }
+    match code.as_deref() {
         Some("57014") => Error::Cancelled(
             rss_transactional_messaging::transaction::LocalTxDeadlineStage::Operation,
         ),
-        Some("PL001") => rss_ledger::Error::ScopeMismatch.into(),
-        Some("PL002") => rss_ledger::Error::UnsupportedKey.into(),
-        Some("PL003") => rss_ledger::Error::UnsupportedEncoding.into(),
-        Some("PL004") => rss_ledger::Error::SequenceExhausted.into(),
-        Some("PL005") => rss_ledger::Error::SequenceGap.into(),
         Some("23505") => Error::StorageContract,
         Some("42501" | "42P01" | "42883" | "23514" | "23503") => Error::StorageContract,
         _ => Error::Storage(RedactedSource::new(e)),

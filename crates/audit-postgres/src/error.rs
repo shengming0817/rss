@@ -189,6 +189,9 @@ impl From<rss_ledger_postgres::Error> for Error {
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
         match error.as_database_error().and_then(|e| e.code()).as_deref() {
+            #[cfg(feature = "ledger")]
+            Some(code) if code.starts_with("PL") => rss_ledger_postgres::protocol_error(code)
+                .map_or(Self::StorageContract, |e| Self::Ledger(e.into())),
             Some("PA003") => Self::Conflict,
             Some("PA001") => Self::ScopeMismatch,
             Some("PA002" | "23505" | "23514" | "23503") => Self::StorageContract,

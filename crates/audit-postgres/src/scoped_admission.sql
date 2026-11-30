@@ -10,7 +10,7 @@ WITH reachable AS MATERIALIZED (
 ), allowed AS (
     SELECT p.oid FROM funcs p WHERE p.nspname='rss_audit_writer' AND p.proname=ANY($1::text[])
 )
-SELECT session_user=current_user AND current_user::regrole::oid=(SELECT usesysid FROM pg_stat_activity WHERE pid=pg_backend_pid())
+SELECT current_setting('server_encoding')='UTF8' AND session_user=current_user AND (SELECT oid FROM pg_roles WHERE rolname=current_user)=(SELECT usesysid FROM pg_stat_activity WHERE pid=pg_backend_pid())
 AND NOT EXISTS (SELECT FROM reachable r WHERE r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolreplication
     OR r.rolcreatedb OR (r.rolcanlogin AND r.rolname<>current_user) OR left(r.rolname,3)='pg_')
 AND NOT EXISTS (SELECT FROM pg_auth_members m JOIN reachable r ON r.oid=m.member WHERE m.admin_option)
@@ -42,4 +42,21 @@ AND NOT EXISTS (SELECT FROM relations c WHERE c.relkind='r' AND c.relnamespace I
 AND NOT EXISTS (SELECT FROM funcs p JOIN schemas n ON p.pronamespace=n.oid JOIN pg_roles o ON o.oid=p.proowner
     WHERE p.proowner<>n.nspowner OR o.rolcanlogin OR o.rolsuper OR o.rolbypassrls OR o.rolcreaterole OR o.rolreplication)
 AND NOT EXISTS (SELECT FROM relations c JOIN pg_trigger tr ON tr.tgrelid=c.oid WHERE NOT tr.tgisinternal)
+AND (SELECT count(*)=1 AND bool_and(c.relname='grants' AND c.relkind='r' AND NOT c.relrowsecurity)
+     FROM relations c JOIN schemas n ON c.relnamespace=n.oid WHERE n.nspname='rss_audit_writer')
+AND (SELECT array_agg(a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnotnull::text ORDER BY a.attnum)
+       = ARRAY['scope_id:uuid:true','login:regrole:true','source_id:text:true','contract_id:text:true','major:bigint:true',
+         'schema_digest:text:true','action:text:true','key_id:text:false','write_key:bytea:false']
+     AND bool_and(NOT a.attisdropped AND NOT a.atthasdef AND a.attgenerated='' AND a.attidentity=''
+         AND CASE WHEN a.attname IN ('source_id','contract_id','action','schema_digest') THEN a.attcollation='pg_catalog."C"'::regcollation ELSE true END)
+     FROM pg_attribute a WHERE a.attrelid='rss_audit_writer.grants'::regclass AND a.attnum>0)
+AND (SELECT count(*)=5 AND bool_and(k.convalidated AND NOT k.condeferrable)
+     AND count(*) FILTER (WHERE k.contype='p' AND k.conkey=ARRAY[1::smallint])=1
+     AND count(*) FILTER (WHERE k.contype='u' AND k.conkey=ARRAY[2::smallint])=1
+     AND array_agg(regexp_replace(pg_get_expr(k.conbin,k.conrelid),'[()[:space:]'']|::bigint','','g') ORDER BY k.conkey)
+         FILTER (WHERE k.contype='c')=ARRAY['major>=1ANDmajor<=4294967295','key_idISNULL=write_keyISNULL','octet_lengthwrite_key=32']
+     FROM pg_constraint k WHERE k.conrelid='rss_audit_writer.grants'::regclass AND k.contype<>'n')
+AND (SELECT count(*)=2 AND bool_and(i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+         AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts=1 AND i.indnatts=1)
+     FROM pg_index i WHERE i.indrelid='rss_audit_writer.grants'::regclass)
 AS valid

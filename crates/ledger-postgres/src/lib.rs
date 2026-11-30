@@ -18,7 +18,7 @@ pub use probe::{validate_connection, validate_opaque_connection, validate_read_c
 mod repository;
 mod transaction;
 pub use control::Control;
-pub use error::{AdmissionViolation, Error};
+pub use error::{AdmissionViolation, Error, protocol_error};
 pub use repository::{ReadLimit, StagedAppend, Window};
 #[cfg(feature = "integration")]
 pub use transaction::PgFault;
