@@ -28,6 +28,7 @@ struct Admission<P> {
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
+    database: String,
     operations: Arc<Mutex<TaskTracker>>,
     #[cfg(feature = "integration")]
     pub(crate) fault: Arc<std::sync::atomic::AtomicU8>,
@@ -36,9 +37,10 @@ impl PgStore {
     /// Adopt a runtime pool after checking schema structure and tenant RLS.
     /// No migrations or role grants are executed.
     pub async fn new<T: Timer>(pool: PgPool, control: &Control<'_, T>) -> Result<Self, Error> {
-        control.run(crate::probe::validate(&pool)).await?;
+        let database = control.run(crate::probe::validate(&pool)).await?;
         Ok(Self {
             pool,
+            database,
             operations: Arc::new(Mutex::new(TaskTracker::new())),
 
             #[cfg(feature = "integration")]
@@ -210,7 +212,7 @@ impl<P: Send + 'static> PgOperation<'_, P> {
             .fault
             .swap(0, std::sync::atomic::Ordering::SeqCst);
         let result = async {
-            setup(&mut tx, tenant, timeout).await?;
+            setup(&mut tx, tenant, timeout, &self.store.database).await?;
             operation(
                 &mut context,
                 &mut PgTransaction {
@@ -332,17 +334,23 @@ async fn setup(
     connection: &mut PgConnection,
     tenant: TenantId,
     timeout: Duration,
+    database: &str,
 ) -> Result<(), Error> {
     let millis = i32::try_from(timeout.as_millis().max(1))
         .map_err(|_| Error::new(ErrorKind::InvalidInput))?
         .to_string();
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true), set_config('statement_timeout',$2,true), set_config('lock_timeout',$2,true)")
+    let same_database: bool = sqlx::query_scalar("SELECT current_database()::text = $3, set_config('rss.tenant_id',$1,true), set_config('statement_timeout',$2,true), set_config('lock_timeout',$2,true)")
         .bind(tenant.to_string())
         .bind(millis)
-        .execute(connection)
+        .bind(database)
+        .fetch_one(connection)
         .await
         .map_err(map_sql)?;
-    Ok(())
+    if same_database {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorKind::StorageContract))
+    }
 }
 pub(crate) fn map_sql(error: sqlx::Error) -> Error {
     let kind = classify(&error);

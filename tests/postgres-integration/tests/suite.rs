@@ -533,33 +533,38 @@ async fn transaction_only_permissions(
 }
 
 async fn producer_relay_denied(runtime: Arc<PgRuntime>) -> anyhow::Result<()> {
-    let tenant = message("transaction-only").metadata().tenant_id();
     for statement in [
         "SELECT rss_transactional_messaging.claim_outbox(NULL,NULL,NULL,NULL,NULL)",
         "SELECT rss_transactional_messaging.next_outbox_wakeup(NULL,NULL)",
         "SELECT rss_transactional_messaging.outbox_lease(NULL,NULL,NULL,NULL,NULL,NULL)",
         "SELECT rss_transactional_messaging.settle_outbox(NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
     ] {
-        let failure = runtime
-            .local_tx(crate::execution(tenant, 1), deadline(), move |tx| {
-                Box::pin(async move {
-                    tx.with_connection(move |connection| {
-                        Box::pin(async move {
-                            sqlx::query(statement).execute(connection).await?;
-                            Ok(())
-                        })
-                    })
-                    .await
-                })
-            })
-            .await
-            .fold(Ok, Err, Err, Err, Err, Err)
-            .expect_err("producer cannot execute relay functions");
-        assert!(matches!(
-            failure,
-            rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
-        ));
+        execute_denied(&runtime, statement).await?;
     }
+    Ok(())
+}
+
+async fn execute_denied(runtime: &PgRuntime, statement: &'static str) -> anyhow::Result<()> {
+    let tenant = fixture_tenant();
+    let failure = runtime
+        .local_tx(crate::execution(tenant, 1), deadline(), move |tx| {
+            Box::pin(async move {
+                tx.with_connection(move |connection| {
+                    Box::pin(async move {
+                        sqlx::query(statement).execute(connection).await?;
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        })
+        .await
+        .fold(Ok, Err, Err, Err, Err, Err)
+        .expect_err("operation requires the deployment grant");
+    assert!(matches!(
+        failure,
+        rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
+    ));
     Ok(())
 }
 
@@ -599,12 +604,16 @@ async fn consumer_writer_denied(consumer: Arc<PgRuntime>) -> anyhow::Result<()> 
     assert!(attempt.fold(
         |_| false,
         |_| false,
-        |_| true,
+        |err| err.kind() == rss_transactional_messaging::error::MessagingErrorKind::Permanent,
         |_| false,
         |_| false,
         |_| false
     ));
-    Ok(())
+    execute_denied(
+        &consumer,
+        "SELECT rss_transactional_messaging.append_outbox(NULL::bytea,NULL::jsonb)",
+    )
+    .await
 }
 
 async fn consumer_set_role(owner: &sqlx::PgPool, config: PgConfig) -> anyhow::Result<()> {

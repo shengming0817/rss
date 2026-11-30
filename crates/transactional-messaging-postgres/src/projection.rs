@@ -250,7 +250,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             self.runtime.projection_slots.acquire()
         })
         .await?
-        .map_err(|_| PgError::invariant())?;
+        .map_err(|_| PgError::from(sqlx::Error::PoolClosed))?;
         let mut permits = vec![first];
         while permits.len() < limit.get() {
             let Ok(permit) = self.runtime.projection_slots.try_acquire() else {

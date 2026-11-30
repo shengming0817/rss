@@ -54,7 +54,7 @@ The next first claim freezes its window using database time. Renewal, redrive an
 stored absolute deadline. Each new retry is scheduled at or before that deadline; an existing retry keeps its scheduled time. An archive whose proof
 falls short after a policy increase returns a retention error and keeps its HOT capsule.
 
-The runtime login must not own the schema/tables, be superuser, have BYPASSRLS, or belong to the
+A shared producer and consumer login must not own the schema/tables, be superuser, have BYPASSRLS, or belong to the
 relay role. Grant it schema USAGE; policy SELECT; Inbox SELECT/INSERT/UPDATE/DELETE; Outbox
 SELECT; and EXECUTE on `check_execution`, the three relay functions, `next_outbox_wakeup(uuid,text)`, `prepare_outbox_partitions(jsonb)`
 and `append_outbox(bytea,jsonb)`. Give it no Outbox INSERT, allocator access or sequence privilege. Grant no schema
@@ -308,8 +308,7 @@ An existing terminal Inbox receipt with no saved payload is not retroactively re
 Create the opaque operator store with `PgRecoveryStore::connect(config, timer, storage, protector)` after
 provisioning its privileges. Each query, mutation and receipt read supplies its own explicit
 `ExecutionBinding`, alongside the authorized request. The store privately owns the same PG pool/transaction implementation;
-it has no runtime, pool, raw SQL, Deref or generic transaction accessor. Ordinary `PgRuntime::connect`
-continues to reject operator UPDATE rights. Provision the operator using the single
+it has no runtime, pool, raw SQL, Deref or generic transaction accessor. Provision the operator using the single
 [maintenance grant contract below](#consumer-archive-schema-and-roles); ordinary consumer
 roles do not receive these privileges automatically. Every operation consumes library-bound
 product authorization. RLS remains forced; runtime/maintenance logins must not own tables, bypass
@@ -352,7 +351,7 @@ on `outbox` and SELECT/INSERT on `recovery_operations`, together with base read/
 
 `PgArchiveRepository` uses a separate, private pool. The external migrator
 owns tables/functions and executes installation. Give the workload role schema USAGE and SELECT on
-`consumer_dead_letter`, `archive_jobs`, `archive_objects`; grant EXECUTE only on `archive_claim`,
+`consumer_dead_letter`, `archive_jobs`, `archive_objects`; grant EXECUTE on `check_execution()`, `archive_claim`,
 `archive_prepare`, `archive_record`, `archive_purge`, `archive_missing`, `archive_fault` with their
 migration-defined signatures. Do not grant `archive_fence`, schema CREATE, table writes, role-owner
 membership, SUPERUSER or BYPASSRLS. Function ownership must remain with the trusted component
@@ -414,7 +413,7 @@ GRANT EXECUTE ON FUNCTION
 TO application_runtime;
 ```
 
-A separate DR operator role gets schema USAGE and EXECUTE on `check_execution()`,
+A login used for DR needs schema USAGE and EXECUTE on `check_execution()`,
 `apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)` and `read_dr(uuid,bytea)`. Give it no direct table writes,
 relay ownership or inherited privileged roles. `PgDrStore::connect(config, timer, storage)` verifies
 the storage structure. Migration owners administer lineage and epoch provisioning.
@@ -489,7 +488,7 @@ without AMQP or messaging-runtime dependencies and separately compiles a relay-o
 
 Provision EXECUTE on `append_outbox(bytea,jsonb)`; no runtime role may execute the private
 frame reader/decoder. Startup rejects unverified append entrypoints, missing decoder functions,
-changed ownership/search paths or leaked decoder EXECUTE.
+or changed ownership/search paths.
 
 
 ### Same-database local projection

@@ -92,7 +92,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
   LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)
   WHERE p.oid IS NULL OR p.prorettype<>f.result OR p.proretset<>f.retset OR p.provolatile<>'i' OR p.prosecdef
    OR p.proowner<>(SELECT oid FROM relay_role)
-   OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig)))),
+   OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])),
  ('columns', (NOT EXISTS (SELECT 1 FROM columns expected LEFT JOIN pg_attribute actual
     ON actual.attrelid = to_regclass('rss_transactional_messaging.' || expected.relation)
       AND actual.attname = expected.name AND actual.attnum > 0 AND NOT actual.attisdropped
@@ -111,7 +111,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
     WHERE NOT c.relrowsecurity OR NOT c.relforcerowsecurity)),
  ('functions', NOT EXISTS(SELECT 1 FROM write_functions f LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)
   WHERE p.oid IS NULL OR p.prorettype<>f.result OR p.proretset OR p.provolatile<>'v' OR NOT p.prosecdef OR p.proowner<>(SELECT oid FROM relay_role)
-   OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig)))),
+   OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])),
  ('constraints', EXISTS(SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass('rss_transactional_messaging.outbox_partition')
   AND i.indrelid='rss_transactional_messaging.outbox'::regclass AND i.indisunique AND i.indisvalid AND i.indisready
   AND pg_get_expr(i.indpred,i.indrelid)='(partition_key IS NOT NULL)'
@@ -126,7 +126,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
       OR pg_get_expr(p.polwithcheck, p.polrelid) IS DISTINCT FROM e.predicate))),
  ('functions', (NOT EXISTS (SELECT 1 FROM functions f LEFT JOIN pg_proc p ON p.oid = to_regprocedure(f.signature)
     WHERE p.oid IS NULL OR NOT p.prosecdef OR p.proowner <> (SELECT oid FROM relay_role)
-      OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp' = ANY(p.proconfig))))),
+      OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']))),
  ('constraints', NOT EXISTS (SELECT 1 FROM expected_constraints e LEFT JOIN pg_constraint c
  ON c.conrelid=to_regclass('rss_transactional_messaging.' || e.relation) AND c.conname=e.name
  WHERE c.oid IS NULL OR NOT c.convalidated OR c.condeferrable

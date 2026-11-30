@@ -15,6 +15,26 @@ pub async fn check(
     let mut lock = owner.begin().await?;
     sqlx::raw_sql("SET LOCAL ROLE rss_tmsg_relay; SELECT * FROM rss_transactional_messaging.storage_lineage FOR SHARE").execute(&mut *lock).await?;
     lock.rollback().await?;
+    for (damage, repair) in [
+        (
+            "ALTER ROLE rss_tmsg_relay BYPASSRLS",
+            "ALTER ROLE rss_tmsg_relay NOBYPASSRLS",
+        ),
+        (
+            "ALTER ROLE rss_tmsg_relay SUPERUSER",
+            "ALTER ROLE rss_tmsg_relay NOSUPERUSER",
+        ),
+    ] {
+        sqlx::raw_sql(damage).execute(owner).await?;
+        let result = PgRuntime::connect(runtime.clone(), Timer::new(), binding(1)?.storage()).await;
+        sqlx::raw_sql(repair).execute(owner).await?;
+        assert!(matches!(
+            result,
+            Err(PgError::IncompatibleStorageContract(
+                PgStorageContractFailure::Functions
+            ))
+        ));
+    }
     let cases = [
         (
             true,
@@ -63,7 +83,7 @@ pub async fn check(
         ),
         (
             false,
-            "ALTER FUNCTION rss_transactional_messaging.check_execution() SET search_path=public",
+            "ALTER FUNCTION rss_transactional_messaging.check_execution() RESET ALL",
             "ALTER FUNCTION rss_transactional_messaging.check_execution() SET search_path=pg_catalog,rss_transactional_messaging,pg_temp",
         ),
         (

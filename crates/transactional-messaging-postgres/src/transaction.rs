@@ -104,7 +104,7 @@ pub enum PgError {
     /// Component schema does not match this adapter.
     #[error("incompatible transactional messaging storage contract: {}", .0.as_label())]
     IncompatibleStorageContract(PgStorageContractFailure),
-    /// Own schema could not be inspected because required objects or permissions are absent.
+    /// Own schema could not be inspected because required objects could not be resolved.
     #[error("PostgreSQL storage contract probe failed")]
     StorageContractProbe(#[source] RedactedSource),
     /// A classified error with no raw provider text in its source chain.
@@ -698,6 +698,8 @@ impl PgRuntime {
     /// calls are safe. Dropping the runtime is not a substitute for awaiting graceful close.
     pub async fn close(&self) {
         self.ordinary_slots.close();
+        #[cfg(feature = "recovery")]
+        self.projection_slots.close();
         self.pool.close().await;
     }
 
@@ -1149,7 +1151,6 @@ mod tests {
         }
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
-        pool.close().await;
         let runtime = PgRuntime {
             ordinary_slots: Arc::new(Semaphore::new(1)),
             storage: StorageIdentity::new([1; 16], [2; 16])?,
@@ -1160,6 +1161,12 @@ mod tests {
             #[cfg(feature = "integration")]
             fault: std::sync::atomic::AtomicU8::new(0),
         };
+        let _held = runtime.projection_slots.acquire().await?;
+        runtime.close().await;
+        assert!(matches!(
+            runtime.projection_slots.try_acquire(),
+            Err(TryAcquireError::Closed)
+        ));
         let deadline = OperationDeadline::from_cutoff(
             Deadline::from_timeout(&runtime.timer, std::time::Duration::ZERO)?,
             &runtime.timer,

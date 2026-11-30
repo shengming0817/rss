@@ -7,6 +7,7 @@ pub async fn run(
     options: PgConnectOptions,
     c: &Control<'_, Clock>,
 ) -> anyhow::Result<()> {
+    retargeted_pool(options.clone(), c).await?;
     commit_cut(owner, options.clone(), c).await?;
     rollback_cut(owner, options.clone(), c).await?;
     for cancelled in [true, false] {
@@ -25,6 +26,23 @@ async fn isolated(
         .await?;
     let store = PgStore::new(pool.clone(), c).await?;
     Ok((store, pool))
+}
+async fn retargeted_pool(options: PgConnectOptions, c: &Control<'_, Clock>) -> anyhow::Result<()> {
+    let (store, pool) = isolated(options.clone(), c).await?;
+    let original = pool.acquire().await?;
+    pool.set_connect_options(options.database("postgres"));
+    original.close().await?;
+    let actual: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(actual, "postgres");
+    let scope = Scope::new(TenantId::parse(TENANT)?, "retargeted-pool")?;
+    let attempt = store
+        .local_tx(&scope, c, |_| Box::pin(async { Ok(()) }))
+        .await;
+    assert!(matches!(attempt, Err(e) if e.kind() == ErrorKind::StorageContract));
+    assert_eq!(store.close(c).await, CloseOutcome::Drained);
+    Ok(())
 }
 async fn staged(tx: &mut PgTransaction<'_>, id: &'static str) -> Result<i32, PgOperationError> {
     effect(tx, id.to_owned()).await?;

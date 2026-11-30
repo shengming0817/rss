@@ -14,7 +14,7 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  WHERE t.oid IS NULL OR t.tgenabled<>'O' OR t.tgfoid<>'rss_transactional_messaging.guard_execution()'::regprocedure OR t.tgtype<>31 OR t.tgattr<>''::int2vector OR t.tgisinternal OR t.tgconstraint<>0 OR t.tgqual IS NOT NULL)
  AND NOT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
  WHERE n.nspname='rss_transactional_messaging' AND p.proname IN ('check_execution','guard_execution','apply_dr','read_dr','guard_dr_consumer')
- AND (NOT p.prosecdef OR p.proowner<>'rss_tmsg_relay'::regrole OR NOT('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig))))
+ AND (NOT p.prosecdef OR p.proowner<>'rss_tmsg_relay'::regrole OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']))
  AND NOT EXISTS(SELECT 1 FROM (VALUES
  ('storage_lineage','singleton','boolean'),('storage_lineage','target','bytea'),('storage_lineage','lineage','bytea'),
  ('tenant_epoch','tenant_id','uuid'),('tenant_epoch','epoch','bigint'),

@@ -4,9 +4,13 @@ use sqlx::{PgConnection, PgPool, Row};
 // CHECK definitions are the catalog projection of MIGRATION_SQL, verified by real PG tests.
 const STRUCTURE: &str = include_str!("structure-admission.sql");
 
-pub(crate) async fn validate(pool: &PgPool) -> Result<(), Error> {
+pub(crate) async fn validate(pool: &PgPool) -> Result<String, Error> {
     let mut conn = pool.acquire().await.map_err(crate::transaction::map_sql)?;
-    validate_connection(&mut conn).await
+    validate_connection(&mut conn).await?;
+    sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(crate::transaction::map_sql)
 }
 async fn check(conn: &mut PgConnection, sql: &'static str) -> Result<(), Error> {
     let safe = sqlx::query_scalar::<_, Option<bool>>(sql)
