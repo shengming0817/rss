@@ -55,7 +55,9 @@ transaction or append requirement. Both are enabled by the existing `producer` f
 
 Combined providers implement both independently. Runtime relays consume only `OutboxRelayStore`.
 `claim_partition_heads` and `settle` return `LocalTxAttempt<_, OutboxFailure>`; usable claims are
-available only after acknowledged commit. `OutboxFailure` retains the cause and bounded original
+available only after acknowledged commit. Each store defines a read-only `Recovery` coordinate and
+captures it through `settlement_recovery` before the runtime consumes a claim; the coordinate
+grants no execution authority and its provider owns validation and readback. `OutboxFailure` retains the cause and bounded original
 message coordinates without lease authority. `LocalTxAttempt::into_result` supports `?` through
 `LocalTxFailure`, which retains the canonical outcome; inspect that outcome before choosing recovery.
 This is a Rust API replacement, not a change to persisted message identity or delivery semantics.

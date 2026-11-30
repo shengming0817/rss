@@ -267,11 +267,11 @@ pub async fn run(
     let dead_letter = outbox4.settlement_recovery(
         &claim,
         rss_transactional_messaging::outbox::OutboxDisposition::DeadLetter,
-    )?;
+    );
     let published = outbox4.settlement_recovery(
         &claim,
         rss_transactional_messaging::outbox::OutboxDisposition::Published,
-    )?;
+    );
     assert!(
         outbox4
             .resolve_settlement(&published, deadline())

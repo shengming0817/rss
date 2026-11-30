@@ -477,13 +477,17 @@ Supply new operation bindings for the committed epoch before resuming work on th
 then proceed because the old DR partition barrier has lost execution authority. The original
 same-ID deadline is never extended; product policy decides whether later new-ID recovery is needed.
 
+`PgProjectionAttempt::into_parts()` returns the original consumer outcome, its recovery coordinate,
+and any independent Outbox cleanup failure. Inspect both transaction results; cleanup cannot
+replace the original effect result or authorize replay.
+
 ## Outbox writer and relay capabilities
 
 Claim and settlement return the core `LocalTxAttempt`, including distinct `CommitUnknown` and
 `RollbackFailed` outcomes. These never export usable claims or enter ordinary retry. Only
 acknowledged rollback of allocator contention retries under the original settlement deadline.
 Before consuming a claim, capture `settlement_recovery(&claim, disposition)`. Its read-only handle
-retains the original tenant, storage epoch, message fingerprint and DR member. `resolve_settlement`
+retains the original tenant, storage epoch, message fingerprint, recovery version and DR member. `resolve_settlement`
 confirms only that exact terminal disposition; missing or changed rows are not success, and the
 handle cannot renew or settle a message. Products still verify their own business receipts.
 

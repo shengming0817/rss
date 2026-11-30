@@ -642,7 +642,8 @@ async fn mixed_unknown(f: &Fixture) -> anyhow::Result<()> {
     let mut unknown = 0;
     for item in batch {
         let id = item.message_id().as_str().to_owned();
-        let (outcome, recovery) = projection_attempt(item.into_outcome()?)?.into_parts();
+        let (outcome, recovery, cleanup) = projection_attempt(item.into_outcome()?)?.into_parts();
+        assert!(cleanup.is_none());
         match outcome.status() {
             Status::CommitUnknown => {
                 unknown += 1;

@@ -768,7 +768,7 @@ $f$;
 ALTER FUNCTION rss_transactional_messaging.outbox_source_intact(rss_transactional_messaging.outbox) OWNER TO rss_tmsg_relay;
 
 CREATE FUNCTION rss_transactional_messaging.claim_outbox(p_tenant uuid,p_domain text,p_limit integer,p_scan_budget integer,p_ttl_ms bigint)
-RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,source_status text)
+RETURNS TABLE(seq bigint,tenant_id uuid,message_id text,domain text,partition_key text,lease_token uuid,lease_until timestamptz,envelope jsonb,payload bytea,fingerprint bytea,dr_operation uuid,remaining_us bigint,delivery_us bigint,source_status text,recovery_version bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_messaging,pg_temp AS $f$
 DECLARE r record; o outbox; m dr_members; n timestamptz; e bigint:=nullif(current_setting('rss.execution_epoch',true),'')::bigint; l bytea:=decode(current_setting('rss.storage_lineage',true),'hex'); used integer:=0;
  source_result text; automatic_window integer; progress outbox_scan; frontier outbox_scan; examined integer:=0;
@@ -838,7 +838,7 @@ BEGIN
   RETURN QUERY SELECT o.seq,o.tenant_id,o.message_id,o.domain,o.partition_key,o.lease_token,o.lease_until,o.envelope,o.payload,o.fingerprint,r.dr_operation,
    greatest(0,(extract(epoch FROM o.lease_until-n)*1000000)::bigint),
    greatest(0,(extract(epoch FROM o.automatic_retry_deadline-n)*1000000)::bigint),
-   source_result;
+   source_result,o.recovery_version;
  END LOOP;
  -- At exact claim capacity a short window can also be exhausted. Look ahead
  -- inside the admitted metadata only; never lock or advance past this header.

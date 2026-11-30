@@ -1,38 +1,44 @@
-//! Recovery retains canonical transaction certainty separately from failure cause.
+//! Original operation, canonical certainty and provider-owned read-only recovery evidence.
 use rss_transactional_messaging::{
     error::{MessagingError, MessagingErrorKind},
-    outbox::OutboxFailure,
+    outbox::{OutboxDisposition, OutboxFailure},
     transaction::LocalTxFailure,
 };
 
-/// One failed relay operation. An outer interruption is not a provider transaction result.
+/// The original operation; settlement retains its requested terminal intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayOperation {
+    /// Local admission or scheduling, before a provider call.
+    Admission,
+    /// Acquiring a bounded batch.
+    Claim,
+    /// Checking or renewing one original lease, before publication.
+    Lease,
+    /// Recording the supplied publication disposition.
+    Settlement(OutboxDisposition),
+}
+
+/// Failure certainty, independent from its operation and diagnostic cause.
 #[derive(Debug, thiserror::Error)]
-pub enum RelayFailure {
-    /// Failure outside the claim or settlement transaction.
+pub enum RelayFailureKind {
+    /// The runtime did not invoke the provider, or lease preparation failed.
     #[error("relay preparation failed: {0}")]
     Preparation(OutboxFailure),
-    /// Provider-reported canonical outcome and original message evidence.
+    /// Provider-reported canonical transaction outcome.
     #[error("relay transaction failed: {0}")]
-    Transaction(#[from] LocalTxFailure<OutboxFailure>),
-    /// The provider future ended before its outcome was observed.
+    Transaction(LocalTxFailure<OutboxFailure>),
+    /// The provider was invoked but its terminal result was not observed.
     #[error("relay result unobserved: {0}")]
     Unobserved(OutboxFailure),
 }
-impl From<MessagingError> for RelayFailure {
-    fn from(error: MessagingError) -> Self {
-        Self::Preparation(OutboxFailure::new(error, vec![]))
-    }
-}
-impl RelayFailure {
-    /// Diagnostic category alone never grants retry authority.
-    pub fn kind(&self) -> MessagingErrorKind {
+impl RelayFailureKind {
+    fn evidence(&self) -> &OutboxFailure {
         match self {
-            Self::Preparation(e) => e.kind(),
-            Self::Transaction(e) => e.error().kind(),
-            Self::Unobserved(e) => e.kind(),
+            Self::Preparation(e) | Self::Unobserved(e) => e,
+            Self::Transaction(e) => e.error(),
         }
     }
-    pub(super) fn retryable(&self) -> bool {
+    fn retryable(&self) -> bool {
         let transient = |kind| {
             matches!(
                 kind,
@@ -54,31 +60,106 @@ impl RelayFailure {
     }
 }
 
-/// Every failed member of a bounded batch or shutdown drain, in observation order.
-#[derive(Debug, thiserror::Error)]
-#[error("relay failed in {} operations", .failures.len())]
-pub struct RelayFailures {
-    failures: Vec<RelayFailure>,
+/// One original operation and its failure. Recovery evidence grants no execution authority.
+#[derive(thiserror::Error)]
+#[error("relay {operation:?}: {outcome}")]
+pub struct RelayFailure<R> {
+    operation: RelayOperation,
+    #[source]
+    outcome: RelayFailureKind,
+    recovery: Option<R>,
 }
-impl RelayFailures {
-    pub(super) fn new(failures: Vec<RelayFailure>) -> Self {
+impl<R> std::fmt::Debug for RelayFailure<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayFailure")
+            .field("operation", &self.operation)
+            .field("outcome", &self.outcome)
+            .field("has_recovery", &self.recovery.is_some())
+            .finish()
+    }
+}
+impl<R> RelayFailure<R> {
+    pub(super) fn new(
+        operation: RelayOperation,
+        outcome: RelayFailureKind,
+        recovery: Option<R>,
+    ) -> Self {
+        Self {
+            operation,
+            outcome,
+            recovery,
+        }
+    }
+    /// Diagnostic cause alone never grants retry authority.
+    pub fn kind(&self) -> MessagingErrorKind {
+        self.outcome.evidence().kind()
+    }
+    /// Original operation and, for settlement, requested disposition.
+    pub fn operation(&self) -> RelayOperation {
+        self.operation
+    }
+    /// Inspect the canonical result before deciding recovery.
+    pub fn outcome(&self) -> &RelayFailureKind {
+        &self.outcome
+    }
+    /// Original message coordinates available for this failed operation.
+    pub fn evidence(&self) -> &OutboxFailure {
+        self.outcome.evidence()
+    }
+    /// Provider-owned read-only coordinate captured before settlement consumed the claim.
+    pub fn recovery(&self) -> Option<&R> {
+        self.recovery.as_ref()
+    }
+    /// Retain all operation and recovery information when consuming the failure.
+    pub fn into_parts(self) -> (RelayOperation, RelayFailureKind, Option<R>) {
+        (self.operation, self.outcome, self.recovery)
+    }
+    pub(super) fn retryable(&self) -> bool {
+        self.outcome.retryable()
+    }
+}
+impl<R> From<MessagingError> for RelayFailure<R> {
+    fn from(error: MessagingError) -> Self {
+        Self::new(
+            RelayOperation::Admission,
+            RelayFailureKind::Preparation(OutboxFailure::new(error, vec![])),
+            None,
+        )
+    }
+}
+
+/// Every failed operation of a bounded batch or shutdown drain.
+#[derive(thiserror::Error)]
+#[error("relay failed in {} operations", .failures.len())]
+pub struct RelayFailures<R> {
+    failures: Vec<RelayFailure<R>>,
+}
+impl<R> std::fmt::Debug for RelayFailures<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayFailures")
+            .field("failures", &self.failures)
+            .finish()
+    }
+}
+impl<R> RelayFailures<R> {
+    pub(super) fn new(failures: Vec<RelayFailure<R>>) -> Self {
         Self { failures }
     }
-    /// Inspect every outcome before choosing recovery; the first error is not a batch verdict.
-    pub fn failures(&self) -> &[RelayFailure] {
+    /// Inspect every failure; the first error is not a batch verdict.
+    pub fn failures(&self) -> &[RelayFailure<R>] {
         &self.failures
     }
-    /// Take every failure and its original evidence.
-    pub fn into_failures(self) -> Vec<RelayFailure> {
+    /// Take every failure with its original operation and recovery evidence.
+    pub fn into_failures(self) -> Vec<RelayFailure<R>> {
         self.failures
     }
 }
-impl From<RelayFailure> for RelayFailures {
-    fn from(error: RelayFailure) -> Self {
+impl<R> From<RelayFailure<R>> for RelayFailures<R> {
+    fn from(error: RelayFailure<R>) -> Self {
         Self::new(vec![error])
     }
 }
-impl From<MessagingError> for RelayFailures {
+impl<R> From<MessagingError> for RelayFailures<R> {
     fn from(error: MessagingError) -> Self {
         RelayFailure::from(error).into()
     }

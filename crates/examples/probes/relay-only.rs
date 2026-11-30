@@ -11,6 +11,14 @@ use std::num::NonZeroUsize;
 struct EmptyRelay(DeliveryBudget);
 impl OutboxRelayStore<Vec<u8>> for EmptyRelay {
     type Claim = PendingMessage<Vec<u8>>;
+    type Recovery = ();
+    fn settlement_recovery(
+        &self,
+        _: &Self::Claim,
+        _: rss_transactional_messaging::outbox::OutboxDisposition,
+    ) {
+        // reason: the probe has no records or durable recovery evidence.
+    }
     type PublishReceipt = ();
     fn delivery_budget(&self) -> DeliveryBudget {
         self.0

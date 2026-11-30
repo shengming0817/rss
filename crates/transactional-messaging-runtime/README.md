@@ -32,7 +32,13 @@ Claim and settlement failures retain the provider's `LocalTxAttempt` certainty a
 message coordinates. Inspect every `RelayFailure` before selecting recovery: only transient
 `NotStarted` or acknowledged `RolledBack` failures permit the worker's ordinary retry.
 `CommitUnknown`, `RollbackFailed`, fencing and an unobserved provider result stop admission and
-drain active work; an outer timeout does not invent a provider transaction result.
+drain active work. An outer deadline before provider invocation is local preparation failure;
+a deadline after invocation leaves the provider result unobserved. Every failure also retains its
+`RelayOperation`; settlement failures include the requested disposition and the store's read-only
+`Recovery` coordinate. Pass that coordinate to the provider's resolver instead of acquiring a new
+claim to guess the old result. Managed registration returns a `RelayCompletion` receiver alongside
+registration/status; await it to obtain every typed failure. Lifecycle status stays safely redacted.
+A closed completion channel means no terminal worker result was observed.
 The store's `delivery_budget()` is the single lease/admission budget source; relay callers do not
 supply a second budget that could disagree with durable lease TTL.
 
@@ -210,7 +216,7 @@ fn prepare<P, S, U, C, E>(
     worker: RelayWorker<P, S, U, C, E>,
     binding: rss_transactional_messaging::fence::ExecutionBinding,
     shutdown: ShutdownBudget,
-) -> (ManagedTaskRegistration, TaskStatus)
+) -> (ManagedTaskRegistration, TaskStatus, rss_transactional_messaging_runtime::relay::RelayCompletion<S::Recovery>)
 where
     P: Send + Sync + 'static,
     S: OutboxRelayStore<P> + 'static,
@@ -224,7 +230,7 @@ where
 # }
 ```
 
-Migration: existing RSS-hosted consumers must add `features = ["managed-runtime"]` to this
+RSS-hosted consumers must enable `features = ["managed-runtime"]` to this
 package dependency. Default features now provide only the two caller-driven algorithms.
 There is no legacy default mode or compatibility alias. Message identities, tenant checks,
 fingerprints, fencing, commit ambiguity and settlement ordering are identical in both hosts.

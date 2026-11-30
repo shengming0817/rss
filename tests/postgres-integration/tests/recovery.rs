@@ -641,11 +641,22 @@ async fn outbox_scenarios(
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("head claim"))?;
+    let old_terminal = outbox.settlement_recovery(
+        &claim,
+        rss_transactional_messaging::outbox::OutboxDisposition::DeadLetter,
+    );
     outbox
         .settle(claim, OutboxSettlement::DeadLetter, deadline())
         .await
         .into_result()
         .context("outbox settlement")?;
+    assert!(
+        outbox
+            .resolve_settlement(&old_terminal, deadline())
+            .await
+            .into_result()?
+            .is_some()
+    );
     let entry = page(
         &store,
         Query::inspect(tenant(), Target::Outbox(MessageId::parse("head")?)),
@@ -708,6 +719,14 @@ async fn outbox_scenarios(
         .await
         .into_result()
         .context("outbox settlement")?;
+    assert!(
+        outbox
+            .resolve_settlement(&old_terminal, deadline())
+            .await
+            .into_result()?
+            .is_none(),
+        "same identity after redrive is a different source generation"
+    );
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second' WHERE message_id='head'").execute(owner).await?;
     let entry = page(&store, Query::inspect(tenant(), entry.target))
         .await?

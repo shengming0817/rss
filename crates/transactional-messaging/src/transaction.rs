@@ -158,6 +158,7 @@ impl TxRetryFinalStatus {
 
 /// Provider-reported attempt consumed through [`LocalTxAttempt::fold`] without losing uncertainty.
 #[derive(Debug)]
+#[must_use = "transaction outcomes must be inspected before choosing recovery"]
 pub struct LocalTxAttempt<T, E> {
     state: LocalTxAttemptState<T, E>,
 }

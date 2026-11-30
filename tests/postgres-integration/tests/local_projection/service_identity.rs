@@ -85,7 +85,8 @@ async fn settlement_denied(
         Duration::from_secs(5),
     ))
     .await?;
-    let (outcome, _) = projection_attempt(only(batch)?)?.into_parts();
+    let (outcome, _, cleanup) = projection_attempt(only(batch)?)?.into_parts();
+    assert!(cleanup.is_none());
     assert_eq!(
         outcome.fold(|_| None, |_| None, Some, || None, || None, || None),
         Some(FailureClass::PermissionDenied)

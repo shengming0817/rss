@@ -280,6 +280,9 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
         Err(error) => error,
     };
     assert_eq!(error.error().kind(), MessagingErrorKind::DeadlineElapsed);
+    let rendered = format!("{error:?} {error}");
+    assert!(!rendered.contains("message-expired") && !rendered.contains("customer-7"));
+
     assert!(error.as_attempt().fold(
         |_| false,
         |_| true,

@@ -40,12 +40,20 @@ impl OutboxMessage {
 
 /// Diagnostic evidence accompanying the canonical transaction outcome.
 /// An empty message list means no verified message coordinates were available.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[error("outbox operation failed: {source}")]
 pub struct OutboxFailure {
     #[source]
     source: MessagingError,
     messages: Vec<OutboxMessage>,
+}
+impl std::fmt::Debug for OutboxFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxFailure")
+            .field("kind", &self.kind())
+            .field("message_count", &self.messages.len())
+            .finish_non_exhaustive()
+    }
 }
 impl OutboxFailure {
     /// Retain verified evidence bounded by the operation's admitted claim limit.
@@ -402,6 +410,15 @@ pub trait OutboxRelayStore<P>: Send + Sync {
     fn delivery_budget(&self) -> crate::policy::DeliveryBudget;
     /// Durable record identity and fencing authority for one attempt.
     type Claim: Send;
+    /// Provider-owned read-only coordinate; it must not carry claim or settlement authority.
+    type Recovery: Send + Sync + 'static;
+    /// Capture the original source generation and intended disposition before consuming a claim.
+    /// The provider validates this coordinate again on readback; capturing it performs no I/O.
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: OutboxDisposition,
+    ) -> Self::Recovery;
     /// Confirmation evidence returned by the paired publisher.
     type PublishReceipt: Send;
 

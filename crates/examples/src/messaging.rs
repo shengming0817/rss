@@ -144,7 +144,7 @@ async fn producer(clock: &FakeClock) -> anyhow::Result<()> {
                 },
             )?,
         );
-        let (registration, _) = worker.into_registration(
+        let (registration, _, completion) = worker.into_registration(
             binding()?,
             "example-relay",
             ShutdownBudget::new(Duration::from_secs(2))?,
@@ -158,6 +158,7 @@ async fn producer(clock: &FakeClock) -> anyhow::Result<()> {
         startup.commit().finish();
         tokio::time::timeout(Duration::from_secs(5), publisher.1.notified()).await?;
         assert!(stack.shutdown().join().await?.is_clean());
+        completion.await??;
         assert_eq!(store.settlements(), [OutboxDisposition::Published]);
         assert_eq!(publisher.0.load(Ordering::SeqCst), 1);
     }

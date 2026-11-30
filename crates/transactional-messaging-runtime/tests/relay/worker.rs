@@ -43,6 +43,7 @@ struct ObservedStore {
     reply: Semaphore,
     fail_settle: Option<(&'static str, MessagingErrorKind)>,
     settle_calls: AtomicUsize,
+    drain_outcome: Option<fn(OutboxFailure) -> LocalTxAttempt<(), OutboxFailure>>,
     settle_outcome: fn(OutboxFailure) -> LocalTxAttempt<(), OutboxFailure>,
     empty_from: usize,
     empty_until: usize,
@@ -67,6 +68,7 @@ impl ObservedStore {
             fail_settle: None,
             settle_calls: 0.into(),
             settle_outcome: LocalTxAttempt::not_started,
+            drain_outcome: None,
             empty_from: 1,
             empty_until: 0,
             empty_action: OutboxScanProgress::Complete,
@@ -83,6 +85,14 @@ impl ObservedStore {
 
 impl OutboxRelayStore<Vec<u8>> for ObservedStore {
     type Claim = <Memory as OutboxRelayStore<Vec<u8>>>::Claim;
+    type Recovery = <Memory as OutboxRelayStore<Vec<u8>>>::Recovery;
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: OutboxDisposition,
+    ) -> Self::Recovery {
+        self.memory.settlement_recovery(claim, disposition)
+    }
     type PublishReceipt = ();
     fn delivery_budget(&self) -> DeliveryBudget {
         self.memory.delivery_budget()
@@ -157,12 +167,23 @@ impl OutboxRelayStore<Vec<u8>> for ObservedStore {
         rss_transactional_messaging::outbox::OutboxFailure,
     > {
         self.settle_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some((id, kind)) = self.fail_settle
-            && id == Self::message(&claim).message_id().as_str()
-        {
-            return (self.settle_outcome)(rss_transactional_messaging::outbox::OutboxFailure::new(
+        let message = Self::message(&claim);
+        let scripted = self
+            .fail_settle
+            .filter(|(id, _)| *id == message.message_id().as_str())
+            .map(|(_, kind)| (kind, self.settle_outcome))
+            .or_else(|| {
+                self.drain_outcome
+                    .filter(|_| message.message_id().as_str() == "second")
+                    .map(|outcome| (MessagingErrorKind::Transient, outcome))
+            });
+        if let Some((kind, outcome)) = scripted {
+            return outcome(OutboxFailure::new(
                 MessagingError::new(kind, std::io::Error::other("scripted settlement failure")),
-                vec![],
+                vec![
+                    self.memory
+                        .settlement_recovery(&claim, settlement.disposition()),
+                ],
             ));
         }
         self.memory
@@ -307,7 +328,12 @@ struct Run {
     timer: Arc<AdvancingTimer>,
     published: mpsc::UnboundedReceiver<PublishGate>,
     worker: tokio::task::JoinHandle<
-        Result<(), rss_transactional_messaging_runtime::relay::RelayFailures>,
+        Result<
+            (),
+            rss_transactional_messaging_runtime::relay::RelayFailures<
+                <Memory as OutboxRelayStore<Vec<u8>>>::Recovery,
+            >,
+        >,
     >,
 }
 
@@ -590,26 +616,42 @@ async fn ready_claims_start_before_refill_and_last_request_fits_the_free_slot() 
 #[tokio::test]
 async fn fatal_settlement_during_claim_keeps_its_error_and_drains_the_reply() {
     tokio::time::timeout(Duration::from_secs(2), async {
-        for (kind, expected, outcome) in [
+        for (kind, expected, outcome, drain) in [
             (
                 MessagingErrorKind::OwnershipLost,
                 "fenced",
                 LocalTxAttempt::fenced as fn(_) -> _,
+                None,
             ),
             (
                 MessagingErrorKind::Transient,
                 "commit_unknown",
                 LocalTxAttempt::commit_unknown as fn(_) -> _,
+                None,
             ),
             (
                 MessagingErrorKind::Transient,
                 "rollback_failed",
                 LocalTxAttempt::rollback_failed as fn(_) -> _,
+                None,
+            ),
+            (
+                MessagingErrorKind::OwnershipLost,
+                "fenced",
+                LocalTxAttempt::fenced as fn(_) -> _,
+                Some(LocalTxAttempt::commit_unknown as fn(_) -> _),
+            ),
+            (
+                MessagingErrorKind::OwnershipLost,
+                "fenced",
+                LocalTxAttempt::fenced as fn(_) -> _,
+                Some(LocalTxAttempt::rollback_failed as fn(_) -> _),
             ),
         ] {
             let mut observed = ObservedStore::new(2, 0, MessagingErrorKind::Transient);
             observed.fail_settle = Some(("first", kind));
             observed.settle_outcome = outcome;
+            observed.drain_outcome = drain;
             let store = Arc::new(observed);
             store.append("first", "a").await;
             store.append("second", "b").await;
@@ -627,8 +669,8 @@ async fn fatal_settlement_during_claim_keeps_its_error_and_drains_the_reply() {
                 .await
                 .expect_err("retain settlement error");
             assert_eq!(error.failures()[0].kind(), kind);
-            let rss_transactional_messaging_runtime::relay::RelayFailure::Transaction(failure) =
-                &error.failures()[0]
+            let rss_transactional_messaging_runtime::relay::RelayFailureKind::Transaction(failure) =
+                error.failures()[0].outcome()
             else {
                 panic!("missing transaction outcome")
             };
@@ -644,7 +686,34 @@ async fn fatal_settlement_during_claim_keeps_its_error_and_drains_the_reply() {
                 expected
             );
             assert_eq!(store.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(store.memory.settlements(), [OutboxDisposition::Published]);
+            assert_eq!(
+                error.failures()[0].evidence().messages()[0].id.as_str(),
+                "first"
+            );
+            assert_eq!(error.failures().len(), if drain.is_some() { 2 } else { 1 });
+            if drain.is_some() {
+                assert_eq!(
+                    error.failures()[1].evidence().messages()[0].id.as_str(),
+                    "second"
+                );
+                let rss_transactional_messaging_runtime::relay::RelayFailureKind::Transaction(
+                    failure,
+                ) = error.failures()[1].outcome()
+                else {
+                    panic!("lost drained transaction")
+                };
+                assert!(failure.as_attempt().fold(
+                    |_| false,
+                    |_| false,
+                    |_| false,
+                    |_| true,
+                    |_| true,
+                    |_| false
+                ));
+                assert!(store.memory.settlements().is_empty());
+            } else {
+                assert_eq!(store.memory.settlements(), [OutboxDisposition::Published]);
+            }
         }
     })
     .await

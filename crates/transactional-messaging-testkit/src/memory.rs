@@ -315,6 +315,10 @@ mod producer {
             self.budget
         }
         type Claim = (Arc<PendingMessage<P>>, u64, ExecutionBinding);
+        type Recovery = OutboxMessage;
+        fn settlement_recovery(&self, claim: &Self::Claim, _: OutboxDisposition) -> Self::Recovery {
+            OutboxMessage::new(claim.2, &claim.0)
+        }
         type PublishReceipt = ();
 
         async fn claim_partition_heads(

@@ -30,6 +30,7 @@ pub(super) async fn run(
         scenario(&runtime, &store, raw, owner, mode).await?;
     }
     claim_outcomes(runtime.clone(), raw, owner).await?;
+    runtime_readback(runtime, raw).await?;
     sqlx::raw_sql("DROP TRIGGER observe_confirmed ON rss_transactional_messaging.outbox; DROP FUNCTION public.observe_confirmed(); DROP SEQUENCE public.settle_seen").execute(owner).await?;
     Ok(())
 }
@@ -113,7 +114,7 @@ async fn scenario(
     } else {
         deadline()
     };
-    let recovery = store.settlement_recovery(&claim, OutboxDisposition::Published)?;
+    let recovery = store.settlement_recovery(&claim, OutboxDisposition::Published);
     let operation = store.settle(claim, OutboxSettlement::Published(()), budget);
     let result = match mode {
         Mode::Release | Mode::Expiry => {
@@ -276,5 +277,90 @@ async fn claim_outcomes(
         sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='resolved',lease_token=NULL,lease_until=NULL WHERE message_id=$1").bind(id).execute(owner).await?;
     }
     sqlx::raw_sql("DROP TRIGGER reject_claim_fixture ON rss_transactional_messaging.outbox; DROP FUNCTION public.reject_claim_fixture()").execute(owner).await?;
+    Ok(())
+}
+
+async fn runtime_readback(runtime: Arc<PgRuntime>, raw: &PgPool) -> anyhow::Result<()> {
+    use rss_transactional_messaging::observability::{
+        TransactionalMessagingEmitter, TransactionalMessagingObservation,
+    };
+    use rss_transactional_messaging::transport::{PublishOutcome, Publisher};
+    use rss_transactional_messaging_runtime::relay::{
+        RelayFailureKind, RelayOperation, relay_once,
+    };
+    struct Published(Arc<PgRuntime>);
+    impl Publisher<Vec<u8>> for Published {
+        type Receipt = ();
+        async fn publish(
+            &self,
+            _: &MessageEnvelope<Vec<u8>>,
+            _: OperationDeadline,
+        ) -> PublishOutcome<()> {
+            // The only next operation is this message's settlement; claim and renewal already ended.
+            self.0
+                .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
+            PublishOutcome::Confirmed(())
+        }
+    }
+    struct Quiet;
+    impl TransactionalMessagingEmitter for Quiet {
+        fn emit(&self, _: TransactionalMessagingObservation) {}
+    }
+    let message = ordered("relay-unknown", "runtime-recovery", "relay-unknown");
+    let binding = crate::execution(message.metadata().tenant_id(), 1);
+    let mut seed = sql_tx(raw, binding.tenant()).await?;
+    sql_prepare(
+        &mut seed,
+        serde_json::json!([["runtime-recovery", "relay-unknown"]]),
+    )
+    .await?;
+    sql_append(&mut seed, &message).await?;
+    seed.commit().await?;
+    let store = PgOutboxStore::new(
+        runtime.clone(),
+        MessagingDomain::parse("runtime-recovery")?,
+        outbox_budget(Duration::from_secs(30)),
+    )?;
+    let failures = relay_once(
+        binding,
+        &store,
+        &Published(runtime),
+        &Timer::new(),
+        &Quiet,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .expect_err("lost settlement ACK");
+    assert_eq!(failures.failures().len(), 1);
+    let failure = &failures.failures()[0];
+    assert_eq!(
+        failure.operation(),
+        RelayOperation::Settlement(OutboxDisposition::Published)
+    );
+    let RelayFailureKind::Transaction(attempt) = failure.outcome() else {
+        anyhow::bail!("missing provider outcome")
+    };
+    assert!(attempt.as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true,
+        |_| false
+    ));
+    assert_eq!(
+        failure.evidence().messages()[0].id.as_str(),
+        "relay-unknown"
+    );
+    let recovery = failure
+        .recovery()
+        .ok_or_else(|| anyhow::anyhow!("missing original recovery token"))?;
+    assert_eq!(
+        store
+            .resolve_settlement(recovery, deadline())
+            .await
+            .into_result()?,
+        Some(OutboxDisposition::Published)
+    );
     Ok(())
 }

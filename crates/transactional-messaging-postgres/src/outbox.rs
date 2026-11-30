@@ -131,6 +131,7 @@ impl OutboxWriter<Vec<u8>> for PgOutboxWriter {
 
 /// Move-only claim with an internally synchronized, renewed persistent deadline.
 pub struct PgOutboxClaim {
+    recovery_version: i64,
     message: PendingMessage<Vec<u8>>,
     fence: ClaimFence,
     pub(crate) binding: ExecutionBinding,
@@ -507,6 +508,7 @@ fn classify_head(
         return Err(PgError::OutboxIntegrity);
     }
     Ok(Ok(PgOutboxClaim {
+        recovery_version: row.try_get("recovery_version")?,
         #[cfg(feature = "recovery")]
         initial_window: {
             let micros = row
@@ -559,7 +561,7 @@ impl<R> PgOutboxStore<R> {
             #[cfg(feature = "integration")] None,
             move |evidence, tx| Box::pin(async move {
                 let connection = &mut *tx.connection;
-                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
+                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status, recovery_version FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
                     .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
                 use rss_transactional_messaging::outbox::OutboxScanProgress;
                 let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")
@@ -591,6 +593,14 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
         self.budget
     }
     type Claim = PgOutboxClaim;
+    type Recovery = PgOutboxRecovery;
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: OutboxDisposition,
+    ) -> Self::Recovery {
+        self.capture_recovery(claim, disposition)
+    }
     type PublishReceipt = R;
     async fn claim_partition_heads(
         &self,

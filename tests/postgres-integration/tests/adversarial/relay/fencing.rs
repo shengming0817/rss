@@ -17,6 +17,14 @@ struct Claimed<'a> {
 
 impl OutboxRelayStore<Vec<u8>> for Claimed<'_> {
     type Claim = PgOutboxClaim;
+    type Recovery = <Store as OutboxRelayStore<Vec<u8>>>::Recovery;
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: rss_transactional_messaging::outbox::OutboxDisposition,
+    ) -> Self::Recovery {
+        self.store.settlement_recovery(claim, disposition)
+    }
     type PublishReceipt = ();
     fn delivery_budget(&self) -> DeliveryBudget {
         self.store.delivery_budget()

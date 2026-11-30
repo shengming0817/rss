@@ -27,7 +27,7 @@ mod relay {
         worker: RelayWorker<P, S, U, C, E>,
         binding: message_core::fence::ExecutionBinding,
         stop: CancellationToken,
-    ) -> Result<(), algorithms::relay::RelayFailures>
+    ) -> Result<(), algorithms::relay::RelayFailures<S::Recovery>>
     where
         P: Send + Sync,
         S: OutboxRelayStore<P>,

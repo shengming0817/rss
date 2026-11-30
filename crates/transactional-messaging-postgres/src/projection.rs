@@ -15,11 +15,13 @@ use rss_transactional_messaging::{
     fence::ExecutionBinding,
     inbox::{ConsumerGroup, ConsumerIdentity, IdempotencyDisposition, InboxStore, LeaseStatus},
     message::{MessageEnvelope, MessageFingerprint, MessagingDomain, SubscriptionIdentity},
-    outbox::{OutboxLeaseStatus, OutboxRelayStore, OutboxScanProgress, OutboxSettlement},
+    outbox::{
+        OutboxFailure, OutboxLeaseStatus, OutboxRelayStore, OutboxScanProgress, OutboxSettlement,
+    },
     policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline, within},
     transaction::{
-        EnvelopeValidationFailure, IngressValidator, ReceiptIntent, TerminalDisposition,
-        TransactionOutcome, verify_ingress,
+        EnvelopeValidationFailure, IngressValidator, LocalTxFailure, ReceiptIntent,
+        TerminalDisposition, TransactionOutcome, verify_ingress,
     },
 };
 use sqlx::Row;
@@ -80,6 +82,7 @@ pub struct PgProjectionRecovery {
 pub struct PgProjectionAttempt {
     outcome: TransactionOutcome<PgConsumerTxCommitProof>,
     recovery: PgProjectionRecovery,
+    cleanup: Option<LocalTxFailure<OutboxFailure>>,
 }
 impl PgProjectionAttempt {
     /// Consume the canonical result without dropping its proof or merging uncertain states.
@@ -89,8 +92,9 @@ impl PgProjectionAttempt {
     ) -> (
         TransactionOutcome<PgConsumerTxCommitProof>,
         PgProjectionRecovery,
+        Option<LocalTxFailure<OutboxFailure>>,
     ) {
-        (self.outcome, self.recovery)
+        (self.outcome, self.recovery, self.cleanup)
     }
 }
 
@@ -401,10 +405,15 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             injection,
         )
         .await;
-        self.release_after_rollback(outcome.status(), claim, source, cutoff)
-            .await?;
+        let cleanup = self
+            .release_after_rollback(outcome.status(), claim, source, cutoff)
+            .await;
         Ok(PgProjectionOutcome::Attempt(Box::new(
-            PgProjectionAttempt { outcome, recovery },
+            PgProjectionAttempt {
+                outcome,
+                recovery,
+                cleanup,
+            },
         )))
     }
 
@@ -451,7 +460,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         claim: crate::PgInboxClaim,
         source: PgOutboxClaim,
         cutoff: Deadline,
-    ) -> Result<(), PgError> {
+    ) -> Option<LocalTxFailure<OutboxFailure>> {
         use rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus as Status;
         // The canonical status is inspected only for safe cleanup, never substituted for the
         // original outcome. All three categories here prove not-started or acknowledged rollback.
@@ -460,7 +469,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             Status::HandlerTransient | Status::RejectedPermanent | Status::InfrastructureTransient
         );
         if !retry {
-            return Ok(());
+            return None;
         }
         // Confirmed rollback permits retry; expired authority is left to durable recovery.
         log_cleanup(
@@ -474,7 +483,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             .settle(source, OutboxSettlement::Retry, remaining(self, cutoff))
             .await
             .into_result()
-            .map_err(PgError::from)
+            .err()
     }
 
     async fn finish_existing(
@@ -515,7 +524,11 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             |_| TransactionOutcome::fenced(),
         );
         Ok(PgProjectionOutcome::Attempt(Box::new(
-            PgProjectionAttempt { outcome, recovery },
+            PgProjectionAttempt {
+                outcome,
+                recovery,
+                cleanup: None,
+            },
         )))
     }
 
