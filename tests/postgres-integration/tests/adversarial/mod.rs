@@ -290,6 +290,7 @@ async fn cancellation(config: &PgConfig, owner: &sqlx::PgPool) -> anyhow::Result
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity)] // reason: keep fixture schema mutations beside their rejection and restoration.
 pub(super) async fn run(
     runtime: Arc<PgRuntime>,
     owner: &sqlx::PgPool,
