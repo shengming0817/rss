@@ -11,15 +11,8 @@ An external migrator executes `MIGRATION_SQL` as a dedicated NOSUPERUSER NOBYPAS
 The fresh `rss_device_command` schema contains only authorities and commands with dispatch
 identity. Every tenant table has ENABLE/FORCE RLS. Grant the runtime role schema USAGE, table
 SELECT and function EXECUTE; no direct DML, schema CREATE, owner membership or bypass privileges.
-Fixed function search paths and revoked PUBLIC execution restrict the SQL seam. The component schema
-allows its dedicated migration owner and the complete explicit `CallerRoles` set of independent
-runtime database logins. Callers must not hold role-administration privileges, including ADMIN-only
-memberships that could self-enable SET/INHERIT. One or many application instances may share each login. Every declared
-login must have the same component privileges; callers cannot inherit or SET ROLE to one another.
-Additional ACL principals, effective access by undeclared roles (including NOLOGIN bridges and
-mixed SET/INHERIT and role-administration paths), and extra functions are rejected. Database administrators remain product-owned trusted operators.
-Admission checks exact policy predicates, roles and function signatures/ACLs, and rejects
-additional permissive policies or changed function search paths. All component function definitions
+Function search paths and PUBLIC revocations are part of the fresh installation. The host may grant
+access to a shared service login or provision several logins independently. Function definitions
 are derived from the bundled migration: admission verifies their bodies, parameter names/types,
 return types, function language and execution attributes, including CALLED ON NULL INPUT. Tables must
 be ordinary permanent relations with no non-internal triggers or rewrite rules. These checks
@@ -28,27 +21,16 @@ Restore the version-matched definitions before retrying; no compatibility bypass
 Trusted administrator DDL after construction remains outside the admission guarantee. The owner must
 not be reachable through SET ROLE. Products provision roles and execute migrations.
 
-The batch function `save_page` requires EXECUTE for each declared caller. A missed version raises a serialization failure and rolls back the entire transaction.
+Calling `save_page` requires EXECUTE. A missed version raises a serialization failure and rolls back the entire transaction.
 Retry the page from the last committed cursor after checking the transaction outcome.
 
 Install the separately versioned messaging schema with its own documented runtime grants. New
 component installations never read, modify, migrate or adopt historical `device_commands` rows.
 Install the bundled schema on an empty database.
 
-Construct `CallerRoles::new(&["command_runtime", "policy_runtime"])?` from deployment intent;
-single-caller deployments use the same API with a one-element set. Names are exact catalog names,
-not quoted SQL identifiers. Empty sets, empty/NUL-containing names and duplicates are rejected;
-unknown or non-login roles and a set missing the active login are rejected by database admission.
-The immutable declaration owns its names and can be cloned across startup paths. It is not an
-admission proof or a runtime capability. Adding another independent caller requires updating the
-complete declaration and provisioning its grants; it does not require a different API or a product
-role enum. Different operation profiles and live privilege reconfiguration are not provided.
-
-`PgStore::new(tx, writer, CommandClock::Postgres, &callers, BatchLimit::default())` checks its schema revision, RLS and every
-declared caller's effective privileges using
-an existing tenant-bound transaction. Rejections log structured `phase="probe"` and a closed
-`reason` (`revision`, `relations`, `caller_roles`, `runtime_role`, `runtime_acl`, `rls_policy`, `functions` or fail-closed
-`unknown`), without database names, credentials or role names. Every constructor and operation validates the transaction's private runtime provenance against
+`PgStore::new(tx, writer, CommandClock::Postgres, BatchLimit::default())` checks the component
+revision, relations, RLS policies and functions on the supplied tenant-bound transaction.
+Every constructor and operation validates the transaction's private runtime provenance against
 its Outbox owner. Distinct PgRuntime instances are rejected even for the same database; share
 the original Arc or construct a new paired store after reconnecting. `PgRuntime` remains the connection/TLS/deadline/quarantine owner. Companion SQL is
 trusted infrastructure, not a sandbox for arbitrary application SQL: do not change the tenant

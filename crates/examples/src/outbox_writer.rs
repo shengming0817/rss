@@ -85,7 +85,7 @@ pub async fn run(input: Input) -> anyhow::Result<()> {
         PgPassword::new(input.pg.password),
         PgPrivateCa::from_pem(input.pg.pg_ca.into_bytes())?,
     );
-    let runtime = Arc::new(PgRuntime::connect_producer(config, Timer, binding.storage()).await?);
+    let runtime = Arc::new(PgRuntime::connect(config, Timer, binding.storage()).await?);
     let result = atomicity(runtime.clone(), binding, &input.id).await;
     tokio::time::timeout(Duration::from_secs(10), runtime.close()).await?;
     result

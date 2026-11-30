@@ -2,7 +2,7 @@
 
 PostgreSQL 16+ 的独立 Reconcile adapter。默认只需要 `rss_reconcile` schema 和调用方配置好的 SQLx `PgPool`；不依赖消息数据库安装。
 
-`PgStore::new(pool, control)` 一次验证组件版本、必要结构、FORCE RLS、函数实现和运行角色，并记录实际连接身份。业务操作只校验连接身份、绑定租户和 claim/lease/epoch，不重新扫描 catalog。受控 schema/ACL 变更必须先停流、排空、迁移，再重新构造 store；已准入对象不承诺即时发现带外 DDL 漂移。它接管 pool 生命周期，`close(control)` 关闭该 pool 及其 clones 并有界 drain；调用方先停止/join worker。TLS、凭据和认证由调用方配置。
+`PgStore::new(pool, control)` 一次验证组件版本、必要结构、FORCE RLS、函数实现。业务操作绑定租户和 claim/lease/epoch，不重新扫描 catalog。受控 schema 变更必须先停流、排空、迁移，再重新构造 store；已准入对象不承诺即时发现带外 DDL 漂移。它接管 pool 生命周期，`close(control)` 关闭该 pool 及其 clones 并有界 drain；调用方先停止/join worker。TLS、凭据和认证由调用方配置。
 
 ## 安装与存储责任
 
@@ -15,8 +15,8 @@ PostgreSQL 16+ 的独立 Reconcile adapter。默认只需要 `rss_reconcile` sch
 ## 存储损坏与恢复边界
 
 准入精确校验组件 CHECK 的定义集合及 validated 状态；缺失、弱化、额外约束或
-`NOT VALID` 均返回 `StorageContract`。定义顺序和约束名称不影响语义匹配。已准入操作复用该结构前提，借出连接时校验实际连接身份；
-schema/ACL 变更必须停流并重新准入，空发现不重新扫描 catalog。规范 schema 禁止负数/超出 u32 的 failures、非法目标身份、
+`NOT VALID` 均返回 `StorageContract`。定义顺序和约束名称不影响语义匹配。已准入操作复用该结构前提；
+schema 变更必须停流并重新准入，空发现不重新扫描 catalog。规范 schema 禁止负数/超出 u32 的 failures、非法目标身份、
 非正 wake version、负 epoch 和不合法 lease 形状；它不能证明任意外部存储破坏从未发生。
 
 构造时的准入失败发生在 claim/业务回调前。若 claim SQL 或行转换失败，整批事务回滚，不返回部分成功 claim；
@@ -50,7 +50,7 @@ schema/ACL 变更必须停流并重新准入，空发现不重新扫描 catalog�
 
 开启 `transactional-messaging` 才引入消息 core/PG 依赖。`PgMessagingStore::new(runtime, binding, deadline)` 在实际消息 runtime 上完成一次完整准入；其 `protect` 和 `wake_with` 方法接受本次 `ExecutionBinding` 及显式 context，回调取得同一个消息 `PgTransaction`。仅追加消息时，使用共享 runtime 与 domain 构造 `PgOutboxWriter`，在回调中通过 `OutboxWriter::append` 写入，无需 receipt 类型或投递预算。确实同时承担投递的消费者才组合使用 `PgOutboxStore<R>`。Reconcile 校验、业务 SQL、canonical Outbox 和调度状态同事务；消息 runtime 唯一拥有结算。它们返回 `LocalTxAttempt`，必须穷尽区分 committed、not-started、rolled-back、fenced、rollback-failed、commit-unknown。
 
-`PgMessagingStore::protect_in` 借用调用方已经打开的 `PgTransaction`，供宿主先取得 Audit/Ledger 等上层锁，再锁 claim、执行业务并标记 Applied。它首先验证事务属于构造时绑定的同一 runtime，并核对实际连接身份；随后继承原连接和剩余预算，不改会话、不取得第二连接、不接管提交；成功只是 staged，错误必须交回原 owner 回滚。独立 `protect` 与该接口共用同一 claim 校验及写入实现。`PgMessagingStore::wake_in` 对称地在已有事务内登记 wake 并执行回调，与独立 `wake_with` 共用准入和 wake SQL，适用于上层锁必须先于调度目标锁的原子业务提交。
+`PgMessagingStore::protect_in` 借用调用方已经打开的 `PgTransaction`，供宿主先取得 Audit/Ledger 等上层锁，再锁 claim、执行业务并标记 Applied。它首先验证事务属于构造时绑定的同一 runtime，并核对租户；随后继承原连接和剩余预算，不改会话、不取得第二连接、不接管提交；成功只是 staged，错误必须交回原 owner 回滚。独立 `protect` 与该接口共用同一 claim 校验及写入实现。`PgMessagingStore::wake_in` 对称地在已有事务内登记 wake 并执行回调，与独立 `wake_with` 共用准入和 wake SQL，适用于上层锁必须先于调度目标锁的原子业务提交。
 
 消息模式需安装原消息 schema，并向同一 runtime 角色授予本组件最小权限。与默认路径共用本组件 SQL 和 fencing；不复制 Outbox/Inbox，不修改消息引擎依赖方向。回调的 context 可以直接借用业务字段，和 transaction 一起重借；不要求为借用额外包装 Arc。
 
@@ -92,7 +92,7 @@ v1 使用 targets、target_resources（声明和可空等待票号）、resource
 
 扫描最终游标和高水位没有变化时不 UPDATE `scans`，有实际窗口进展时仍持久化。扫描行锁及其可能产生的 WAL 保留。
 
-重绑定保留旧 acquired owner，直到 Deferred finish/release 或 TTL 接管；两次事务间崩溃仍由原恢复机制处理。CommitUnknown/RollbackFailed 没有成功的 Deferred 回执，不凭客户端猜测继续释放。全部新增关系的结构、约束、索引、FORCE RLS、ACL 与当前函数定义在构造时精确准入。
+重绑定保留旧 acquired owner，直到 Deferred finish/release 或 TTL 接管；两次事务间崩溃仍由原恢复机制处理。CommitUnknown/RollbackFailed 没有成功的 Deferred 回执，不凭客户端猜测继续释放。全部新增关系的结构、约束、索引、FORCE RLS 与当前函数定义在构造时精确准入。
 
 租约与重试/延期时长使用正整毫秒，PostgreSQL interval 的微秒表示为有符号 64 位整数，
 最多接受 9223372036854775 毫秒；实际时间戳加法溢出也会拒绝。
