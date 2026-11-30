@@ -289,13 +289,15 @@ async fn uncertain_cleanup(
     Ok(())
 }
 async fn admission(pool: &PgPool, owner: &PgPool, c: &Control<'_, Clock>) -> anyhow::Result<()> {
+    let restore: String = sqlx::query_scalar("SELECT format('COMMENT ON SCHEMA rss_reconcile IS %L', obj_description('rss_reconcile'::regnamespace,'pg_namespace'))").fetch_one(owner).await?;
     sqlx::raw_sql("COMMENT ON SCHEMA rss_reconcile IS 'rss-reconcile-postgres:999'")
         .execute(owner)
         .await?;
     assert!(
         matches!(PgStore::new(pool.clone(),c).await,Err(e) if e.kind()==ErrorKind::StorageContract)
     );
-    sqlx::raw_sql("COMMENT ON SCHEMA rss_reconcile IS 'rss-reconcile-postgres:1'")
+    // PostgreSQL quoted the owner-controlled schema comment with %L.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(restore))
         .execute(owner)
         .await?;
     Ok(())

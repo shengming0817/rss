@@ -28,19 +28,28 @@ async fn isolated(
     Ok((store, pool))
 }
 async fn retargeted_pool(options: PgConnectOptions, c: &Control<'_, Clock>) -> anyhow::Result<()> {
-    let (store, pool) = isolated(options.clone(), c).await?;
-    let original = pool.acquire().await?;
-    pool.set_connect_options(options.database("postgres"));
+    let (store, pool) = isolated(options, c).await?;
+    let other = Database::new(c).await?;
+    let mut original = pool.acquire().await?;
+    let name: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&mut *original)
+        .await?;
+    pool.set_connect_options(other.options.clone());
     original.close().await?;
     let actual: String = sqlx::query_scalar("SELECT current_database()::text")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(actual, "postgres");
+    assert_eq!(actual, name);
     let scope = Scope::new(TenantId::parse(TENANT)?, "retargeted-pool")?;
+    let mut entered = false;
     let attempt = store
-        .local_tx(&scope, c, |_| Box::pin(async { Ok(()) }))
+        .local_tx(&scope, c, |_| {
+            entered = true;
+            Box::pin(async { Ok(()) })
+        })
         .await;
     assert!(matches!(attempt, Err(e) if e.kind() == ErrorKind::StorageContract));
+    assert!(!entered);
     assert_eq!(store.close(c).await, CloseOutcome::Drained);
     Ok(())
 }

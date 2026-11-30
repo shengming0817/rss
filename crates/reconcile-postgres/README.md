@@ -2,7 +2,7 @@
 
 PostgreSQL 16+ 的独立 Reconcile adapter。默认只需要 `rss_reconcile` schema 和调用方配置好的 SQLx `PgPool`；不依赖消息数据库安装。
 
-`PgStore::new(pool, control)` 一次验证组件版本、必要结构、FORCE RLS、函数实现。独立 store 在事务设置租户时核对已准入的数据库名，宿主调整共享池的连接选项后仍会拒绝跨库回调。业务操作绑定租户和 claim/lease/epoch，不重新扫描 catalog。受控 schema 变更必须先停流、排空、迁移，再重新构造 store；已准入对象不承诺即时发现带外 DDL 漂移。它接管 pool 生命周期，`close(control)` 关闭该 pool 及其 clones 并有界 drain；调用方先停止/join worker。TLS、凭据和认证由调用方配置。
+`PgStore::new(pool, control)` 一次验证组件版本、必要结构、FORCE RLS、函数实现。独立 store 在事务设置租户时核对首装时生成的 schema 实例标识，宿主调整共享池的连接选项后仍会拒绝跨库回调。业务操作绑定租户和 claim/lease/epoch，不重新扫描 catalog。受控 schema 变更必须先停流、排空、迁移，再重新构造 store；已准入对象不承诺即时发现带外 DDL 漂移。它接管 pool 生命周期，`close(control)` 关闭该 pool 及其 clones 并有界 drain；调用方先停止/join worker。TLS、凭据和认证由调用方配置。
 
 ## 安装与存储责任
 

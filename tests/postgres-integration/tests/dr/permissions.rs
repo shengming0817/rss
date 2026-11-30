@@ -17,6 +17,10 @@ pub async fn check(
     lock.rollback().await?;
     for (damage, repair) in [
         (
+            "ALTER ROLE rss_tmsg_relay LOGIN",
+            "ALTER ROLE rss_tmsg_relay NOLOGIN",
+        ),
+        (
             "ALTER ROLE rss_tmsg_relay BYPASSRLS",
             "ALTER ROLE rss_tmsg_relay NOBYPASSRLS",
         ),
@@ -34,6 +38,20 @@ pub async fn check(
                 PgStorageContractFailure::Functions
             ))
         ));
+    }
+    for operation in [
+        "SELECT rss_transactional_messaging.apply_dr(NULL,NULL,NULL,NULL,NULL,NULL)",
+        "SELECT rss_transactional_messaging.read_dr(NULL,NULL)",
+    ] {
+        let mut tx = owner.begin().await?;
+        sqlx::raw_sql("SET LOCAL ROLE dr_runtime")
+            .execute(&mut *tx)
+            .await?;
+        let error = sqlx::query(operation).execute(&mut *tx).await;
+        assert!(
+            matches!(error, Err(sqlx::Error::Database(e)) if e.code().as_deref()==Some("42501"))
+        );
+        tx.rollback().await?;
     }
     let cases = [
         (

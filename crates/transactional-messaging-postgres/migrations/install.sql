@@ -1,6 +1,11 @@
 -- Fresh installation only; the external owner provisions roles and executes this artifact.
 -- Each object has one current definition. No historical schema is upgraded or adopted.
 -- ref: PostgreSQL REL_17_6 src/backend/executor/nodeLockRows.c; src/pl/plpgsql/src/pl_exec.c.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='rss_tmsg_relay' AND NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls) THEN
+    RAISE EXCEPTION 'rss_tmsg_relay requires NOLOGIN NOSUPERUSER NOBYPASSRLS';
+  END IF;
+END $$;
 CREATE SCHEMA rss_transactional_messaging;
 
 CREATE TABLE rss_transactional_messaging.policy (

@@ -5,7 +5,7 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
   ('outbox_lease','uuid,bigint,uuid,bigint,bigint,uuid'),('settle_outbox','uuid,bigint,uuid,bigint,text,uuid,text')
  ) f(name,arguments) LEFT JOIN pg_proc p ON p.pronamespace='rss_transactional_messaging'::regnamespace AND p.proname=f.name
  WHERE p.oid IS NULL OR p.oid IS DISTINCT FROM to_regprocedure('rss_transactional_messaging.'||f.name||'('||f.arguments||')'))
- AND EXISTS(SELECT FROM pg_roles WHERE rolname='rss_tmsg_relay' AND NOT rolsuper AND NOT rolbypassrls)
+ AND EXISTS(SELECT FROM pg_roles WHERE rolname='rss_tmsg_relay' AND NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls)
  AND to_regprocedure('rss_transactional_messaging.check_execution()') IS NOT NULL
  AND to_regprocedure('rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)') IS NOT NULL
  AND to_regprocedure('rss_transactional_messaging.read_dr(uuid,bytea)') IS NOT NULL
