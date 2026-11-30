@@ -57,7 +57,7 @@ fn malformed_boundaries_fail() -> anyhow::Result<()> {
         Sequence::new(u64::MAX).next(),
         Err(Error::SequenceExhausted)
     );
-    assert_eq!(EncodingVersion::parse(1), Err(Error::UnsupportedEncoding));
+    assert_eq!(EncodingVersion::parse(2), Err(Error::UnsupportedEncoding));
     let a = signer()?;
     let e = a.append(
         &AppendRequest::new(scope()?, RecordId::parse("r")?, vec![])?,
@@ -73,45 +73,23 @@ fn malformed_boundaries_fail() -> anyhow::Result<()> {
 fn independent_canonical_and_hmac_vector() -> anyhow::Result<()> {
     // Independently generated using Python struct + stdlib hmac, not the Rust encoder.
     let a = signer()?;
-    let request = AppendRequest::new(
-        scope()?,
-        RecordId::parse("record")?,
-        b"exact\0bytes".to_vec(),
+    let e = a.append(
+        &AppendRequest::new(
+            scope()?,
+            RecordId::parse("record")?,
+            b"exact\0bytes".to_vec(),
+        )?,
+        None,
     )?;
-    let e = Entry::from_parts(
-        request,
-        [0; 32],
-        Sequence::new(0),
-        AuthenticationTag::from_bytes(&[0; 32])?,
-        AuthenticationTag::from_bytes(&[
-            139, 104, 253, 224, 247, 66, 115, 237, 63, 251, 185, 136, 191, 169, 110, 162, 200, 253,
-            177, 34, 121, 125, 194, 28, 97, 211, 67, 144, 139, 126, 162, 168,
-        ])?,
-        EncodingVersion::V2,
-        KeyId::parse("key")?,
-    );
-    a.verify(&e)?;
     let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(
         hex(&Authenticator::canonical_bytes(&e)?),
-        "7273732e6c65646765722e656e7472790000021000000000004000800000000000000100000005636861696e0000000000000000000000036b657993fc3533965230bdd7f6e59de9fcf968303f75ba0f351f007706c3203480e776"
+        "7273732e6c65646765722e656e7472790000011000000000004000800000000000000100000005636861696e0000000000000000000000067265636f7264000000036b65790000000000000000000000000000000000000000000000000000000000000000000000000000000b6578616374006279746573"
     );
     assert_eq!(
-        hex(&e.body_digest()),
-        "93fc3533965230bdd7f6e59de9fcf968303f75ba0f351f007706c3203480e776"
+        hex(e.tag().as_bytes()),
+        "e5f15e2b30c69251d735289bf54c4421989e59cd2c99c4ed7e792225da6113a5"
     );
-    let ledger = scope()?;
-    let mut signer = a.appender_from_digest(&ledger, e.sequence(), e.tag(), &e.body_digest())?;
-    let next = signer.append(&AppendRequest::new(
-        ledger.clone(),
-        RecordId::parse("next")?,
-        vec![],
-    )?)?;
-    assert_eq!(next.previous_tag(), e.tag());
-    assert!(matches!(
-        a.appender_from_digest(&ledger, e.sequence(), e.tag(), &[0; 32]),
-        Err(Error::Authentication)
-    ));
     Ok(())
 }
 
@@ -121,7 +99,7 @@ fn every_authenticated_field_is_bound() -> anyhow::Result<()> {
     let r = AppendRequest::new(scope()?, RecordId::parse("r")?, b"payload".to_vec())?;
     let e = a.append(&r, None)?;
     let rebuild = |r: AppendRequest, s: Sequence, p: AuthenticationTag, k: KeyId| {
-        Entry::from_parts(r, *e.salt(), s, p, e.tag(), EncodingVersion::V2, k)
+        Entry::from_parts(r, s, p, e.tag(), EncodingVersion::V1, k)
     };
     let other_tenant = LedgerId::new(
         TenantId::parse("10000000-0000-4000-8000-000000000002")?,
@@ -177,11 +155,10 @@ fn every_authenticated_field_is_bound() -> anyhow::Result<()> {
     );
     let altered_tag = Entry::from_parts(
         r,
-        *e.salt(),
         e.sequence(),
         e.previous_tag(),
         AuthenticationTag::from_bytes(&[1; 32])?,
-        EncodingVersion::V2,
+        EncodingVersion::V1,
         e.key_id().clone(),
     );
     assert_eq!(a.verify(&altered_tag), Err(Error::Authentication));
@@ -189,7 +166,6 @@ fn every_authenticated_field_is_bound() -> anyhow::Result<()> {
         assert!(AuthenticationTag::from_bytes(&vec![0; size]).is_err());
     }
     assert!(!format!("{a:?} {e:?}").contains("payload"));
-    assert!(!format!("{e:?}").contains(&format!("{:?}", e.salt())));
     assert!(
         AppendRequest::new(
             scope()?,
@@ -243,11 +219,10 @@ fn length_prefixes_and_window_anchor_are_unambiguous() -> anyhow::Result<()> {
     );
     let max = Entry::from_parts(
         AppendRequest::new(scope()?, RecordId::parse("max")?, vec![])?,
-        *first.salt(),
         Sequence::new(u64::MAX),
         first.previous_tag(),
         first.tag(),
-        EncodingVersion::V2,
+        EncodingVersion::V1,
         KeyId::parse("key")?,
     );
     assert!(matches!(
@@ -270,14 +245,10 @@ fn encoded_read_charge_matches_canonical_bytes() -> anyhow::Result<()> {
             )?,
             None,
         )?;
-        assert_eq!(entry.encoded_len(), 159 + 3 + 514 + 6 + size);
+        assert_eq!(entry.encoded_len(), 127 + 3 + 514 + 6 + size);
         assert_eq!(
-            Authenticator::canonical_bytes(&entry)?.len(),
-            Authenticator::canonical_bytes(&a.append(
-                &AppendRequest::new(ledger.clone(), RecordId::parse("r")?, vec![])?,
-                None
-            )?)?
-            .len()
+            entry.encoded_len(),
+            Authenticator::canonical_bytes(&entry)?.len() + 32
         );
         a.verify(&entry)?;
     }

@@ -53,7 +53,7 @@ async fn runtime_drift(
         ),
         (
             "ALTER FUNCTION rss_audit.append_batch(uuid,text[],text[],bigint[],bytea[],bigint[]) SET search_path=public",
-            "ALTER FUNCTION rss_audit.append_batch(uuid,text[],text[],bigint[],bytea[],bigint[]) SET search_path=pg_catalog,rss_audit",
+            "ALTER FUNCTION rss_audit.append_batch(uuid,text[],text[],bigint[],bytea[],bigint[]) SET search_path=pg_catalog,pg_temp",
         ),
         (
             "ALTER TABLE rss_audit.records ADD COLUMN extra integer DEFAULT 1",

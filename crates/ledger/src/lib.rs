@@ -15,15 +15,12 @@ pub enum Error {
     /// Authentication keys require at least 256 bits of supplied material.
     #[error("invalid ledger key")]
     InvalidKey,
-    /// Only V2 is supported.
+    /// Only V1 is supported.
     #[error("unsupported ledger encoding")]
     UnsupportedEncoding,
     /// A chain cannot silently change its configured key identity.
     #[error("unsupported ledger key identity")]
     UnsupportedKey,
-    /// The operating system could not supply a fresh entry salt.
-    #[error("ledger randomness unavailable")]
-    Entropy,
     /// Canonical input authentication failed.
     #[error("ledger authentication failed")]
     Authentication,

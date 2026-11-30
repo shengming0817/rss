@@ -30,7 +30,9 @@ structure.constraints,
  AND pg_get_expr(p.polqual,p.polrelid)=$3 AND pg_get_expr(p.polwithcheck,p.polrelid)=$3)
  FROM pg_policy p JOIN relations c ON c.oid=p.polrelid) AS policies,
 structure.functions,
-(SELECT structure.sequence
+(SELECT EXISTS(SELECT FROM pg_sequence q JOIN relations c ON c.oid=q.seqrelid
+ WHERE c.relname='positions' AND q.seqtypid='bigint'::regtype AND q.seqincrement=1
+ AND q.seqmin=0 AND q.seqmax=9223372036854775807 AND q.seqstart=0 AND q.seqcache=1 AND NOT q.seqcycle)
  AND NOT EXISTS(SELECT FROM relations c CROSS JOIN reachable r WHERE c.relkind='S'
  AND has_sequence_privilege(r.oid,c.oid,'USAGE,SELECT,UPDATE'))
  AND has_schema_privilege(current_user,(SELECT oid FROM pg_namespace WHERE nspname='rss_audit'),'USAGE')
@@ -49,8 +51,6 @@ structure.functions,
  WHERE n.nspname='rss_audit' AND ((CASE WHEN $4::boolean THEN NOT has_function_privilege(current_user,p.oid,'EXECUTE') ELSE EXISTS(SELECT FROM reachable r WHERE has_function_privilege(r.oid,p.oid,'EXECUTE')) END)
  OR EXISTS (SELECT 1 FROM reachable r WHERE has_function_privilege(r.oid,p.oid,'EXECUTE WITH GRANT OPTION'))))
  -- Plain does not require Ledger installation or SELECT, but must not carry sink mutation authority.
- AND NOT EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace CROSS JOIN reachable r
- WHERE n.nspname='rss_audit_writer' AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
  AND ($4::boolean OR (
  NOT EXISTS (SELECT FROM pg_namespace n CROSS JOIN reachable r
  WHERE n.nspname='rss_ledger' AND (pg_has_role(r.oid,n.nspowner,'USAGE')

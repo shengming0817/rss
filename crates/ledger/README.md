@@ -15,15 +15,21 @@ assert_eq!(auth.verify_chain(&ledger, &[entry])?.count(), 1);
 # Ok(()) }
 ```
 
-## V2 持久协议
+## V1 持久协议
 
-每条新记录生成 32 字节随机盐。主体摘要为 SHA-256，依次输入
-`rss.ledger.body` 加 NUL、固定长度的盐、带 u32 BE 长度的 UTF-8 record_id、
-前驱的 32 字节 tag、u64 BE payload 长度及完整 payload。
-认证器对 `rss.ledger.entry` 加 NUL、u16 BE 编码 2、租户 UUID 的 16 字节、
-带 u32 BE 长度的 chain_id、u64 BE 序号、带 u32 BE 长度的 key_id 和主体摘要执行 HMAC-SHA256。
-首条序号为零且前驱全零。完整读者从原条目重算摘要，受限追加者可以用锁定链尾的摘要验证同一个 tag。
-盐仅随完整条目提供。重放按稳定 record_id 与原 payload 比较。载荷上限为 1 MiB。
+认证输入严格按以下顺序连接：
+
+1. ASCII 域标记 `rss.ledger.entry` 和一个 NUL。
+2. 编码版本 `u16 BE = 1`，租户 UUID 的 16 个原始字节。
+3. chain_id 的 `u32 BE` 字节长度和 UTF-8 字节，seq 的 `u64 BE`。
+4. record_id、key_id，分别使用相同的 `u32 BE` 长度前缀。
+5. 前驱的完整 32 字节认证值。
+6. payload 的 `u64 BE` 字节长度和精确 payload 字节。
+
+认证值为完整 HMAC-SHA256 输出。首条 seq=0、前驱全零；后继 checked 加一。
+身份非空、不含 NUL；ChainId/KeyId 最多 255 UTF-8 字节，RecordId 最多 514 字节，
+可原样容纳 Audit 的 `v1:{source}:{event}`。payload 允许为空、最大 1 MiB，不做 JSON 规范化。
+本轮扩大接纳范围，V1 字段顺序、长度前缀、字节序、身份映射和认证字节不变。
 
 每个 Authenticator 固定一个 key_id 及至少 32 字节的密钥。密钥输入用完清零，Debug 脱敏；
 不宣称编译器/密码原语的全部内部临时状态均可清零。产品拥有随机密钥生成、注入、托管及轮转策略。
@@ -31,10 +37,10 @@ assert_eq!(auth.verify_chain(&ledger, &[entry])?.count(), 1);
 
 ## 编码读取计费
 
-`Entry::encoded_len()` 无分配地计算完整记录的逻辑编码字节数：V2 固定开销
-`V2_ENTRY_FIXED_BYTES`（159 字节）加三个身份的 UTF-8 字节和 payload 字节。
-固定开销包含 完整记录的 framing、盐和 tag。
-前驱按完整记录计费；该数值不表示 allocator 或进程内存占用，另行计算认证输入长度。
+`Entry::encoded_len()` 无分配地计算完整记录的逻辑编码字节数：V1 固定开销
+`V1_ENTRY_FIXED_BYTES`（127 字节）加三个身份的 UTF-8 字节和 payload 字节。
+固定开销包含 canonical authentication input 的 framing 与记录自身的 32 字节 tag。
+前驱按完整记录计费；该数值不表示 allocator 或进程内存占用，也不改变 V1 持久格式。
 
 ## 验证与信任来源
 

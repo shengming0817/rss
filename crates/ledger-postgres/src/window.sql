@@ -1,7 +1,7 @@
 -- One statement snapshot; assessment materializes only bounded scalar metadata, never payload.
 -- ref: postgres/postgres src/backend/utils/adt/varlena.c@3af37ef3482b7d207e7eccfe8987bb8f011ee227
 -- bytea octet_length reads the raw TOAST length without detoasting the payload.
--- Parameters: tenant, chain, inclusive start/end, byte budget, key, V2 overhead, payload bound.
+-- Parameters: tenant, chain, inclusive start/end, byte budget, key, V1 overhead, payload bound.
 WITH assessment AS MATERIALIZED (
     SELECT observed_tail, actual_records, expected_records, required_bytes::bigint,
         CASE
@@ -24,7 +24,7 @@ WITH assessment AS MATERIALIZED (
                 + octet_length(convert_to(e.key_id, 'UTF8'))::bigint
                 + octet_length(e.payload)::bigint), 0) AS required_bytes,
             coalesce(h.key_id <> $6 OR bool_or(e.key_id <> $6), false) AS wrong_key,
-            coalesce(h.encoding_version <> 2 OR bool_or(e.encoding_version <> 2), false) AS wrong_version,
+            coalesce(h.encoding_version <> 1 OR bool_or(e.encoding_version <> 1), false) AS wrong_version,
             -- NULL is corruption for an existing head/entry, not an absent LEFT JOIN row.
             -- Only a non-malformed assessment may use the aggregate charge to admit payloads.
             coalesce(h.tenant_id IS NOT NULL AND (
@@ -37,7 +37,6 @@ WITH assessment AS MATERIALIZED (
                     AND octet_length(convert_to(e.record_id, 'UTF8')) BETWEEN 1 AND 514
                     AND octet_length(convert_to(e.key_id, 'UTF8')) BETWEEN 1 AND 255
                     AND octet_length(e.payload) <= $8::bigint
-                    AND octet_length(e.salt) = 32
                     AND octet_length(e.previous_tag) = 32
                     AND octet_length(e.tag) = 32
                 ) IS NOT TRUE)), false) AS malformed
@@ -51,12 +50,12 @@ WITH assessment AS MATERIALIZED (
 SELECT true AS header, a.status, a.observed_tail, a.expected_records, a.required_bytes,
     NULL::text AS tenant_text, NULL::text AS chain_id, NULL::text AS record_id,
     NULL::bigint AS seq, NULL::bytea AS previous_tag, NULL::bytea AS tag,
-    NULL::bytea AS payload, NULL::smallint AS encoding_version, NULL::text AS key_id, NULL::bytea AS salt
+    NULL::bytea AS payload, NULL::smallint AS encoding_version, NULL::text AS key_id
 FROM assessment a
 UNION ALL
 SELECT false, 0, NULL::bigint, NULL::bigint, NULL::bigint,
     e.tenant_id::text, e.chain_id, e.record_id, e.seq, e.previous_tag, e.tag,
-    e.payload, e.encoding_version, e.key_id, e.salt
+    e.payload, e.encoding_version, e.key_id
 FROM assessment a
 JOIN rss_ledger.entries e ON e.tenant_id = $1::uuid AND e.chain_id = $2
     AND e.seq BETWEEN greatest($3::bigint - 1, 0) AND $4::bigint

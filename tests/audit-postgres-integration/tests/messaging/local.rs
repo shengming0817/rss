@@ -60,7 +60,22 @@ pub(super) async fn run(
         grant_consumer(&mut tx, "audit_projection").await?;
         tx.commit().await?;
     }
-    let runtime = consumer_runtime(fixture, "audit_projection").await?;
+    let p = fixture.params();
+    let runtime = Arc::new(
+        PgRuntime::connect_consumer(
+            PgConfig::new(
+                &p.host,
+                p.port,
+                &p.database,
+                "audit_projection",
+                PgPassword::new("fixture-password"),
+                PgPrivateCa::from_pem(fixture.ca_pem().as_bytes().to_vec())?,
+            ),
+            TestClock,
+            StorageIdentity::new([1; 16], [2; 16])?,
+        )
+        .await?,
+    );
     let integrity = Integrity::Ledger(auth()?);
     runtime
         .local_tx(execution()?, deadline()?, move |tx| {

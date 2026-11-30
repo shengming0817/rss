@@ -22,12 +22,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "messaging")]
     {
-        let _startup = rss_audit_postgres::ScopedWriter::validate_in;
-        let _lock = rss_audit_postgres::ScopedWriter::lock_in;
-        let _append = rss_audit_postgres::ScopedWriter::append_in;
-        let _receipt = rss_audit_postgres::ScopedWriter::receipt_in;
-        #[cfg(feature = "ledger")]
-        let _integrity = rss_audit_postgres::WriterGrant::with_ledger;
         let classified = rss_transactional_messaging_postgres::PgError::from(
             rss_audit_postgres::Error::Conflict,
         );

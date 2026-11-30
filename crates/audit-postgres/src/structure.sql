@@ -12,9 +12,6 @@ WITH relations AS MATERIALIZED (
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE n.nspname='rss_audit'
 ), structure AS (
 SELECT
-EXISTS(SELECT FROM pg_sequence q JOIN relations c ON c.oid=q.seqrelid
- WHERE c.relname='positions' AND q.seqtypid='bigint'::regtype AND q.seqincrement=1
- AND q.seqmin=0 AND q.seqmax=9223372036854775807 AND q.seqstart=0 AND q.seqcache=1 AND NOT q.seqcycle) AS sequence,
 (SELECT pg_catalog.count(*)=3 AND pg_catalog.bool_and(i.indisvalid AND i.indisready AND i.indislive AND i.indexprs IS NULL)
  AND pg_catalog.count(*) FILTER (WHERE i.indpred IS NULL)=2
  AND pg_catalog.count(*) FILTER (WHERE i.indisunique AND i.indimmediate AND am.amname='btree'
@@ -28,12 +25,12 @@ EXISTS(SELECT FROM pg_sequence q JOIN relations c ON c.oid=q.seqrelid
  FROM pg_catalog.pg_index i JOIN relations c ON c.oid=i.indrelid
  JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid JOIN pg_catalog.pg_am am ON am.oid=idx.relam
  WHERE c.relname='records') AS indexes,
-(SELECT count(*)=8 AND bool_and(NOT attisdropped AND NOT atthasdef AND attidentity='' AND attgenerated=''
+(SELECT count(*)=7 AND bool_and(NOT attisdropped AND NOT atthasdef AND attidentity='' AND attgenerated=''
  AND attcollation=CASE WHEN attname IN ('source_id','event_id') THEN 'pg_catalog."C"'::regcollation::oid ELSE 0::oid END)
  AND array_agg(relname||':'||attname||':'||format_type(atttypid,atttypmod)||':'||attnotnull::text ORDER BY relname,attnum)
  = ARRAY['records:tenant_id:uuid:true',
  'records:source_id:text:true','records:event_id:text:true','records:position:bigint:true',
- 'records:recorded_at:bigint:true','records:canonical:bytea:true','records:ledger_sequence:bigint:false','records:writer_scope:uuid:false']
+ 'records:recorded_at:bigint:true','records:canonical:bytea:true','records:ledger_sequence:bigint:false']
  FROM columns) AS columns,
 (SELECT pg_catalog.bool_and(convalidated AND NOT condeferrable AND NOT condeferred)
  -- append_batch addresses the conflict target by constraint name.
@@ -43,7 +40,7 @@ EXISTS(SELECT FROM pg_sequence q JOIN relations c ON c.oid=q.seqrelid
    FILTER (WHERE contype<>'n')=$2::pg_catalog.text[]
  FROM constraints) AS constraints,
 (SELECT pg_catalog.count(*)=1 AND pg_catalog.bool_and(proname='append_batch' AND prosrc=$1
- AND prosecdef AND proowner=nspowner AND proconfig=ARRAY['search_path=pg_catalog, rss_audit']
+ AND prosecdef AND proowner=nspowner AND proconfig=ARRAY['search_path=pg_catalog, pg_temp']
  AND prokind='f' AND lanname='plpgsql' AND provolatile='v'
  AND pg_catalog.pg_get_function_identity_arguments(oid)='p_tenant uuid, p_sources text[], p_events text[], p_recorded bigint[], p_canonical bytea[], p_ledger bigint[]'
  AND prorettype='pg_catalog.record'::pg_catalog.regtype AND proallargtypes=ARRAY['pg_catalog.uuid'::pg_catalog.regtype,'pg_catalog.text[]'::pg_catalog.regtype,'pg_catalog.text[]'::pg_catalog.regtype,'pg_catalog.int8[]'::pg_catalog.regtype,'pg_catalog.bytea[]'::pg_catalog.regtype,'pg_catalog.int8[]'::pg_catalog.regtype,'pg_catalog.text'::pg_catalog.regtype,'pg_catalog.text'::pg_catalog.regtype,'pg_catalog.int8'::pg_catalog.regtype]::pg_catalog.oid[]

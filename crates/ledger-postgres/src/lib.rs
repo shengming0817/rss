@@ -14,14 +14,14 @@ mod messaging;
 #[cfg(feature = "messaging")]
 pub use messaging::{append_batch_in, append_in, lock_head_in, validate_in};
 mod probe;
-pub use probe::{validate_connection, validate_opaque_connection, validate_read_connection};
+pub use probe::{validate_connection, validate_read_connection};
 mod repository;
 mod transaction;
 pub use control::Control;
-pub use error::{AdmissionViolation, Error, protocol_error};
+pub use error::{AdmissionViolation, Error};
 pub use repository::{ReadLimit, StagedAppend, Window};
 #[cfg(feature = "integration")]
 pub use transaction::PgFault;
 pub use transaction::{Committed, LedgerTransaction, PgLedger};
-/// Fresh V2 schema. Execute externally under a dedicated non-superuser, non-BYPASSRLS owner.
+/// Fresh V1 schema. Execute externally under a dedicated non-superuser, non-BYPASSRLS owner.
 pub const MIGRATION_SQL: &str = include_str!("../migrations/install.sql");

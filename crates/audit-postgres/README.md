@@ -64,14 +64,15 @@ Plain does not serialize callbacks or product receipts. The host owns their busi
 The product determines the stable identity, recording time and exact canonical bytes before
 append. Use `rss_audit_core::prepare` with recorder-authoritative time from the existing connection.
 Audit accepts prepared records; it does not call back into the product to reconstruct facts.
-Replay preserves the original bytes and timestamp. An absent read is not rollback proof, and an
-unknown business transaction must not be rerun merely to regenerate its audit input.
+An exact replay returns the original Audit position, recording time and optional Ledger sequence.
+Appending missing input creates a fact. To observe the outcome of an uncertain business transaction,
+look up the product's original operation or durable receipt. Its owner defines the evidence of settlement.
 
 The pool-free messaging functions are `validate_in(tx, integrity)`, `lock_head_in(tx, integrity)`,
 `budget.append_in(tx, integrity, prepared)` and `budget.append_batch_in(tx, integrity, batch)`.
 Single-item calls delegate to the physical batch kernel. The batch retains input order and original
-transaction budget; any error must abort the enclosing transaction. No resolver or compatibility
-method remains. Native SQLx and Audit-owned transactions use the same persistence kernel.
+transaction budget. Any error must abort the enclosing transaction. Native SQLx and Audit-owned
+transactions use the same persistence kernel.
 
 ## Integrity and reads
 
@@ -211,29 +212,3 @@ Bind frame, including repeated source/event strings, array elements and framing.
 in-flight capacity is configured separately. When an owned transaction already retains
 enough bytes to make its next append impossible even in an otherwise idle domain, the
 append reports `WriteLimit`. Another writer's temporary occupation reports `WriteBusy`.
-
-## Source-scoped message writers
-
-Use a UTF-8 PostgreSQL database. The login can select the active tenant through the tenant GUC.
-The host supplies and fences the tenant in each original message transaction.
-Install `SCOPED_SQL` in the Audit owner's installation transaction. Construct one
-`WriterGrant` per physical login from a stable grant UUID, a `SourceIdentity` and
-an `Action`. Call its `install` method through the installation owner. Grant that
-login schema usage on `rss_audit_writer` and execution on `profile` and its
-mode-specific entry points. Plain uses `plain_append` and `plain_receipt`.
-
-For Ledger, install pgcrypto in the protected `rss_audit_crypto` schema, grant the
-Audit owner usage and execution on its bytea HMAC function, then install
-`SCOPED_LEDGER_SQL` as the Audit owner. That owner needs schema usage on
-`rss_ledger`, SELECT on Ledger entries and execution on its two append functions.
-The scoped login receives execution on `ledger_head`, `ledger_append` and
-`ledger_receipt`. Supply the original Ledger signer and a separate high-entropy
-write secret to `WriterGrant::with_ledger`. PostgreSQL holds only the per-grant
-derived write key. The host authorizes each new authenticated entry for the current
-transaction and predecessor. Back up the installation grant with the Audit data.
-
-Construct `ScopedWriter` with the grant and shared `WriteBudget`. Validate each
-physical login using `validate_in` before accepting work. Use `lock_in` before
-business locks, then `append_in` or `receipt_in` inside the original fenced
-READ COMMITTED transaction. The receipt requires the original prepared bytes,
-including recorded time. Propagate any failure to the transaction owner for rollback.

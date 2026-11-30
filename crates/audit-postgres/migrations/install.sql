@@ -11,7 +11,6 @@ CREATE TABLE rss_audit.records (
     recorded_at bigint NOT NULL CHECK (recorded_at >= 0),
     canonical bytea NOT NULL CHECK (octet_length(canonical) BETWEEN 1 AND 131072),
     ledger_sequence bigint CHECK (ledger_sequence >= 0),
-    writer_scope uuid,
     PRIMARY KEY (tenant_id, source_id, event_id),
     UNIQUE (tenant_id, position)
 );
@@ -27,7 +26,7 @@ REVOKE ALL ON ALL TABLES IN SCHEMA rss_audit FROM PUBLIC;
 CREATE FUNCTION rss_audit.append_batch(p_tenant uuid,p_sources text[],p_events text[],
  p_recorded bigint[],p_canonical bytea[],p_ledger bigint[])
 RETURNS TABLE(source_id text,event_id text,"position" bigint)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_audit AS $append$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $append$
 BEGIN
  IF p_tenant IS DISTINCT FROM NULLIF(current_setting('rss.tenant_id',true),'')::uuid THEN
   RAISE EXCEPTION 'audit tenant mismatch' USING ERRCODE='PA001';

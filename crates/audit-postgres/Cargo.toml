@@ -7,10 +7,6 @@ publish = false
 description = "Atomic tenant-scoped PostgreSQL audit persistence"
 
 [dependencies]
-uuid = { workspace = true, optional = true }
-hmac = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 rss-audit-core.workspace = true
 rss-contract.workspace = true
@@ -29,8 +25,8 @@ tokio-util.workspace = true
 
 [features]
 default = []
-ledger = ["dep:hmac", "dep:sha2", "dep:zeroize", "rss-audit-core/ledger", "dep:rss-ledger", "dep:rss-ledger-postgres"]
-messaging = ["dep:uuid", "dep:rss-transactional-messaging-postgres", "rss-ledger-postgres?/messaging"]
+ledger = ["rss-audit-core/ledger", "dep:rss-ledger", "dep:rss-ledger-postgres"]
+messaging = ["dep:rss-transactional-messaging-postgres", "rss-ledger-postgres?/messaging"]
 integration = ["dep:tracing", "rss-audit-core/integration"]
 
 [dev-dependencies]

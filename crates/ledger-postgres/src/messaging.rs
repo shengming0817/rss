@@ -93,7 +93,6 @@ impl From<Error> for PgError {
                 | rss_ledger::Error::InvalidKey
                 | rss_ledger::Error::ScopeMismatch
                 | rss_ledger::Error::SequenceExhausted => MessagingErrorKind::Permanent,
-                rss_ledger::Error::Entropy => MessagingErrorKind::Transient,
                 rss_ledger::Error::Authentication
                 | rss_ledger::Error::SequenceGap
                 | rss_ledger::Error::UnsupportedKey

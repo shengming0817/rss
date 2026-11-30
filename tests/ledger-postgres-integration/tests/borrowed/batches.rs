@@ -65,10 +65,10 @@ async fn exhaustion<T: ExecutionTimer>(
 ) -> anyhow::Result<()> {
     let auth = auth()?;
     let before = i64::MAX - 32;
-    // Independent HMAC-SHA256 over the V2 fixture's empty "last" entry at MAX-32.
-    let tag = "4678acf1267fff3025d2f1cfc5a296c99cba7c068af6e26f0af952caf4ca2217";
-    sqlx::query("INSERT INTO rss_ledger.heads VALUES($1::uuid,'near-limit','fixture-key',2,$2,decode($3,'hex'))").bind(TENANT).bind(before).bind(tag).execute(owner).await?;
-    sqlx::query("INSERT INTO rss_ledger.entries VALUES($1::uuid,'near-limit','last',$2,decode(repeat('00',32),'hex'),decode($3,'hex'),''::bytea,2,'fixture-key',decode(repeat('00',32),'hex'))").bind(TENANT).bind(before).bind(tag).execute(owner).await?;
+    // Independent HMAC-SHA256 over the V1 fixture's empty "last" entry at MAX-32.
+    let tag = "22011f536215b6014769d2c56dd45cf4c28adbda2f0c87f6b6bd9bdab0d36462";
+    sqlx::query("INSERT INTO rss_ledger.heads VALUES($1::uuid,'near-limit','fixture-key',1,$2,decode($3,'hex'))").bind(TENANT).bind(before).bind(tag).execute(owner).await?;
+    sqlx::query("INSERT INTO rss_ledger.entries VALUES($1::uuid,'near-limit','last',$2,decode(repeat('00',32),'hex'),decode($3,'hex'),''::bytea,1,'fixture-key')").bind(TENANT).bind(before).bind(tag).execute(owner).await?;
     let rows = (0..33)
         .map(|i| request("near-limit", &format!("r{i}"), &[i]))
         .collect::<anyhow::Result<Vec<_>>>()?;

@@ -24,25 +24,15 @@ pub async fn validate_read_connection<T: ExecutionTimer>(
     connection: &mut PgConnection,
     control: &Control<'_, T>,
 ) -> Result<(), Error> {
-    control.run(inspect_profile(connection, false, true)).await
+    control.run(inspect_profile(connection, false)).await
 }
 
 pub(crate) async fn inspect(connection: &mut PgConnection) -> Result<(), Error> {
-    inspect_profile(connection, true, true).await
+    inspect_profile(connection, true).await
 }
-/// Verify the installed Ledger structure from a login without direct schema or append access.
-/// The enclosing restricted writer must additionally check column grants and role memberships.
-pub async fn validate_opaque_connection(connection: &mut PgConnection) -> Result<(), Error> {
-    inspect_profile(connection, false, false).await
-}
-async fn inspect_profile(
-    connection: &mut PgConnection,
-    append: bool,
-    read: bool,
-) -> Result<(), Error> {
+async fn inspect_profile(connection: &mut PgConnection, append: bool) -> Result<(), Error> {
     let violation: Option<String> = sqlx::query_scalar(include_str!("probe.sql"))
         .bind(append)
-        .bind(read)
         .fetch_optional(&mut *connection)
         .await
         .map_err(sql_error)?;

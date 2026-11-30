@@ -1,12 +1,11 @@
 use crate::Error;
 use rss_request_context::TenantId;
 
-/// Maximum exact payload size in encoding V2.
+/// Maximum exact payload size in encoding V1.
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
-/// V2 encoded record overhead: logical full-entry framing including salt and record tag.
+/// V1 encoded record overhead: canonical authentication input framing plus the record tag.
 /// Identity UTF-8 bytes and payload bytes are charged separately.
-pub const V2_ENTRY_FIXED_BYTES: usize =
-    b"rss.ledger.entry\0".len() + 2 + 16 + 12 + 8 + 32 + 8 + 32 + 32;
+pub const V1_ENTRY_FIXED_BYTES: usize = b"rss.ledger.entry\0".len() + 2 + 16 + 12 + 8 + 32 + 8 + 32;
 macro_rules! identity {
     ($name:ident, $max:expr, $doc:literal) => {
         #[doc = $doc]
@@ -86,19 +85,19 @@ impl Sequence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodingVersion {
     /// Domain-separated length-prefixed HMAC-SHA256 input.
-    V2,
+    V1,
 }
 impl EncodingVersion {
     /// Reject unknown stored versions before using their contents.
     pub fn parse(value: u16) -> Result<Self, Error> {
         match value {
-            2 => Ok(Self::V2),
+            1 => Ok(Self::V1),
             _ => Err(Error::UnsupportedEncoding),
         }
     }
     /// Durable numeric identity.
     pub const fn get(self) -> u16 {
-        2
+        1
     }
 }
 /// Fixed full-length authentication output. Not proof of verification by itself.
@@ -171,29 +170,19 @@ impl std::fmt::Debug for AppendRequest {
     }
 }
 /// Decoded entry. Construction is not authentication or durable-commit evidence.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     request: AppendRequest,
-    salt: [u8; 32],
     sequence: Sequence,
     previous_tag: AuthenticationTag,
     pub(crate) tag: AuthenticationTag,
     encoding: EncodingVersion,
     key_id: KeyId,
 }
-impl std::fmt::Debug for Entry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Entry")
-            .field("sequence", &self.sequence)
-            .field("encoding", &self.encoding)
-            .finish_non_exhaustive()
-    }
-}
 impl Entry {
     /// Rehydrate bounded persisted fields; call `Authenticator::verify` before trusting them.
     pub const fn from_parts(
         request: AppendRequest,
-        salt: [u8; 32],
         sequence: Sequence,
         previous_tag: AuthenticationTag,
         tag: AuthenticationTag,
@@ -202,7 +191,6 @@ impl Entry {
     ) -> Self {
         Self {
             request,
-            salt,
             sequence,
             previous_tag,
             tag,
@@ -217,10 +205,6 @@ impl Entry {
     /// Stable record identity.
     pub const fn record_id(&self) -> &RecordId {
         self.request.record_id()
-    }
-    /// Random V2 body salt. Only disclose alongside an authorized full entry.
-    pub const fn salt(&self) -> &[u8; 32] {
-        &self.salt
     }
     /// Exact authenticated payload.
     pub fn payload(&self) -> &[u8] {
@@ -246,10 +230,10 @@ impl Entry {
     pub const fn key_id(&self) -> &KeyId {
         &self.key_id
     }
-    /// Logical encoded read charge, including full record framing, payload, predecessor, salt and tag.
+    /// Logical encoded read charge, including the canonical input and this record's tag.
     /// This does not allocate and is not an allocator or process-memory measurement.
     pub fn encoded_len(&self) -> usize {
-        V2_ENTRY_FIXED_BYTES
+        V1_ENTRY_FIXED_BYTES
             + self.ledger().chain().as_str().len()
             + self.record_id().as_str().len()
             + self.key_id().as_str().len()

@@ -8,7 +8,6 @@ use rss_transactional_messaging::{
 };
 use rss_transactional_messaging_postgres::*;
 mod local;
-mod scoped;
 
 fn execution() -> anyhow::Result<ExecutionBinding> {
     Ok(ExecutionBinding::new(
@@ -234,7 +233,6 @@ pub(super) async fn run(
     }
     Box::pin(local::run(ledger, admin, fixture, control, &runtime)).await?;
     fenced(ledger, admin, &runtime, control).await?;
-    Box::pin(scoped::run(admin, fixture, plain, ledger, control)).await?;
     runtime.close().await;
     Ok(())
 }
@@ -283,6 +281,7 @@ async fn scenario(
     if unknown {
         runtime.inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
     }
+    let with_ledger = matches!(integrity, Integrity::Ledger(_));
     let outcome = PgConsumerTx::receipt_only(
         runtime.clone(),
         Effect {
@@ -308,8 +307,36 @@ async fn scenario(
             .fetch_one(admin)
             .await?;
     assert_eq!(actual, i64::from(!reject));
+    let original: Option<(i64, Option<i64>, Vec<u8>)> = sqlx::query_as(
+        "SELECT position, ledger_sequence, canonical FROM rss_audit.records
+         WHERE tenant_id=$1::uuid AND source_id='message' AND event_id=$2",
+    )
+    .bind(tenant()?.to_string())
+    .bind(id)
+    .fetch_optional(admin)
+    .await?;
+    assert_eq!(original.is_some(), !reject);
+    let links: Vec<i64> = sqlx::query_scalar(
+        "SELECT seq FROM rss_ledger.entries
+         WHERE tenant_id=$1::uuid AND chain_id='rss.audit.v1' AND record_id=$2",
+    )
+    .bind(tenant()?.to_string())
+    .bind(format!("v1:message:{id}"))
+    .fetch_all(admin)
+    .await?;
+    assert_eq!(links.len(), usize::from(with_ledger && !reject));
     let retry = committed(store.append(&request, control).await)?;
     assert_eq!(retry.inserted(), reject);
+    if let Some((position, sequence, bytes)) = original {
+        assert_eq!(retry.record().position(), u64::try_from(position)?);
+        assert_eq!(
+            retry.record().ledger_sequence(),
+            sequence.map(u64::try_from).transpose()?
+        );
+        assert_eq!(sequence.as_slice(), links.as_slice());
+        assert_eq!(retry.record().prepared().canonical_bytes(), bytes);
+        assert_eq!(bytes, request.canonical_bytes());
+    }
     if unknown {
         assert!(matches!(
             claim_inbox(inbox, &binding).await?,
@@ -397,27 +424,6 @@ async fn install(admin: &PgPool) -> anyhow::Result<()> {
 
 async fn connect(fixture: &testkit::PgTlsFixture, role: &str) -> anyhow::Result<Arc<PgRuntime>> {
     connect_with(fixture, role, TestClock).await
-}
-async fn consumer_runtime(
-    fixture: &testkit::PgTlsFixture,
-    role: &str,
-) -> anyhow::Result<Arc<PgRuntime>> {
-    let p = fixture.params();
-    Ok(Arc::new(
-        PgRuntime::connect_consumer(
-            PgConfig::new(
-                &p.host,
-                p.port,
-                &p.database,
-                role,
-                PgPassword::new("fixture-password"),
-                PgPrivateCa::from_pem(fixture.ca_pem().as_bytes().to_vec())?,
-            ),
-            TestClock,
-            StorageIdentity::new([1; 16], [2; 16])?,
-        )
-        .await?,
-    ))
 }
 async fn connect_with(
     fixture: &testkit::PgTlsFixture,
