@@ -368,26 +368,20 @@ pub(crate) async fn catalog_drift(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 pub(crate) async fn closed_catalog(f: &Fixture) -> anyhow::Result<()> {
-    for (change, restore) in [(
-        "SET ROLE device_owner; CREATE FUNCTION rss_device_command.unexpected() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,rss_device_command AS 'SELECT 1'; RESET ROLE",
-        "DROP FUNCTION rss_device_command.unexpected()",
-    )] {
-        let mut session = f.owner.acquire().await?;
-        sqlx::raw_sql(change).execute(&mut *session).await?;
-        let admitted = stores(
-            f.config.clone(),
-            rss_device_command_postgres::CommandClock::Postgres,
-        )
-        .await;
-        if let Ok((runtime, _, _)) = &admitted {
-            runtime.close().await;
-        }
-        sqlx::raw_sql(restore).execute(&mut *session).await?;
-        assert!(
-            admitted.is_err(),
-            "unexpected ACL principal or function was admitted"
-        );
+    let mut session = f.owner.acquire().await?;
+    sqlx::raw_sql("SET ROLE device_owner; CREATE FUNCTION rss_device_command.unexpected() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,rss_device_command AS 'SELECT 1'; RESET ROLE").execute(&mut *session).await?;
+    let admitted = stores(
+        f.config.clone(),
+        rss_device_command_postgres::CommandClock::Postgres,
+    )
+    .await;
+    if let Ok((runtime, _, _)) = &admitted {
+        runtime.close().await;
     }
+    sqlx::raw_sql("DROP FUNCTION rss_device_command.unexpected()")
+        .execute(&mut *session)
+        .await?;
+    assert!(admitted.is_err(), "unexpected function was admitted");
     Ok(())
 }
 
