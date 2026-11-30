@@ -124,8 +124,7 @@ async fn consumer_effect(
 
 组件提供唯一 fresh-install `MIGRATION_SQL`；产品以独立 `NOLOGIN NOSUPERUSER NOBYPASSRLS` owner 执行。
 宿主为运行连接配置受租户 RLS 约束的账号。读操作需要 schema USAGE 和表 SELECT；
-追加和锁定链头还需要函数 EXECUTE。读写可以共用或分开配置登录。建表示例中的权限按操作组合。
-
+追加和锁定链头还需要函数 EXECUTE。读写可以共用或分开配置登录。下例为读写共用登录的授权。
 
 ```sql
 GRANT USAGE ON SCHEMA rss_ledger TO application_runtime;

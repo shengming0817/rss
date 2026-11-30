@@ -16,7 +16,7 @@ impl<C: Clock> PgMaintenance<C> {
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
         PgStore::new(pool, clock, deadline).await.map(Self)
     }
-    /// Close admission and await outstanding operations under this deadline.
+    /// Close the adopted pool and all of its clones, then await borrowers under this deadline.
     pub async fn close(&self, deadline: Deadline) -> Result<(), Error> {
         self.0.close(deadline).await
     }

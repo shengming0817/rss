@@ -223,7 +223,7 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
             .await
             .err()
             .map(|e| e.kind()),
-        Some(ErrorKind::Invariant)
+        Some(ErrorKind::Unauthorized)
     );
     assert!(matches!(
         store.receive(&first, deadline()).await?,
@@ -231,6 +231,8 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
     ));
     sqlx::query("GRANT EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) TO handoff_runtime")
         .execute(&f.owner).await?;
+    let store = f.store().await?;
+    let maint = PgMaintenance::new(f.pool.clone(), Clock, deadline()).await?;
     // This login can now execute every operation. The host still authorizes each grant.
     assert_eq!(
         RetirementGrant::verify(&TenantMaintenance, old.clone(), 1)

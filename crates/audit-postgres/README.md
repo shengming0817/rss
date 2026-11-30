@@ -147,9 +147,9 @@ The latter inherits the original message owner's budget; both restore the caller
 execution and retire unconfirmed connections after cancellation.
 
 Database engines, controlled deployment roles and trusted host infrastructure are inside the
-trust boundary. Stop and drain relevant writers before schema/role changes, validate the new
-configuration, then resume. Failure keeps service closed. Ordinary operations do not inspect
-catalogs or promise to detect arbitrary administrator GRANT/DDL before the next method call.
+trust boundary. Drain writers before a schema change and validate the new structure before
+resuming. The host configures grants. A structurally valid database can pass startup checks
+with missing grants; PostgreSQL checks SELECT and EXECUTE when the operation runs.
 SQL permissions/RLS, tenant scope, canonical identity and data/Ledger integrity still apply.
 Product authorization and revocation remain live at their separately defined business boundary.
 This is not protection against a database controller or a WORM guarantee.

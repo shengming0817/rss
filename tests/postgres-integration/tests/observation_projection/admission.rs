@@ -18,7 +18,7 @@ async fn missing_select_is_reported_by_the_read() -> anyhow::Result<()> {
             .await
             .err()
             .map(|e| e.kind()),
-        Some(ErrorKind::Invariant)
+        Some(ErrorKind::Unauthorized)
     );
     sqlx::query("GRANT SELECT ON rss_observation.streams TO handoff_runtime")
         .execute(&f.owner)

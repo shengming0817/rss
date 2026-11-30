@@ -358,15 +358,7 @@ impl<C: Clock> ObservationStore for PgStore<C> {
                         .bind(revision)
                         .execute(connection)
                         .await
-                        .map_err(|error| {
-                            if error.as_database_error().and_then(|e| e.code()).as_deref()
-                                == Some("42501")
-                            {
-                                Error::provider(ErrorKind::Unauthorized, error)
-                            } else {
-                                sql_error(error)
-                            }
-                        })?;
+                        .map_err(sql_error)?;
                     Ok(())
                 })
             },

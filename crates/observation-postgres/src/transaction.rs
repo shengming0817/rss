@@ -21,10 +21,10 @@ pub(crate) fn sql_error(error: sqlx::Error) -> Error {
         Some("23505" | "OB001") => ErrorKind::Conflict,
         Some("OB005") => ErrorKind::InvalidInput,
         Some("OB006") => ErrorKind::UnknownStream,
-        Some("OB007") => ErrorKind::Unauthorized,
+        Some("OB007" | "42501") => ErrorKind::Unauthorized,
         Some("OB002") => ErrorKind::StaleEpoch,
         Some("OB003") => ErrorKind::LifecycleConflict,
-        Some("OB004" | "23514" | "23503" | "42501" | "42P01" | "42703") => ErrorKind::Invariant,
+        Some("OB004" | "23514" | "23503" | "42P01" | "42703") => ErrorKind::Invariant,
         _ => {
             if matches!(error, sqlx::Error::PoolClosed) {
                 ErrorKind::Closed

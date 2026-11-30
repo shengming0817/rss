@@ -360,6 +360,29 @@ async fn role_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
             .await?,
         0
     );
+    let request_scope = scope(TENANT, "registration", "source", "epoch")?.encode()?;
+    for query in [
+        "SELECT rss_observation.activate($1,NULL,'{}','{}')",
+        "SELECT FROM rss_observation.lock_stream($1)",
+        "SELECT rss_observation.commit_batch($1,'id',1,NULL,NULL,1,'{}','{}',1,false)",
+    ] {
+        let mut tx = pool.begin().await?;
+        // A missing tenant binding must fail before the function locks or mutates any row.
+        sqlx::query("SET LOCAL rss.tenant_id=''")
+            .execute(&mut *tx)
+            .await?;
+        let error = sqlx::query(query)
+            .bind(&request_scope)
+            .execute(&mut *tx)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("tenant binding required"))?;
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("OB007")
+        );
+        tx.rollback().await?;
+    }
     sqlx::query("ALTER TABLE rss_observation.batches NO FORCE ROW LEVEL SECURITY")
         .execute(admin)
         .await?;

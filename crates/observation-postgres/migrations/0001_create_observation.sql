@@ -81,6 +81,9 @@ DECLARE t uuid := (p_scope::jsonb->>'tenant')::uuid;
  o text := p_scope::jsonb->>'object'; r text := p_scope::jsonb->>'registration';
  current_object rss_observation.objects; prior rss_observation.streams; next_revision numeric;
 BEGIN
+ IF t IS NULL OR t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid THEN
+  RAISE EXCEPTION USING ERRCODE='OB007',MESSAGE='activation scope mismatch';
+ END IF;
  INSERT INTO rss_observation.objects(tenant_id,object_id,revision) VALUES(t,o,0) ON CONFLICT DO NOTHING;
  SELECT * INTO STRICT current_object FROM rss_observation.objects WHERE tenant_id=t AND object_id=o FOR UPDATE;
  SELECT * INTO prior FROM rss_observation.streams WHERE tenant_id=t AND scope=p_scope;
@@ -125,6 +128,9 @@ CREATE FUNCTION rss_observation.lock_stream(p_scope text)
 RETURNS SETOF rss_observation.streams LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_observation AS $$
 DECLARE t uuid := (p_scope::jsonb->>'tenant')::uuid; current_registration text; selected rss_observation.streams;
 BEGIN
+ IF t IS NULL OR t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid THEN
+  RAISE EXCEPTION USING ERRCODE='OB007',MESSAGE='stream scope mismatch';
+ END IF;
  SELECT registration_id INTO current_registration FROM rss_observation.objects WHERE tenant_id=t AND object_id=p_scope::jsonb->>'object' FOR SHARE;
  IF current_registration IS NULL OR current_registration<>p_scope::jsonb->>'registration' THEN
   RAISE EXCEPTION USING ERRCODE='OB002',MESSAGE='inactive registration';

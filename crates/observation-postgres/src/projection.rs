@@ -70,9 +70,9 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
     pub const fn scope(&self) -> &SourceScope {
         &self.scope
     }
-    fn check(&self, scope: &SourceScope) -> Result<(), Error> {
+    fn check(&self, scope: &SourceScope) -> Result<(), rss_projection::Error> {
         if scope != &self.scope {
-            return Err(ErrorKind::Unauthorized.into());
+            return Err(scope_mismatch());
         }
         Ok(())
     }
@@ -153,7 +153,7 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
         event: &Event,
         control: &Control<'_, T>,
     ) -> Result<ApplicableRecord, rss_projection::Error> {
-        self.check(event.source()).map_err(source_error)?;
+        self.check(event.source())?;
         let event = event.clone();
         let tenant = self.grant.tenant();
         self.transact(control, move |connection, _| {
@@ -181,7 +181,7 @@ impl<C: Clock> Source for PgSource<C> {
         scope: &SourceScope,
         control: &Control<'_, T>,
     ) -> Result<Option<Position>, rss_projection::Error> {
-        self.check(scope).map_err(source_error)?;
+        self.check(scope)?;
         Ok(self.bounds(control).await?.high_water)
     }
     async fn read<T: Timer>(
@@ -204,7 +204,7 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
         control: &Control<'_, T>,
         item: fn(Event, ApplicableRecord, [u8; 32]) -> I,
     ) -> Result<ReadPage<I>, rss_projection::Error> {
-        self.check(scope).map_err(source_error)?;
+        self.check(scope)?;
         let tenant = self.grant.tenant();
         let scope = self.scope.clone();
         let bytes = i64::from(self.page_bytes);
@@ -406,16 +406,26 @@ pub fn reference_event(
 fn projection_error(error: rss_projection::Error) -> Error {
     Error::provider(ErrorKind::Invariant, error)
 }
+fn scope_mismatch() -> rss_projection::Error {
+    rss_projection::Error::provider(
+        rss_projection::ErrorKind::ScopeMismatch,
+        Phase::Admission,
+        None,
+        None,
+        ErrorKind::Unauthorized,
+    )
+}
+
 fn source_error(error: Error) -> rss_projection::Error {
     use rss_projection::{ErrorKind as Kind, Phase};
     let (kind, phase) = match error.kind() {
-        ErrorKind::Unauthorized => (Kind::ScopeMismatch, Phase::Admission),
         ErrorKind::Deadline => (Kind::Deadline, Phase::Operation),
         ErrorKind::CommitUnknown => (Kind::CommitUnknown, Phase::Commit),
         ErrorKind::RollbackFailed => (Kind::RollbackFailed, Phase::Rollback),
         ErrorKind::HistoryExpired => (Kind::HistoryExpired, Phase::Restore),
         ErrorKind::Storage => (Kind::Unavailable, Phase::Operation),
-        ErrorKind::Invariant
+        ErrorKind::Unauthorized
+        | ErrorKind::Invariant
         | ErrorKind::InvalidInput
         | ErrorKind::Conflict
         | ErrorKind::Closed
