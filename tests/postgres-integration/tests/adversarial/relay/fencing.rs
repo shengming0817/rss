@@ -2,6 +2,8 @@ use super::*;
 use rss_transactional_messaging::{
     error::{MessagingError, MessagingErrorKind},
     fence::ExecutionBinding,
+    outbox::OutboxFailure,
+    transaction::LocalTxAttempt,
 };
 use std::{num::NonZeroUsize, sync::Mutex};
 
@@ -24,13 +26,14 @@ impl OutboxRelayStore<Vec<u8>> for Claimed<'_> {
         _: ExecutionBinding,
         _: NonZeroUsize,
         _: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-        Ok(self
-            .reply
-            .lock()
-            .expect("fixture claim")
-            .take()
-            .expect("one request"))
+    ) -> LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure> {
+        LocalTxAttempt::committed(
+            self.reply
+                .lock()
+                .expect("fixture claim")
+                .take()
+                .expect("one request"),
+        )
     }
     async fn extend(
         &self,
@@ -47,7 +50,7 @@ impl OutboxRelayStore<Vec<u8>> for Claimed<'_> {
         _: Self::Claim,
         _: OutboxSettlement<()>,
         _: OperationDeadline,
-    ) -> Result<(), MessagingError> {
+    ) -> LocalTxAttempt<(), OutboxFailure> {
         panic!("preparation never authorized settlement")
     }
 }
@@ -118,7 +121,8 @@ pub(super) async fn run(
         let store = seed(runtime.clone(), &id, &id, tenant, budget).await?;
         let acquired = store
             .claim_partition_heads(binding, NonZeroUsize::MIN, deadline())
-            .await?;
+            .await
+            .into_result()?;
         assert_eq!(acquired.len(), 1);
         let initial = facts(owner, &id).await?;
         let successor = race.inject(&runtime, owner, &store, binding, &id).await?;
@@ -151,7 +155,8 @@ impl Race {
                 expire(owner, id).await?;
                 let claim = store
                     .claim_partition_heads(binding, NonZeroUsize::MIN, deadline())
-                    .await?;
+                    .await
+                    .into_result()?;
                 return Ok(Some(claim.into_iter().next().expect("takeover")));
             }
             Self::Epoch => {
@@ -188,7 +193,7 @@ impl Race {
         assert!(publisher.message_ids().is_empty());
         if self == Self::Unknown {
             assert_eq!(
-                result.expect_err("lost commit ACK").kind(),
+                result.expect_err("lost commit ACK").failures()[0].kind(),
                 MessagingErrorKind::Transient
             );
             assert_eq!(after.token, initial.token);
@@ -215,7 +220,8 @@ async fn verify_reclaim(
         Some(claim) => claim,
         None => store
             .claim_partition_heads(binding, NonZeroUsize::MIN, deadline())
-            .await?
+            .await
+            .into_result()?
             .into_iter()
             .next()
             .expect("same-ID reclaim"),
@@ -226,6 +232,7 @@ async fn verify_reclaim(
     assert_eq!(current_facts.window, initial.window);
     store
         .settle(current, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     Ok(())
 }

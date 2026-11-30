@@ -196,7 +196,8 @@ async fn contended_snapshot(store: &PgOutboxStore<()>, owner: &PgPool) -> anyhow
                 NonZeroUsize::MIN,
                 deadline()
             )
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     let contended = store
@@ -243,7 +244,8 @@ async fn partition_and_lease(
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .expect("head");
@@ -260,7 +262,8 @@ async fn partition_and_lease(
     );
     store
         .settle(claim, OutboxSettlement::Retry, deadline())
-        .await?;
+        .await
+        .into_result()?;
     retry_and_expiry(&store, owner).await?;
     drain_ordered(&store).await
 }
@@ -279,7 +282,8 @@ async fn retry_and_expiry(store: &PgOutboxStore<()>, owner: &PgPool) -> anyhow::
                 NonZeroUsize::MIN,
                 deadline()
             )
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=clock_timestamp()-interval '1 second' WHERE message_id='wakeup.head'").execute(owner).await?;
@@ -299,7 +303,8 @@ async fn expired_lease(store: &PgOutboxStore<()>, owner: &PgPool) -> anyhow::Res
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .expect("retry due");
@@ -329,13 +334,15 @@ async fn drain_ordered(store: &PgOutboxStore<()>) -> anyhow::Result<()> {
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .expect("expired lease recovery");
     store
         .settle(reclaimed, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert!(
         store
             .next_wakeup(crate::execution(crate::fixture_tenant(), 1), deadline())
@@ -349,13 +356,15 @@ async fn drain_ordered(store: &PgOutboxStore<()>) -> anyhow::Result<()> {
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .expect("tail");
     store
         .settle(tail, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     let idle = store
         .next_wakeup(crate::execution(crate::fixture_tenant(), 1), deadline())
         .await?;

@@ -2,6 +2,7 @@
 // reason: deterministic in-memory fixtures must fail loudly on poisoned locks or script drift.
 
 use rss_request_context::{Clock, Deadline, ExecutionTimer};
+use rss_transactional_messaging::{outbox::OutboxFailure, transaction::LocalTxAttempt};
 mod support;
 #[path = "relay/worker.rs"]
 mod worker;
@@ -96,26 +97,41 @@ impl OutboxRelayStore<Vec<u8>> for Store {
         _binding: rss_transactional_messaging::fence::ExecutionBinding,
         limit: NonZeroUsize,
         _deadline: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-        self.claim_calls.fetch_add(1, Ordering::SeqCst);
-        let mut claims = self.claims.lock().expect("claim mutex");
-        let count = if self.respect_limit {
-            limit.get().min(claims.len())
-        } else {
-            claims.len()
-        };
-        // A misbehaving provider can construct a valid batch against a different limit.
-        let provider_limit = if self.respect_limit {
-            limit
-        } else {
-            NonZeroUsize::MAX
-        };
-        OutboxClaimBatch::try_from_provider(
-            claims.drain(..count).collect(),
-            provider_limit,
-            rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
-        )
-        .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
+    ) -> LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure> {
+        let result: Result<_, MessagingError> = async {
+            self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            let mut claims = self.claims.lock().expect("claim mutex");
+            let count = if self.respect_limit {
+                limit.get().min(claims.len())
+            } else {
+                claims.len()
+            };
+            // A misbehaving provider can construct a valid batch against a different limit.
+            let provider_limit = if self.respect_limit {
+                limit
+            } else {
+                NonZeroUsize::MAX
+            };
+            OutboxClaimBatch::try_from_provider(
+                claims.drain(..count).collect(),
+                provider_limit,
+                rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
+            )
+            .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
+        }
+        .await;
+        match result {
+            Ok(value) => LocalTxAttempt::committed(value),
+            Err(error) => {
+                let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                let failure = OutboxFailure::new(error, vec![]);
+                if fenced {
+                    LocalTxAttempt::fenced(failure)
+                } else {
+                    LocalTxAttempt::not_started(failure)
+                }
+            }
+        }
     }
 
     async fn extend(
@@ -138,12 +154,27 @@ impl OutboxRelayStore<Vec<u8>> for Store {
         claim: Self::Claim,
         settlement: OutboxSettlement<Self::PublishReceipt>,
         _deadline: OperationDeadline,
-    ) -> Result<(), MessagingError> {
-        let disposition = settlement.disposition();
-        if disposition == OutboxDisposition::Retry {
-            self.claims.lock().expect("claim mutex").push(claim);
+    ) -> LocalTxAttempt<(), OutboxFailure> {
+        let result: Result<_, MessagingError> = async {
+            let disposition = settlement.disposition();
+            if disposition == OutboxDisposition::Retry {
+                self.claims.lock().expect("claim mutex").push(claim);
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        match result {
+            Ok(value) => LocalTxAttempt::committed(value),
+            Err(error) => {
+                let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                let failure = OutboxFailure::new(error, vec![]);
+                if fenced {
+                    LocalTxAttempt::fenced(failure)
+                } else {
+                    LocalTxAttempt::not_started(failure)
+                }
+            }
+        }
     }
 }
 
@@ -318,7 +349,7 @@ async fn provider_cannot_return_more_claims_than_the_admitted_bound() {
     .await
     .expect_err("provider over-return must fail closed");
 
-    assert_eq!(error.kind(), MessagingErrorKind::Invariant);
+    assert_eq!(error.failures()[0].kind(), MessagingErrorKind::Invariant);
     assert!(publisher.message_ids().is_empty());
 }
 
@@ -352,7 +383,7 @@ async fn relay_deadline_overflow_emits_a_closed_failure_phase() {
     .await
     .expect_err("deadline must overflow");
 
-    assert_eq!(error.kind(), MessagingErrorKind::Invariant);
+    assert_eq!(error.failures()[0].kind(), MessagingErrorKind::Invariant);
     assert!(observations.lock().expect("observations").contains(
         &TransactionalMessagingObservation::RuntimeFailure {
             phase: TransactionalMessagingRuntimePhase::RelayDeadline,
@@ -378,15 +409,30 @@ impl OutboxRelayStore<Vec<u8>> for AuditedStore {
         _binding: rss_transactional_messaging::fence::ExecutionBinding,
         limit: NonZeroUsize,
         _deadline: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-        let mut claims = self.claims.lock().expect("claims");
-        let count = limit.get().min(claims.len());
-        OutboxClaimBatch::try_from_provider(
-            claims.drain(..count).collect(),
-            limit,
-            rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
-        )
-        .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
+    ) -> LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure> {
+        let result: Result<_, MessagingError> = async {
+            let mut claims = self.claims.lock().expect("claims");
+            let count = limit.get().min(claims.len());
+            OutboxClaimBatch::try_from_provider(
+                claims.drain(..count).collect(),
+                limit,
+                rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
+            )
+            .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
+        }
+        .await;
+        match result {
+            Ok(value) => LocalTxAttempt::committed(value),
+            Err(error) => {
+                let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                let failure = OutboxFailure::new(error, vec![]);
+                if fenced {
+                    LocalTxAttempt::fenced(failure)
+                } else {
+                    LocalTxAttempt::not_started(failure)
+                }
+            }
+        }
     }
 
     async fn extend(
@@ -409,22 +455,40 @@ impl OutboxRelayStore<Vec<u8>> for AuditedStore {
         claim: Self::Claim,
         _settlement: OutboxSettlement<Self::PublishReceipt>,
         _deadline: OperationDeadline,
-    ) -> Result<(), MessagingError> {
-        let id = claim.0.message_id().as_str().to_owned();
-        self.events
-            .lock()
-            .expect("events")
-            .push(format!("settle:{id}"));
-        match id.as_str() {
-            "message-0" => Err(MessagingError::new(
-                MessagingErrorKind::Invariant,
-                std::io::Error::other("first claim settlement failed"),
-            )),
-            "message-1" => Err(MessagingError::new(
-                MessagingErrorKind::Transient,
-                std::io::Error::other("second claim settlement failed"),
-            )),
-            _ => Ok(()),
+    ) -> LocalTxAttempt<(), OutboxFailure> {
+        let unknown = claim.0.message_id().as_str() == "message-1";
+        let result: Result<_, MessagingError> = async {
+            let id = claim.0.message_id().as_str().to_owned();
+            self.events
+                .lock()
+                .expect("events")
+                .push(format!("settle:{id}"));
+            match id.as_str() {
+                "message-0" => Err(MessagingError::new(
+                    MessagingErrorKind::Invariant,
+                    std::io::Error::other("first claim settlement failed"),
+                )),
+                "message-1" => Err(MessagingError::new(
+                    MessagingErrorKind::Transient,
+                    std::io::Error::other("second claim settlement failed"),
+                )),
+                _ => Ok(()),
+            }
+        }
+        .await;
+        match result {
+            Ok(value) => LocalTxAttempt::committed(value),
+            Err(error) => {
+                let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                let failure = OutboxFailure::new(error, vec![]);
+                if fenced {
+                    LocalTxAttempt::fenced(failure)
+                } else if unknown {
+                    LocalTxAttempt::commit_unknown(failure)
+                } else {
+                    LocalTxAttempt::not_started(failure)
+                }
+            }
         }
     }
 }
@@ -449,7 +513,7 @@ impl Publisher<Vec<u8>> for AuditedPublisher {
 }
 
 #[tokio::test]
-async fn relay_drains_partial_failures_and_returns_first_error_in_claim_order() {
+async fn relay_drains_partial_failures_and_preserves_later_commit_unknown() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let observations = Arc::new(Mutex::new(Vec::new()));
     let store = AuditedStore {
@@ -471,7 +535,21 @@ async fn relay_drains_partial_failures_and_returns_first_error_in_claim_order() 
     .await
     .expect_err("two settlements fail");
 
-    assert_eq!(error.kind(), MessagingErrorKind::Invariant);
+    assert_eq!(error.failures()[0].kind(), MessagingErrorKind::Invariant);
+    assert_eq!(error.failures().len(), 2);
+    let rss_transactional_messaging_runtime::relay::RelayFailure::Transaction(second) =
+        &error.failures()[1]
+    else {
+        panic!("missing second transaction result");
+    };
+    assert!(second.as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true,
+        |_| false
+    ));
     let events = events.lock().expect("events");
     for index in 0..3 {
         let publish = format!("publish:message-{index}");
@@ -601,7 +679,7 @@ async fn relay_worker_uses_runtime_token_and_reports_cancelled_status() {
 }
 
 #[tokio::test]
-async fn relay_worker_recovers_after_a_core_owned_claim_deadline() {
+async fn relay_worker_stops_when_the_claim_outcome_is_unobserved() {
     let store = Arc::new(Store::with_count(
         OutboxLeaseStatus::Held {
             delivery_remaining: None,
@@ -628,17 +706,14 @@ async fn relay_worker_recovers_after_a_core_owned_claim_deadline() {
     let cancellation = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker.run(execution(fixture_tenant(), 1), cancellation.clone()));
 
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while store.claim_calls.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("a later tick polls the provider after the first deadline");
-
-    assert!(!task.is_finished());
-    cancellation.cancel();
-    support::join_worker(task).await.expect("graceful stop");
+    let error = support::join_worker(task)
+        .await
+        .expect_err("unobserved provider result");
+    assert_eq!(store.claim_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(&error.failures()[0], rss_transactional_messaging_runtime::relay::RelayFailure::Unobserved(failure)
+        if failure.kind() == MessagingErrorKind::DeadlineElapsed)
+    );
 }
 
 #[tokio::test]
@@ -866,7 +941,10 @@ async fn exhausted_authoritative_lease_window_is_recoverable_not_invariant() {
         .await
         .expect_err("no provider-authoritative settlement window remains");
 
-        assert_eq!(error.kind(), MessagingErrorKind::DeadlineElapsed);
+        assert_eq!(
+            error.failures()[0].kind(),
+            MessagingErrorKind::DeadlineElapsed
+        );
         assert!(publisher.message_ids().is_empty());
     }
 }
@@ -908,19 +986,34 @@ impl OutboxRelayStore<Vec<u8>> for PendingStore {
         _binding: rss_transactional_messaging::fence::ExecutionBinding,
         limit: NonZeroUsize,
         _deadline: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-        if self.stage == Some(PendingRelayStage::Claim) {
-            self.started.fetch_add(1, Ordering::SeqCst);
-            return std::future::pending().await;
+    ) -> LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure> {
+        let result: Result<_, MessagingError> = async {
+            if self.stage == Some(PendingRelayStage::Claim) {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                return std::future::pending().await;
+            }
+            let mut claims = self.claims.lock().expect("claims");
+            let count = limit.get().min(claims.len());
+            OutboxClaimBatch::try_from_provider(
+                claims.drain(..count).collect(),
+                limit,
+                rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
+            )
+            .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
         }
-        let mut claims = self.claims.lock().expect("claims");
-        let count = limit.get().min(claims.len());
-        OutboxClaimBatch::try_from_provider(
-            claims.drain(..count).collect(),
-            limit,
-            rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
-        )
-        .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
+        .await;
+        match result {
+            Ok(value) => LocalTxAttempt::committed(value),
+            Err(error) => {
+                let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                let failure = OutboxFailure::new(error, vec![]);
+                if fenced {
+                    LocalTxAttempt::fenced(failure)
+                } else {
+                    LocalTxAttempt::not_started(failure)
+                }
+            }
+        }
     }
 
     async fn extend(
@@ -947,20 +1040,35 @@ impl OutboxRelayStore<Vec<u8>> for PendingStore {
         claim: Self::Claim,
         settlement: OutboxSettlement<Self::PublishReceipt>,
         _deadline: OperationDeadline,
-    ) -> Result<(), MessagingError> {
-        self.started.fetch_add(1, Ordering::SeqCst);
-        if self.stage == Some(PendingRelayStage::Settle) {
-            return std::future::pending().await;
+    ) -> LocalTxAttempt<(), OutboxFailure> {
+        let result: Result<_, MessagingError> = async {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if self.stage == Some(PendingRelayStage::Settle) {
+                return std::future::pending().await;
+            }
+            let disposition = settlement.disposition();
+            self.settlements
+                .lock()
+                .expect("settlements")
+                .push(disposition);
+            if disposition == OutboxDisposition::Retry {
+                self.claims.lock().expect("claims").push(claim);
+            }
+            Ok(())
         }
-        let disposition = settlement.disposition();
-        self.settlements
-            .lock()
-            .expect("settlements")
-            .push(disposition);
-        if disposition == OutboxDisposition::Retry {
-            self.claims.lock().expect("claims").push(claim);
+        .await;
+        match result {
+            Ok(value) => LocalTxAttempt::committed(value),
+            Err(error) => {
+                let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                let failure = OutboxFailure::new(error, vec![]);
+                if fenced {
+                    LocalTxAttempt::fenced(failure)
+                } else {
+                    LocalTxAttempt::not_started(failure)
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -1032,7 +1140,10 @@ async fn never_ready_relay_provider_stages_are_bounded_and_stop_downstream_work(
             .await
             .expect("relay task")
             .expect_err("deadline elapsed");
-        assert_eq!(error.kind(), MessagingErrorKind::DeadlineElapsed);
+        assert_eq!(
+            error.failures()[0].kind(),
+            MessagingErrorKind::DeadlineElapsed
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             usize::from(stage == PendingRelayStage::Settle)

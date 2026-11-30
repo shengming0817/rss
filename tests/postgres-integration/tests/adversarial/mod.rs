@@ -502,6 +502,7 @@ async fn projection_mismatch(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> a
                 deadline(),
             )
             .await
+            .into_result()
             .is_ok();
         sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published', tenant_id='f47ac10b-58cc-4372-a567-0e02b2c3d479'::uuid, message_id='outbox-roundtrip', domain='integration', partition_key=NULL, partition_seq=NULL, partition_head=false, lease_token=NULL, lease_until=NULL WHERE seq=$1").bind(seq).execute(owner).await?;
         assert!(
@@ -657,7 +658,11 @@ async fn tenant_isolation(
             deadline()
         )
     );
-    let claims: Vec<_> = one?.into_iter().chain(two?).collect();
+    let claims: Vec<_> = one
+        .into_result()?
+        .into_iter()
+        .chain(two.into_result()?)
+        .collect();
     assert_eq!(
         claims.len(),
         2,
@@ -670,7 +675,8 @@ async fn tenant_isolation(
     for claim in claims {
         store
             .settle(claim, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     Ok(())
 }

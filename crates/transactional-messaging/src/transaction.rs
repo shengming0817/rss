@@ -157,10 +157,12 @@ impl TxRetryFinalStatus {
 }
 
 /// Provider-reported attempt consumed through [`LocalTxAttempt::fold`] without losing uncertainty.
+#[derive(Debug)]
 pub struct LocalTxAttempt<T, E> {
     state: LocalTxAttemptState<T, E>,
 }
 
+#[derive(Debug)]
 enum LocalTxAttemptState<T, E> {
     Committed(T),
     NotStarted(E),
@@ -170,7 +172,108 @@ enum LocalTxAttemptState<T, E> {
     Fenced(E),
 }
 
+/// An unsuccessful attempt, retaining its canonical transaction outcome.
+/// Created only by consuming an attempt with `into_result`.
+#[derive(Debug)]
+pub struct LocalTxFailure<E>(LocalTxAttempt<std::convert::Infallible, E>);
+impl<E> LocalTxFailure<E> {
+    /// Inspect certainty without consuming the diagnostic evidence.
+    pub fn as_attempt(&self) -> LocalTxAttempt<&std::convert::Infallible, &E> {
+        self.0.as_ref()
+    }
+    /// Recover the original unsuccessful transaction outcome.
+    pub fn into_attempt(self) -> LocalTxAttempt<(), E> {
+        self.0.map(|never| match never {})
+    }
+    /// Borrow the cause independently of transaction certainty.
+    pub const fn error(&self) -> &E {
+        match &self.0.state {
+            LocalTxAttemptState::NotStarted(e)
+            | LocalTxAttemptState::RolledBack(e)
+            | LocalTxAttemptState::RollbackFailed(e)
+            | LocalTxAttemptState::CommitUnknown(e)
+            | LocalTxAttemptState::Fenced(e) => e,
+            LocalTxAttemptState::Committed(never) => match *never {},
+        }
+    }
+}
+impl<E: std::fmt::Display> std::fmt::Display for LocalTxFailure<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.as_attempt().fold(
+            |_| "committed",
+            |_| "not_started",
+            |_| "rolled_back",
+            |_| "rollback_failed",
+            |_| "commit_unknown",
+            |_| "fenced",
+        );
+        write!(f, "{status}: {}", self.error())
+    }
+}
+impl<E: std::error::Error + 'static> std::error::Error for LocalTxFailure<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error())
+    }
+}
+
 impl<T, E> LocalTxAttempt<T, E> {
+    /// Return an acknowledged value or a failure which still owns the exact transaction outcome.
+    /// Unlike projecting all failure branches to `E`, this is safe to use with `?`.
+    pub fn into_result(self) -> Result<T, LocalTxFailure<E>> {
+        self.fold(
+            Ok,
+            |e| Err(LocalTxFailure(LocalTxAttempt::not_started(e))),
+            |e| Err(LocalTxFailure(LocalTxAttempt::rolled_back(e))),
+            |e| Err(LocalTxFailure(LocalTxAttempt::rollback_failed(e))),
+            |e| Err(LocalTxFailure(LocalTxAttempt::commit_unknown(e))),
+            |e| Err(LocalTxFailure(LocalTxAttempt::fenced(e))),
+        )
+    }
+    /// Borrow the outcome without projecting away transaction certainty.
+    pub fn as_ref(&self) -> LocalTxAttempt<&T, &E> {
+        LocalTxAttempt {
+            state: match &self.state {
+                LocalTxAttemptState::Committed(value) => LocalTxAttemptState::Committed(value),
+                LocalTxAttemptState::NotStarted(error) => LocalTxAttemptState::NotStarted(error),
+                LocalTxAttemptState::RolledBack(error) => LocalTxAttemptState::RolledBack(error),
+                LocalTxAttemptState::RollbackFailed(error) => {
+                    LocalTxAttemptState::RollbackFailed(error)
+                }
+                LocalTxAttemptState::CommitUnknown(error) => {
+                    LocalTxAttemptState::CommitUnknown(error)
+                }
+                LocalTxAttemptState::Fenced(error) => LocalTxAttemptState::Fenced(error),
+            },
+        }
+    }
+    /// Transform only the acknowledged result.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> LocalTxAttempt<U, E> {
+        self.fold(
+            |value| LocalTxAttempt::committed(f(value)),
+            LocalTxAttempt::not_started,
+            LocalTxAttempt::rolled_back,
+            LocalTxAttempt::rollback_failed,
+            LocalTxAttempt::commit_unknown,
+            LocalTxAttempt::fenced,
+        )
+    }
+    /// Transform diagnostic evidence while retaining the original transaction outcome.
+    pub fn map_err<F>(self, f: impl FnOnce(E) -> F) -> LocalTxAttempt<T, F> {
+        LocalTxAttempt {
+            state: match self.state {
+                LocalTxAttemptState::Committed(value) => LocalTxAttemptState::Committed(value),
+                LocalTxAttemptState::NotStarted(error) => LocalTxAttemptState::NotStarted(f(error)),
+                LocalTxAttemptState::RolledBack(error) => LocalTxAttemptState::RolledBack(f(error)),
+                LocalTxAttemptState::RollbackFailed(error) => {
+                    LocalTxAttemptState::RollbackFailed(f(error))
+                }
+                LocalTxAttemptState::CommitUnknown(error) => {
+                    LocalTxAttemptState::CommitUnknown(f(error))
+                }
+                LocalTxAttemptState::Fenced(error) => LocalTxAttemptState::Fenced(f(error)),
+            },
+        }
+    }
     #[must_use]
     /// Record acknowledged commit and retain its provider result; this performs no commit itself.
     pub fn committed(value: T) -> Self {

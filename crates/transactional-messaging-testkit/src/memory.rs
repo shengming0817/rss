@@ -119,6 +119,11 @@ mod producer {
         PublishFailure, PublishFailureKind, PublishFailureReason, PublishFailureStage,
         PublishOutcome, Publisher,
     };
+    use rss_transactional_messaging::{
+        fence::ExecutionBinding,
+        outbox::{OutboxFailure, OutboxMessage},
+        transaction::LocalTxAttempt,
+    };
 
     use super::{Arc, Clock, Duration, FakeClock, Mutex};
     use rss_request_context::TenantId;
@@ -151,7 +156,7 @@ mod producer {
     }
 
     impl<P> OutboxEntry<P> {
-        fn owns(&self, claim: &(Arc<PendingMessage<P>>, u64)) -> bool {
+        fn owns(&self, claim: &(Arc<PendingMessage<P>>, u64, ExecutionBinding)) -> bool {
             identity(&self.message) == identity(&claim.0)
                 && matches!(self.state, OutboxEntryState::Claimed { attempt } if attempt == claim.1)
         }
@@ -309,7 +314,7 @@ mod producer {
         fn delivery_budget(&self) -> rss_transactional_messaging::policy::DeliveryBudget {
             self.budget
         }
-        type Claim = (Arc<PendingMessage<P>>, u64);
+        type Claim = (Arc<PendingMessage<P>>, u64, ExecutionBinding);
         type PublishReceipt = ();
 
         async fn claim_partition_heads(
@@ -317,65 +322,79 @@ mod producer {
             binding: rss_transactional_messaging::fence::ExecutionBinding,
             limit: NonZeroUsize,
             _deadline: OperationDeadline,
-        ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-            let mut state = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut claims = Vec::new();
-            let mut seen_partitions = Vec::<PartitionIdentity>::new();
-            // Preflight the whole possible batch so exhaustion cannot leave unreturned claims.
-            let maximum = u64::try_from(state.entries.len().min(limit.get()))
-                .map_err(|_| attempt_exhausted())?;
-            state
-                .next_attempt
-                .checked_add(maximum)
-                .ok_or_else(attempt_exhausted)?;
-            let OutboxState {
-                entries,
-                next_attempt,
-                ..
-            } = &mut *state;
-            let now = self.clock.now();
-            for entry in entries {
-                if entry.message.envelope().metadata().tenant_id() != binding.tenant() {
-                    continue;
-                }
-                let partition = entry.message.partition().cloned();
-                if partition
-                    .as_ref()
-                    .is_some_and(|partition| seen_partitions.iter().any(|seen| seen == partition))
-                {
-                    continue;
-                }
-                if let Some(partition) = partition {
-                    seen_partitions.push(partition);
-                }
-                if claims.len() >= limit.get() {
-                    continue;
-                }
-                let claimable = match entry.state {
-                    OutboxEntryState::Pending => true,
-                    OutboxEntryState::RetrySince(at) => {
-                        now.saturating_duration_since(at) >= Duration::from_secs(1)
+        ) -> LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure> {
+            let result: Result<_, MessagingError> = async {
+                let mut state = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut claims = Vec::new();
+                let mut seen_partitions = Vec::<PartitionIdentity>::new();
+                // Preflight the whole possible batch so exhaustion cannot leave unreturned claims.
+                let maximum = u64::try_from(state.entries.len().min(limit.get()))
+                    .map_err(|_| attempt_exhausted())?;
+                state
+                    .next_attempt
+                    .checked_add(maximum)
+                    .ok_or_else(attempt_exhausted)?;
+                let OutboxState {
+                    entries,
+                    next_attempt,
+                    ..
+                } = &mut *state;
+                let now = self.clock.now();
+                for entry in entries {
+                    if entry.message.envelope().metadata().tenant_id() != binding.tenant() {
+                        continue;
                     }
-                    OutboxEntryState::Claimed { .. } => false,
-                    OutboxEntryState::DeadLetter => false,
-                };
-                if claimable {
-                    *next_attempt += 1;
-                    entry.state = OutboxEntryState::Claimed {
-                        attempt: *next_attempt,
+                    let partition = entry.message.partition().cloned();
+                    if partition.as_ref().is_some_and(|partition| {
+                        seen_partitions.iter().any(|seen| seen == partition)
+                    }) {
+                        continue;
+                    }
+                    if let Some(partition) = partition {
+                        seen_partitions.push(partition);
+                    }
+                    if claims.len() >= limit.get() {
+                        continue;
+                    }
+                    let claimable = match entry.state {
+                        OutboxEntryState::Pending => true,
+                        OutboxEntryState::RetrySince(at) => {
+                            now.saturating_duration_since(at) >= Duration::from_secs(1)
+                        }
+                        OutboxEntryState::Claimed { .. } => false,
+                        OutboxEntryState::DeadLetter => false,
                     };
-                    claims.push((Arc::clone(&entry.message), *next_attempt));
+                    if claimable {
+                        *next_attempt += 1;
+                        entry.state = OutboxEntryState::Claimed {
+                            attempt: *next_attempt,
+                        };
+                        claims.push((Arc::clone(&entry.message), *next_attempt, binding));
+                    }
+                }
+                OutboxClaimBatch::try_from_provider(
+                    claims,
+                    limit,
+                    rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
+                )
+                .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
+            }
+            .await;
+            match result {
+                Ok(value) => LocalTxAttempt::committed(value),
+                Err(error) => {
+                    let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                    let failure = OutboxFailure::new(error, vec![]);
+                    if fenced {
+                        LocalTxAttempt::fenced(failure)
+                    } else {
+                        LocalTxAttempt::not_started(failure)
+                    }
                 }
             }
-            OutboxClaimBatch::try_from_provider(
-                claims,
-                limit,
-                rss_transactional_messaging::outbox::OutboxScanProgress::Complete,
-            )
-            .map_err(|error| MessagingError::new(MessagingErrorKind::Invariant, error))
         }
 
         async fn extend(
@@ -410,51 +429,65 @@ mod producer {
             claim: Self::Claim,
             settlement: OutboxSettlement<Self::PublishReceipt>,
             deadline: OperationDeadline,
-        ) -> Result<(), MessagingError> {
-            let mut state = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let position = state
-                .entries
-                .iter()
-                .position(|entry| identity(&entry.message) == identity(&claim.0));
-            let Some(position) = position else {
-                return Err(MessagingError::new(
-                    MessagingErrorKind::OwnershipLost,
-                    MemoryOutboxError,
-                ));
-            };
-            let owned = state.entries[position].owns(&claim);
-            if deadline.timeout().is_zero() {
-                if owned {
-                    state.entries[position].state = OutboxEntryState::Pending;
+        ) -> LocalTxAttempt<(), OutboxFailure> {
+            let message = OutboxMessage::new(claim.2, &claim.0);
+            let result: Result<_, MessagingError> = async {
+                let mut state = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let position = state
+                    .entries
+                    .iter()
+                    .position(|entry| identity(&entry.message) == identity(&claim.0));
+                let Some(position) = position else {
+                    return Err(MessagingError::new(
+                        MessagingErrorKind::OwnershipLost,
+                        MemoryOutboxError,
+                    ));
+                };
+                let owned = state.entries[position].owns(&claim);
+                if deadline.timeout().is_zero() {
+                    return Err(MessagingError::new(
+                        MessagingErrorKind::DeadlineElapsed,
+                        MemoryOutboxError,
+                    ));
                 }
-                return Err(MessagingError::new(
-                    MessagingErrorKind::DeadlineElapsed,
-                    MemoryOutboxError,
-                ));
+                if !owned {
+                    return Err(MessagingError::new(
+                        MessagingErrorKind::OwnershipLost,
+                        MemoryOutboxError,
+                    ));
+                }
+                let disposition = settlement.disposition();
+                state.settlements.push(disposition);
+                match settlement {
+                    OutboxSettlement::Published(()) => {
+                        state.entries.remove(position);
+                    }
+                    OutboxSettlement::Retry => {
+                        state.entries[position].state =
+                            OutboxEntryState::RetrySince(self.clock.now());
+                    }
+                    OutboxSettlement::DeadLetter => {
+                        state.entries[position].state = OutboxEntryState::DeadLetter;
+                    }
+                }
+                Ok(())
             }
-            if !owned {
-                return Err(MessagingError::new(
-                    MessagingErrorKind::OwnershipLost,
-                    MemoryOutboxError,
-                ));
-            }
-            let disposition = settlement.disposition();
-            state.settlements.push(disposition);
-            match settlement {
-                OutboxSettlement::Published(()) => {
-                    state.entries.remove(position);
-                }
-                OutboxSettlement::Retry => {
-                    state.entries[position].state = OutboxEntryState::RetrySince(self.clock.now());
-                }
-                OutboxSettlement::DeadLetter => {
-                    state.entries[position].state = OutboxEntryState::DeadLetter;
+            .await;
+            match result {
+                Ok(value) => LocalTxAttempt::committed(value),
+                Err(error) => {
+                    let fenced = error.kind() == MessagingErrorKind::OwnershipLost;
+                    let failure = OutboxFailure::new(error, vec![message]);
+                    if fenced {
+                        LocalTxAttempt::fenced(failure)
+                    } else {
+                        LocalTxAttempt::not_started(failure)
+                    }
                 }
             }
-            Ok(())
         }
     }
 

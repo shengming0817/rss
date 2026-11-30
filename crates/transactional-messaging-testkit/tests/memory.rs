@@ -192,7 +192,8 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
             NonZeroUsize::new(8).ok_or("limit")?,
             deadline(&clock)?,
         )
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         claims.len(),
         1,
@@ -208,7 +209,8 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
                 NonZeroUsize::new(8).ok_or("limit")?,
                 deadline(&clock)?
             )
-            .await?
+            .await
+            .into_result()?
             .is_empty(),
         "an in-flight partition head must block its successor across claim calls"
     );
@@ -220,18 +222,20 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
     let error = match store
         .settle(claim, OutboxSettlement::Published(()), deadline(&clock)?)
         .await
+        .into_result()
     {
         Ok(()) => return Err("stale claim must not settle".into()),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), MessagingErrorKind::OwnershipLost);
+    assert_eq!(error.error().kind(), MessagingErrorKind::OwnershipLost);
     let reclaimed = store
         .claim_partition_heads(
             crate::execution(crate::fixture_tenant(), 1),
             NonZeroUsize::new(8).ok_or("limit")?,
             deadline(&clock)?,
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or("fenced head must be reclaimable")?;
@@ -254,7 +258,8 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
             NonZeroUsize::MIN,
             deadline(&clock)?,
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or("expired claim")?;
@@ -269,18 +274,42 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
             expired_deadline(&clock)?,
         )
         .await
+        .into_result()
     {
         Ok(()) => return Err("expired claim must not settle".into()),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), MessagingErrorKind::DeadlineElapsed);
+    assert_eq!(error.error().kind(), MessagingErrorKind::DeadlineElapsed);
+    assert!(error.as_attempt().fold(
+        |_| false,
+        |_| true,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false
+    ));
+    assert_eq!(error.error().messages()[0].id.as_str(), "message-expired");
+    assert!(
+        store
+            .claim_partition_heads(
+                crate::execution(crate::fixture_tenant(), 1),
+                NonZeroUsize::MIN,
+                deadline(&clock)?
+            )
+            .await
+            .into_result()?
+            .is_empty(),
+        "a missed settlement deadline does not release its lease"
+    );
+    store.fence_claims();
     let reclaimed = store
         .claim_partition_heads(
             crate::execution(crate::fixture_tenant(), 1),
             NonZeroUsize::MIN,
             deadline(&clock)?,
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or("expired head must be reclaimable")?;
@@ -306,13 +335,15 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
             NonZeroUsize::MIN,
             deadline(&clock)?,
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or("dead-letter head")?;
     store
         .settle(head, OutboxSettlement::DeadLetter, deadline(&clock)?)
-        .await?;
+        .await
+        .into_result()?;
     assert!(
         store
             .claim_partition_heads(
@@ -320,7 +351,8 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
                 NonZeroUsize::MIN,
                 deadline(&clock)?
             )
-            .await?
+            .await
+            .into_result()?
             .is_empty(),
         "an unresolved dead-letter head must block its partition successor"
     );
@@ -332,7 +364,8 @@ async fn memory_outbox_uses_core_identity_and_fencing() -> TestResult {
                 NonZeroUsize::MIN,
                 deadline(&clock)?
             )
-            .await?
+            .await
+            .into_result()?
             .len(),
         1
     );
@@ -713,7 +746,8 @@ async fn outbox_same_message_id_is_independent_across_tenants() -> TestResult {
             NonZeroUsize::MIN,
             deadline(&clock)?,
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or("tenant A claim")?;
@@ -723,20 +757,23 @@ async fn outbox_same_message_id_is_independent_across_tenants() -> TestResult {
             NonZeroUsize::MIN,
             deadline(&clock)?,
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or("tenant B claim")?;
     store
         .settle(a, OutboxSettlement::Published(()), deadline(&clock)?)
-        .await?;
+        .await
+        .into_result()?;
     assert!(matches!(
         store.extend(&b, deadline(&clock)?).await?,
         OutboxLeaseStatus::Held { .. }
     ));
     store
         .settle(b, OutboxSettlement::Published(()), deadline(&clock)?)
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(store.pending_len(), 0);
     for tenant in tenants {
         assert_eq!(
@@ -769,14 +806,16 @@ async fn outbox_old_attempt_cannot_change_successor_or_terminal() -> TestResult 
                 limit,
                 deadline(&clock)?,
             )
-            .await?
+            .await
+            .into_result()?
             .into_iter()
             .next()
             .ok_or("old")?;
         if retry {
             store
                 .settle(old.clone(), OutboxSettlement::Retry, deadline(&clock)?)
-                .await?;
+                .await
+                .into_result()?;
             store.clock().advance(Duration::from_secs(1))?;
         } else {
             store.fence_claims();
@@ -787,7 +826,8 @@ async fn outbox_old_attempt_cannot_change_successor_or_terminal() -> TestResult 
                 limit,
                 deadline(&clock)?,
             )
-            .await?
+            .await
+            .into_result()?
             .into_iter()
             .next()
             .ok_or("successor")?;
@@ -800,8 +840,12 @@ async fn outbox_old_attempt_cannot_change_successor_or_terminal() -> TestResult 
         ] {
             let result = store
                 .settle(old.clone(), OutboxSettlement::Published(()), budget)
-                .await;
-            assert_eq!(result.err().map(|error| error.kind()), Some(expected));
+                .await
+                .into_result();
+            assert_eq!(
+                result.err().map(|error| error.error().kind()),
+                Some(expected)
+            );
             assert!(matches!(
                 store.extend(&current, deadline(&clock)?).await?,
                 OutboxLeaseStatus::Held { .. }
@@ -809,13 +853,15 @@ async fn outbox_old_attempt_cannot_change_successor_or_terminal() -> TestResult 
         }
         store
             .settle(current, OutboxSettlement::DeadLetter, deadline(&clock)?)
-            .await?;
+            .await
+            .into_result()?;
         assert_eq!(
             store
                 .settle(old, OutboxSettlement::Retry, deadline(&clock)?)
                 .await
+                .into_result()
                 .err()
-                .map(|error| error.kind()),
+                .map(|error| error.error().kind()),
             Some(MessagingErrorKind::OwnershipLost)
         );
         assert!(
@@ -825,7 +871,8 @@ async fn outbox_old_attempt_cannot_change_successor_or_terminal() -> TestResult 
                     limit,
                     deadline(&clock)?
                 )
-                .await?
+                .await
+                .into_result()?
                 .is_empty()
         );
         assert_eq!(

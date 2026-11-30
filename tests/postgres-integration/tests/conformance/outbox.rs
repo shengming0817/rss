@@ -85,7 +85,8 @@ impl Driver {
                     NonZeroUsize::MIN,
                     deadline(),
                 )
-                .await;
+                .await
+                .into_result();
             release.notify_one();
             (blocked, claims)
         };
@@ -119,12 +120,16 @@ impl Driver {
                     NonZeroUsize::MIN,
                     deadline()
                 )
-                .await?
+                .await
+                .into_result()
+                .map_err(port)?
                 .is_empty()
         );
         race.store()
             .settle(first, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()
+            .map_err(port)?;
         let second = race.claim(message("scope").metadata().tenant_id()).await?;
         assert!(
             PgOutboxStore::<()>::message(&second)
@@ -134,7 +139,9 @@ impl Driver {
         );
         race.store()
             .settle(second, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()
+            .map_err(port)?;
         Ok(())
     }
 
@@ -230,7 +237,9 @@ impl Driver {
     ) -> Result<PgOutboxClaim, MessagingError> {
         self.store()
             .claim_partition_heads(crate::execution(tenant, 1), NonZeroUsize::MIN, deadline())
-            .await?
+            .await
+            .into_result()
+            .map_err(port)?
             .into_iter()
             .next()
             .ok_or_else(|| port(std::io::Error::other("expected partition head")))
@@ -254,8 +263,9 @@ impl Driver {
             .store()
             .settle(claim, OutboxSettlement::DeadLetter, deadline())
             .await
+            .into_result()
             .expect_err("stale or expired settlement must fail");
-        assert_eq!(error.kind(), MessagingErrorKind::OwnershipLost);
+        assert_eq!(error.error().kind(), MessagingErrorKind::OwnershipLost);
         let after = snapshot().fetch_one(&self.h.owner).await.map_err(port)?;
         assert_eq!(
             before, after,
@@ -378,7 +388,11 @@ impl Driver {
         let envelope = PgOutboxStore::<()>::message(&claim).envelope();
         let tenant = envelope.metadata().tenant_id();
         let id = envelope.id().clone();
-        self.store().settle(claim, settlement, deadline()).await?;
+        self.store()
+            .settle(claim, settlement, deadline())
+            .await
+            .into_result()
+            .map_err(port)?;
         self.disposition(tenant, &id).await
     }
 }
@@ -480,7 +494,8 @@ impl OutboxDriver for Driver {
             .store()
             .settle(first, OutboxSettlement::DeadLetter, deadline())
             .await
-            .map_err(|e| e.kind());
+            .into_result()
+            .map_err(|e| e.error().kind());
         let successor_settlement = self
             .settle(second, OutboxSettlement::Published(()))
             .await
@@ -530,7 +545,9 @@ impl OutboxDriver for Driver {
                 NonZeroUsize::new(8).expect("limit"),
                 deadline(),
             )
-            .await?
+            .await
+            .into_result()
+            .map_err(port)?
             .into_iter()
             .collect();
         let count = claims.len();
@@ -546,7 +563,9 @@ impl OutboxDriver for Driver {
                 .await
                 .map_err(port)?
         );
-        self.settle(claim, OutboxSettlement::DeadLetter).await?;
+        self.settle(claim, OutboxSettlement::DeadLetter)
+            .await
+            .map_err(port)?;
         assert!(
             self.store()
                 .has_dead_letters(crate::execution(crate::fixture_tenant(), 1), deadline())
@@ -573,7 +592,9 @@ impl OutboxDriver for Driver {
                 NonZeroUsize::new(8).expect("limit"),
                 deadline(),
             )
-            .await?
+            .await
+            .into_result()
+            .map_err(port)?
             .into_iter()
             .count())
     }
@@ -608,7 +629,9 @@ impl OutboxDriver for Driver {
                 NonZeroUsize::MIN,
                 deadline(),
             )
-            .await?
+            .await
+            .into_result()
+            .map_err(port)?
             .into_iter()
             .next()
             .expect("claim");

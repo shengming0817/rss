@@ -341,7 +341,8 @@ async fn above_old_limit(f: &Fixture) -> anyhow::Result<()> {
             NonZeroUsize::try_from(70usize)?,
             deadline(),
         )
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         batch.len(),
         70,
@@ -350,7 +351,8 @@ async fn above_old_limit(f: &Fixture) -> anyhow::Result<()> {
     for claim in batch {
         outbox
             .settle(claim, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     Ok(())
 }

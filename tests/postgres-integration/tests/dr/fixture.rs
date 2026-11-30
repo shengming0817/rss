@@ -49,12 +49,14 @@ pub async fn publish_current(
     )?;
     let published = outbox
         .claim_partition_heads(crate::binding(1)?, std::num::NonZeroUsize::MIN, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("published seed"))?;
     outbox
         .settle(published, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     Ok(())
 }

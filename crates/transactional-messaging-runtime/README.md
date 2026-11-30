@@ -4,7 +4,7 @@ Provider-neutral execution algorithms and managed worker integration for
 `rss-transactional-messaging`.
 
 The producer side owns `relay_once(binding, ...)`, which claims one bounded batch, drains it,
-and returns the first error in claim order. Each publication starts with one fenced lease
+and returns every failed operation in `RelayFailures`. Each publication starts with one fenced lease
 extension that returns both remaining windows. The long-running worker refills free slots
 as individual claims finish settlement, polling active work even while a claim request is pending.
 `RelayConfig::new(claim_limit, max_in_flight, wait_policy)` bounds each request and the
@@ -28,6 +28,11 @@ lease expiry and fencing govern when the original message can be claimed again.
 Every relay store/publisher future passes through the core-owned absolute-deadline race. Publish
 timeout is conservatively ambiguous and is settled as a same-`MessageId` retry; claim, lease and
 settlement timeout stop downstream work without inventing durable state.
+Claim and settlement failures retain the provider's `LocalTxAttempt` certainty and bounded original
+message coordinates. Inspect every `RelayFailure` before selecting recovery: only transient
+`NotStarted` or acknowledged `RolledBack` failures permit the worker's ordinary retry.
+`CommitUnknown`, `RollbackFailed`, fencing and an unobserved provider result stop admission and
+drain active work; an outer timeout does not invent a provider transaction result.
 The store's `delivery_budget()` is the single lease/admission budget source; relay callers do not
 supply a second budget that could disagree with durable lease TTL.
 

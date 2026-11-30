@@ -7,8 +7,9 @@ use rss_request_context::{Clock, Deadline, ExecutionTimer, SharedExecutionTimer}
 use rss_transactional_messaging::fence::{Epoch, ExecutionBinding, StorageIdentity};
 use rss_transactional_messaging::{
     error::{MessagingError, MessagingErrorKind},
+    outbox::OutboxFailure,
     policy::{OperationDeadline, within},
-    transaction::{LocalTxAttempt, LocalTxDeadlineStage},
+    transaction::{LocalTxAttempt, LocalTxDeadlineStage, LocalTxFailure},
 };
 use sqlx::{
     Connection as _, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection,
@@ -60,6 +61,9 @@ impl PgStorageContractFailure {
 /// Safely redacted PostgreSQL failures. Transaction outcome is carried separately.
 #[derive(Debug, thiserror::Error)]
 pub enum PgError {
+    /// An Outbox operation failed; retains canonical transaction certainty and original evidence.
+    #[error(transparent)]
+    Outbox(Box<LocalTxFailure<OutboxFailure>>),
     /// Archive domain failure, independent of transaction settlement certainty.
     #[cfg(feature = "recovery")]
     #[error(transparent)]
@@ -118,6 +122,12 @@ pub enum PgError {
     },
 }
 
+impl From<LocalTxFailure<OutboxFailure>> for PgError {
+    fn from(failure: LocalTxFailure<OutboxFailure>) -> Self {
+        Self::Outbox(Box::new(failure))
+    }
+}
+
 impl PgError {
     pub(crate) fn probe(source: sqlx::Error) -> Self {
         match Self::from(source) {
@@ -133,6 +143,7 @@ impl PgError {
     pub const fn kind(&self) -> MessagingErrorKind {
         match self {
             Self::Operation { kind, .. } => *kind,
+            Self::Outbox(failure) => failure.error().kind(),
             Self::OutboxIntegrity
             | Self::IncompatibleStorageContract(_)
             | Self::StorageContractProbe(_) => MessagingErrorKind::Invariant,
@@ -803,59 +814,18 @@ impl PgRuntime {
     where
         F: for<'a> FnOnce(&'a mut PgConnection) -> BoxFuture<'a, Result<T, PgError>> + Send,
     {
-        self.validate_binding(binding)?;
-        let mut lease = stage(
-            &self.timer,
-            cutoff,
-            LocalTxDeadlineStage::Acquire,
-            self.acquire(),
+        settled(
+            self.transaction_until(
+                binding,
+                cutoff,
+                (),
+                true,
+                #[cfg(feature = "integration")]
+                None,
+                move |_, tx| operation(tx.connection),
+            )
+            .await,
         )
-        .await?;
-        let mut transaction = stage(
-            &self.timer,
-            cutoff,
-            LocalTxDeadlineStage::Begin,
-            lease.begin(),
-        )
-        .await?;
-        let result = within(&self.timer, cutoff, |_| async {
-            let millis = cutoff
-                .remaining(self.timer.now())
-                .unwrap_or_default()
-                .as_millis()
-                .max(1);
-            let millis = i32::try_from(millis).map_err(|_| PgError::InvalidOperationTimeout)?;
-            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                .bind(format!("{millis}ms"))
-                .execute(transaction.connection())
-                .await?;
-            crate::fence::setup(transaction.connection(), &binding, true).await?;
-            operation(transaction.connection()).await
-        })
-        .await
-        .unwrap_or_else(|error| Err(error.into()));
-        match result {
-            Ok(value) => {
-                stage(
-                    &self.timer,
-                    cutoff,
-                    LocalTxDeadlineStage::Commit,
-                    transaction.commit(),
-                )
-                .await?;
-                Ok(value)
-            }
-            Err(error) => {
-                stage(
-                    &self.timer,
-                    cutoff,
-                    LocalTxDeadlineStage::Rollback,
-                    transaction.rollback(),
-                )
-                .await?;
-                Err(error)
-            }
-        }
     }
 }
 

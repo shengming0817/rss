@@ -44,20 +44,23 @@ pub async fn check(
     let limit = std::num::NonZeroUsize::new(2).ok_or_else(|| anyhow::anyhow!("limit"))?;
     let batch = outbox
         .claim_partition_heads(crate::binding(1)?, limit, deadline())
-        .await?;
+        .await
+        .into_result()?;
     let claims = batch.into_iter().collect::<Vec<_>>();
     assert_eq!(claims.len(), 1);
     assert!(
         outbox
             .claim_partition_heads(crate::execution(other, 1), limit, deadline())
             .await
+            .into_result()
             .is_err(),
         "explicitly selected malformed tenant fails independently"
     );
     for claim in claims {
         outbox
             .settle(claim, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     sqlx::query("DELETE FROM rss_transactional_messaging.outbox WHERE message_id='partial-claim' AND tenant_id=$1::uuid").bind(tenant().to_string()).execute(owner).await?;
     let mut tx = owner.begin().await?;

@@ -29,6 +29,7 @@ pub(super) async fn run(
     ] {
         scenario(&runtime, &store, raw, owner, mode).await?;
     }
+    claim_outcomes(runtime.clone(), raw, owner).await?;
     sqlx::raw_sql("DROP TRIGGER observe_confirmed ON rss_transactional_messaging.outbox; DROP FUNCTION public.observe_confirmed(); DROP SEQUENCE public.settle_seen").execute(owner).await?;
     Ok(())
 }
@@ -56,7 +57,8 @@ async fn claimed(
     seed.commit().await?;
     let claim = store
         .claim_partition_heads(crate::execution(tenant, 1), NonZeroUsize::MIN, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .expect("fresh claim");
@@ -111,6 +113,7 @@ async fn scenario(
     } else {
         deadline()
     };
+    let recovery = store.settlement_recovery(&claim, OutboxDisposition::Published)?;
     let operation = store.settle(claim, OutboxSettlement::Published(()), budget);
     let result = match mode {
         Mode::Release | Mode::Expiry => {
@@ -133,7 +136,31 @@ async fn scenario(
             result
         }
     };
-    assert_result(owner, &name, mode, result.err().map(|e| e.kind())).await
+    let (certainty, kind) = result.fold(
+        |()| ("committed", None),
+        |e| ("not_started", Some(e.kind())),
+        |e| ("rolled_back", Some(e.kind())),
+        |e| ("rollback_failed", Some(e.kind())),
+        |e| ("commit_unknown", Some(e.kind())),
+        |e| ("fenced", Some(e.kind())),
+    );
+    let expected = match mode {
+        Mode::Release => "committed",
+        Mode::Expiry => "fenced",
+        Mode::UnknownCommit => "commit_unknown",
+        Mode::RollbackFailed => "rollback_failed",
+        Mode::OtherLock | Mode::Deadline => "rolled_back",
+    };
+    assert_eq!(certainty, expected);
+    let recovered = store
+        .resolve_settlement(&recovery, deadline())
+        .await
+        .into_result()?;
+    assert_eq!(
+        recovered,
+        matches!(mode, Mode::Release | Mode::UnknownCommit).then_some(OutboxDisposition::Published)
+    );
+    assert_result(owner, &name, mode, kind).await
 }
 
 async fn assert_result(
@@ -178,5 +205,76 @@ async fn assert_result(
     }
     // Isolate the next scenario from this deliberately expired retained claim.
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='resolved',lease_token=NULL,lease_until=NULL WHERE message_id=$1 AND status='publishing'").bind(name).execute(owner).await?;
+    Ok(())
+}
+
+async fn claim_outcomes(
+    runtime: Arc<PgRuntime>,
+    raw: &PgPool,
+    owner: &PgPool,
+) -> anyhow::Result<()> {
+    let store = PgOutboxStore::<()>::new(
+        runtime.clone(),
+        MessagingDomain::parse("claim-outcomes")?,
+        outbox_budget(Duration::from_secs(30)),
+    )?;
+    sqlx::raw_sql("CREATE FUNCTION public.reject_claim_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.message_id='claim-rollback' THEN RAISE EXCEPTION 'fixture rejection' USING ERRCODE='23514'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_claim_fixture BEFORE UPDATE OF status ON rss_transactional_messaging.outbox FOR EACH ROW WHEN (OLD.domain='claim-outcomes' AND NEW.status='publishing') EXECUTE FUNCTION public.reject_claim_fixture()")
+        .execute(owner).await?;
+    for (id, fault, expected) in [
+        (
+            "claim-unknown",
+            PgTransactionFault::CommitUnknownAfterAck,
+            "commit_unknown",
+        ),
+        (
+            "claim-rollback",
+            PgTransactionFault::RollbackFailedAfterAck,
+            "rollback_failed",
+        ),
+    ] {
+        let message = ordered(id, "claim-outcomes", id);
+        let execution = crate::execution(message.metadata().tenant_id(), 1);
+        let fingerprint = rss_transactional_messaging::message::MessageFingerprint::of(&message);
+        let mut seed = sql_tx(raw, execution.tenant()).await?;
+        sql_prepare(&mut seed, serde_json::json!([["claim-outcomes", id]])).await?;
+        sql_append(&mut seed, &message).await?;
+        seed.commit().await?;
+        runtime.inject_next_transaction_fault(fault);
+        let result = store
+            .claim_partition_heads(execution, NonZeroUsize::MIN, deadline())
+            .await;
+        let (certainty, failure) = result.fold(
+            |_| panic!("uncertain claim exported execution authority"),
+            |e| ("not_started", e),
+            |e| ("rolled_back", e),
+            |e| ("rollback_failed", e),
+            |e| ("commit_unknown", e),
+            |e| ("fenced", e),
+        );
+        assert_eq!(certainty, expected);
+        if id == "claim-unknown" {
+            assert_eq!(failure.messages().len(), 1);
+            let original = &failure.messages()[0];
+            assert_eq!(original.binding, execution);
+            assert_eq!(original.id.as_str(), id);
+            assert_eq!(original.fingerprint, fingerprint);
+        }
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM rss_transactional_messaging.outbox WHERE message_id=$1",
+        )
+        .bind(id)
+        .fetch_one(owner)
+        .await?;
+        assert_eq!(
+            status,
+            if id == "claim-unknown" {
+                "publishing"
+            } else {
+                "pending"
+            }
+        );
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='resolved',lease_token=NULL,lease_until=NULL WHERE message_id=$1").bind(id).execute(owner).await?;
+    }
+    sqlx::raw_sql("DROP TRIGGER reject_claim_fixture ON rss_transactional_messaging.outbox; DROP FUNCTION public.reject_claim_fixture()").execute(owner).await?;
     Ok(())
 }

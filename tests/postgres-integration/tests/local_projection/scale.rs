@@ -219,7 +219,8 @@ async fn drain(f: &Fixture, limit: usize, expected: usize) -> anyhow::Result<()>
                 NonZeroUsize::try_from(limit)?,
                 deadline(),
             )
-            .await?;
+            .await
+            .into_result()?;
         claims.push((timer.now() - at).as_micros());
         if batch.is_empty() {
             if wake.due_now() {
@@ -245,7 +246,8 @@ async fn drain(f: &Fixture, limit: usize, expected: usize) -> anyhow::Result<()>
             )?;
             store
                 .settle(claim, OutboxSettlement::Published(()), deadline())
-                .await?;
+                .await
+                .into_result()?;
         }
     }
     assert_eq!(progress.seen.len(), expected);

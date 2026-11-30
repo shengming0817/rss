@@ -96,7 +96,8 @@ pub(crate) async fn full_outbox_states(f: &Fixture) -> anyhow::Result<()> {
             std::num::NonZeroUsize::MIN.saturating_add(1),
             budget()?,
         )
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(claims.len(), 2);
     for claim in claims {
         let id = PgOutboxStore::<()>::message(&claim)
@@ -107,14 +108,16 @@ pub(crate) async fn full_outbox_states(f: &Fixture) -> anyhow::Result<()> {
         if id == "dispatch.terminal-dlq" {
             f.outbox
                 .settle(claim, OutboxSettlement::DeadLetter, budget()?)
-                .await?;
+                .await
+                .into_result()?;
             unconfirmed(f, s, "terminal-dlq").await?;
         } else {
             assert_eq!(id, "dispatch.held-publication");
             unconfirmed(f, s, "held-publication").await?;
             f.outbox
                 .settle(claim, OutboxSettlement::Retry, budget()?)
-                .await?;
+                .await
+                .into_result()?;
         }
     }
     Ok(())
@@ -306,11 +309,13 @@ async fn domain_recovery(f: &Fixture, s: Scope, c: Coordinate) -> anyhow::Result
             std::num::NonZeroUsize::MIN,
             budget()?,
         )
-        .await?;
+        .await
+        .into_result()?;
     for claim in claims {
         alternate
             .settle(claim, OutboxSettlement::Published(()), budget()?)
-            .await?;
+            .await
+            .into_result()?;
     }
     let _page = f.recover(s).await?;
     assert_eq!(

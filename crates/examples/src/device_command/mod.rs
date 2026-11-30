@@ -184,12 +184,14 @@ async fn scenario(
     // A bounded fixture publisher records broker acceptance; this is not proof of device execution.
     let claims = outbox
         .claim_partition_heads(binding, std::num::NonZeroUsize::MIN, budget()?)
-        .await?;
+        .await
+        .into_result()?;
     anyhow::ensure!(claims.len() == 1, "atomic command/outbox append missing");
     for claim in claims {
         outbox
             .settle(claim, OutboxSettlement::Published(()), budget()?)
-            .await?;
+            .await
+            .into_result()?;
     }
     recover_candidates(runtime, binding, store.clone(), s).await?;
     let received = report(

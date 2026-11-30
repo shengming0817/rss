@@ -121,11 +121,7 @@ impl<T: ExecutionTimer> ExecutionTimer for BorrowedTimer<'_, T> {
 }
 
 /// Await a task with a test deadline; never detach timed-out work.
-pub async fn join_worker(
-    mut task: tokio::task::JoinHandle<
-        Result<(), rss_transactional_messaging::error::MessagingError>,
-    >,
-) -> Result<(), rss_transactional_messaging::error::MessagingError> {
+pub async fn join_worker<E>(mut task: tokio::task::JoinHandle<Result<(), E>>) -> Result<(), E> {
     let result = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
     if result.is_err() {
         task.abort();

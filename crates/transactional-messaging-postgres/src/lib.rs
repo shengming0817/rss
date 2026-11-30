@@ -30,7 +30,10 @@ pub use consumer::{
 };
 pub use inbox::{PgClaimPermit, PgInboxClaim, PgInboxStore};
 pub use install::grant_consumer;
-pub use outbox::{OutboxWakeup, PgOutboxClaim, PgOutboxScanBudget, PgOutboxStore, PgOutboxWriter};
+pub use outbox::{
+    OutboxWakeup, PgOutboxClaim, PgOutboxRecovery, PgOutboxScanBudget, PgOutboxStore,
+    PgOutboxWriter,
+};
 #[cfg(feature = "integration")]
 pub use transaction::PgTransactionFault;
 pub use transaction::{PgError, PgRuntime, PgStorageContractFailure, PgTransaction};

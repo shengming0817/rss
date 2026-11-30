@@ -479,6 +479,15 @@ same-ID deadline is never extended; product policy decides whether later new-ID 
 
 ## Outbox writer and relay capabilities
 
+Claim and settlement return the core `LocalTxAttempt`, including distinct `CommitUnknown` and
+`RollbackFailed` outcomes. These never export usable claims or enter ordinary retry. Only
+acknowledged rollback of allocator contention retries under the original settlement deadline.
+Before consuming a claim, capture `settlement_recovery(&claim, disposition)`. Its read-only handle
+retains the original tenant, storage epoch, message fingerprint and DR member. `resolve_settlement`
+confirms only that exact terminal disposition; missing or changed rows are not success, and the
+handle cannot renew or settle a message. Products still verify their own business receipts.
+
+
 Import `outbox::OutboxWriter` for append and
 `outbox::OutboxRelayStore` for delivery. The ports have no inheritance relationship; `Transaction`
 belongs only to the writer, and `Claim`, `PublishReceipt` and `DeliveryBudget` only to the relay port.

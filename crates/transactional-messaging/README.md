@@ -53,6 +53,9 @@ assert_eq!(status, "commit unknown");
 `outbox::OutboxRelayStore<P>` owns claiming, lease checks/renewal and fenced settlement and has no
 transaction or append requirement. Both are enabled by the existing `producer` feature.
 
-This replaces the mixed `OutboxStore` trait without aliases or shims. Import the port actually used;
-combined providers implement both independently. Runtime relays consume only `OutboxRelayStore`.
+Combined providers implement both independently. Runtime relays consume only `OutboxRelayStore`.
+`claim_partition_heads` and `settle` return `LocalTxAttempt<_, OutboxFailure>`; usable claims are
+available only after acknowledged commit. `OutboxFailure` retains the cause and bounded original
+message coordinates without lease authority. `LocalTxAttempt::into_result` supports `?` through
+`LocalTxFailure`, which retains the canonical outcome; inspect that outcome before choosing recovery.
 This is a Rust API replacement, not a change to persisted message identity or delivery semantics.

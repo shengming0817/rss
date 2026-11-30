@@ -635,6 +635,7 @@ async fn outbox_scenarios(
             deadline(),
         )
         .await
+        .into_result()
         .context("outbox claim")?;
     let claim = batch
         .into_iter()
@@ -643,6 +644,7 @@ async fn outbox_scenarios(
     outbox
         .settle(claim, OutboxSettlement::DeadLetter, deadline())
         .await
+        .into_result()
         .context("outbox settlement")?;
     let entry = page(
         &store,
@@ -695,6 +697,7 @@ async fn outbox_scenarios(
             deadline(),
         )
         .await
+        .into_result()
         .context("outbox claim")?;
     let claim = batch
         .into_iter()
@@ -703,6 +706,7 @@ async fn outbox_scenarios(
     outbox
         .settle(claim, OutboxSettlement::DeadLetter, deadline())
         .await
+        .into_result()
         .context("outbox settlement")?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second' WHERE message_id='head'").execute(owner).await?;
     let entry = page(&store, Query::inspect(tenant(), entry.target))
@@ -732,6 +736,7 @@ async fn outbox_scenarios(
                 deadline()
             )
             .await
+            .into_result()
             .context("outbox claim")?
             .is_empty()
     );
@@ -782,6 +787,7 @@ async fn outbox_scenarios(
                 deadline()
             )
             .await
+            .into_result()
             .context("outbox claim")?
             .len(),
         1
@@ -836,12 +842,14 @@ async fn corrupt_outbox(
             std::num::NonZeroUsize::try_from(2usize)?,
             deadline(),
         )
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(claims.len(), 1);
     for claim in claims {
         outbox
             .settle(claim, OutboxSettlement::DeadLetter, deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     inspect_corrupt_outbox(operator, owner, domain).await
 }
@@ -1690,7 +1698,8 @@ async fn replay_partition_race(
                 std::num::NonZeroUsize::MIN,
                 deadline(),
             )
-            .await?
+            .await
+            .into_result()?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("replay ordered head"))?;
@@ -1705,12 +1714,14 @@ async fn replay_partition_race(
                     std::num::NonZeroUsize::MIN,
                     deadline()
                 )
-                .await?
+                .await
+                .into_result()?
                 .is_empty()
         );
         outbox
             .settle(head, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     Ok(())
 }

@@ -261,7 +261,8 @@ async fn pg_scenario() -> anyhow::Result<()> {
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("claim"))?;
@@ -279,6 +280,7 @@ async fn pg_scenario() -> anyhow::Result<()> {
         writer
             .settle(claim, outcome.into_settlement(), deadline())
             .await
+            .into_result()
             .is_err()
     );
     relay_once(
@@ -366,13 +368,15 @@ async fn expiry_and_redrive(
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("expiry claim"))?;
     store
         .settle(claim, OutboxSettlement::Retry, deadline())
-        .await?;
+        .await
+        .into_result()?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second',retry_after=clock_timestamp()-interval '1 second' WHERE message_id='expired'").execute(&database.owner).await?;
     let before = receiver
         .connections
@@ -400,7 +404,8 @@ async fn expiry_and_redrive(
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("redrive claim"))?;
@@ -408,7 +413,8 @@ async fn expiry_and_redrive(
         MessageFingerprint::of(PgOutboxStore::<WebhookPublishReceipt>::message(&claim).envelope());
     store
         .settle(claim, OutboxSettlement::DeadLetter, deadline())
-        .await?;
+        .await
+        .into_result()?;
     let original:String=sqlx::query_scalar("SELECT automatic_retry_deadline::text FROM rss_transactional_messaging.outbox WHERE message_id='redrive'").fetch_one(&database.owner).await?;
     sqlx::raw_sql("CREATE ROLE webhook_operator LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; GRANT webhook_runtime TO webhook_operator; GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO webhook_operator; GRANT UPDATE(recovery_version) ON rss_transactional_messaging.consumer_dead_letter TO webhook_operator; GRANT SELECT,INSERT ON rss_transactional_messaging.recovery_operations TO webhook_operator; GRANT UPDATE(status,recovery_version,lease_token,lease_until,retry_after) ON rss_transactional_messaging.outbox TO webhook_operator; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution() TO webhook_operator;").execute(&database.owner).await?;
     let params = database._fixture.params();
@@ -475,7 +481,8 @@ async fn expiry_and_redrive(
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("redriven claim"))?;
@@ -484,7 +491,8 @@ async fn expiry_and_redrive(
     let outcome = receiver.publisher()?.publish(envelope, deadline()).await;
     store
         .settle(claim, outcome.into_settlement(), deadline())
-        .await?;
+        .await
+        .into_result()?;
     receiver
         .received()
         .await?

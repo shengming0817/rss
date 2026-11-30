@@ -262,7 +262,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         let claims = self
             .outbox
             .claim_heads(binding, capacity, remaining(self, cutoff))
-            .await?;
+            .await
+            .into_result()?;
         permits.truncate(claims.len());
         let progress = claims.scan_progress();
         let pending = FuturesUnordered::new();
@@ -332,7 +333,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                         remaining(self, cutoff),
                     )
                     .await
-                    .map_err(pg)?;
+                    .into_result()
+                    .map_err(PgError::from)?;
                 return Ok(PgProjectionOutcome::Rejected(reason));
             }
         };
@@ -357,7 +359,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 self.outbox
                     .settle(source, OutboxSettlement::Retry, remaining(self, cutoff))
                     .await
-                    .map_err(pg)?;
+                    .into_result()
+                    .map_err(PgError::from)?;
                 return Ok(PgProjectionOutcome::InProgress);
             }
             IdempotencyDisposition::Terminal(receipt) => {
@@ -399,7 +402,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         )
         .await;
         self.release_after_rollback(outcome.status(), claim, source, cutoff)
-            .await;
+            .await?;
         Ok(PgProjectionOutcome::Attempt(Box::new(
             PgProjectionAttempt { outcome, recovery },
         )))
@@ -437,7 +440,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 remaining(self, cutoff),
             )
             .await
-            .map_err(pg)?;
+            .into_result()
+            .map_err(PgError::from)?;
         Ok(PgProjectionOutcome::DeliveryExpired)
     }
 
@@ -447,7 +451,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         claim: crate::PgInboxClaim,
         source: PgOutboxClaim,
         cutoff: Deadline,
-    ) {
+    ) -> Result<(), PgError> {
         use rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus as Status;
         // The canonical status is inspected only for safe cleanup, never substituted for the
         // original outcome. All three categories here prove not-started or acknowledged rollback.
@@ -456,19 +460,21 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             Status::HandlerTransient | Status::RejectedPermanent | Status::InfrastructureTransient
         );
         if !retry {
-            return;
+            return Ok(());
         }
         // Confirmed rollback permits retry; expired authority is left to durable recovery.
         log_cleanup(
-            self.inbox.release(claim, remaining(self, cutoff)).await,
+            self.inbox
+                .release(claim, remaining(self, cutoff))
+                .await
+                .map_err(pg),
             "projection_inbox_release",
         );
-        log_cleanup(
-            self.outbox
-                .settle(source, OutboxSettlement::Retry, remaining(self, cutoff))
-                .await,
-            "projection_outbox_release",
-        );
+        self.outbox
+            .settle(source, OutboxSettlement::Retry, remaining(self, cutoff))
+            .await
+            .into_result()
+            .map_err(PgError::from)
     }
 
     async fn finish_existing(
@@ -561,25 +567,13 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
 fn pg(error: MessagingError) -> PgError {
     PgError::classified(error.kind(), error)
 }
-fn log_cleanup(result: Result<(), MessagingError>, phase: &'static str) {
-    if let Err(error) = ignore_lost(result) {
+fn log_cleanup(result: Result<(), PgError>, phase: &'static str) {
+    if let Err(error) = result {
         tracing::warn!(
             phase,
             kind = error.kind().as_label(),
             "projection cleanup failed; canonical outcome retained"
         );
-    }
-}
-fn ignore_lost(result: Result<(), MessagingError>) -> Result<(), PgError> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(error)
-            if error.kind()
-                == rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(pg(error)),
     }
 }
 fn remaining<H, K>(owner: &PgLocalProjection<H, K>, cutoff: Deadline) -> OperationDeadline {
