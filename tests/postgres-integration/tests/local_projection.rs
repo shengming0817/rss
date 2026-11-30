@@ -901,26 +901,7 @@ async fn unknown_commit(f: &Fixture) -> anyhow::Result<()> {
         f.state("atomic-unknown").await?,
         (1, 1, Some("succeeded".into()), "published".into())
     );
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 day' WHERE message_id='atomic-unknown'").execute(&f.owner).await?;
-    sqlx::query("SELECT * FROM rss_transactional_messaging.reclaim_published_bodies((extract(epoch FROM clock_timestamp())*1000000)::bigint,0,1024,1048576)").execute(&f.owner).await?;
-    let cold:bool=sqlx::query_scalar("SELECT payload IS NULL FROM rss_transactional_messaging.outbox WHERE message_id='atomic-unknown'").fetch_one(&f.owner).await?;
-    assert!(cold);
-    let original = rss_transactional_messaging::outbox::OutboxMessage::new(
-        crate::execution(tenant(), 1),
-        &PendingMessage::new(message("atomic-unknown", "orders")?),
-    );
-    assert_eq!(
-        p.resolve_message(&original, deadline())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("body retention lost the goal receipt"))?
-            .disposition(),
-        TerminalDisposition::Succeeded
-    );
-    let receipt = p
-        .resolve(&pending, deadline())
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("committed fact missing"))?;
-    assert_eq!(receipt.disposition(), TerminalDisposition::Succeeded);
+    reclaimed_receipts(f, &p, &pending).await?;
     assert!(
         collect_batch(p.project_batch(
             crate::execution(crate::fixture_tenant(), 1),
@@ -934,6 +915,33 @@ async fn unknown_commit(f: &Fixture) -> anyhow::Result<()> {
     );
     Ok(())
 }
+async fn reclaimed_receipts(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    pending: &PgProjectionRecovery,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 day' WHERE message_id='atomic-unknown'").execute(&f.owner).await?;
+    sqlx::query("SELECT * FROM rss_transactional_messaging.reclaim_published_bodies((extract(epoch FROM clock_timestamp())*1000000)::bigint,0,1024,1048576)").execute(&f.owner).await?;
+    let cold:bool=sqlx::query_scalar("SELECT payload IS NULL FROM rss_transactional_messaging.outbox WHERE message_id='atomic-unknown'").fetch_one(&f.owner).await?;
+    assert!(cold);
+    let original = rss_transactional_messaging::outbox::OutboxMessage::new(
+        crate::execution(tenant(), 1),
+        &PendingMessage::new(message("atomic-unknown", "orders")?),
+    );
+    assert_eq!(
+        p.resolve_message(&original, deadline())
+            .await?
+            .map(|receipt| receipt.disposition()),
+        Some(TerminalDisposition::Succeeded)
+    );
+    let receipt = p
+        .resolve(pending, deadline())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("committed fact missing"))?;
+    assert_eq!(receipt.disposition(), TerminalDisposition::Succeeded);
+    Ok(())
+}
+
 #[allow(
     clippy::cognitive_complexity,
     reason = "Keep each sequential provider fault, its durable assertions and cleanup in one scenario."
@@ -1275,7 +1283,7 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
         p.resolve_message(&goal, deadline()).await?.is_none(),
         "historical ordinary receipt cannot confirm an unacknowledged DR claim"
     );
-    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=clock_timestamp(),retry_after=clock_timestamp() WHERE message_id='atomic-success' AND status='publishing'")
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=retry_after WHERE message_id='atomic-success' AND status='publishing'")
         .execute(&f.owner).await?;
     p.inject_next_projection_fault(PgTransactionFault::CommitPending, std::future::ready(()))?;
     let pending = uncertain_projection(only(

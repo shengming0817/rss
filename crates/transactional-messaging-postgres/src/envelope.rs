@@ -68,7 +68,6 @@ impl Envelope {
     }
     fn with_payload(self, payload: Vec<u8>) -> Result<MessageEnvelope<Vec<u8>>, PgError> {
         let value = self;
-        let invalid = |_| PgError::invariant();
         let contract = value.contract_identity()?;
         let required = AuthoredMessageMetadata::new(
             TenantId::parse(&value.tenant).map_err(|_| PgError::invariant())?,
