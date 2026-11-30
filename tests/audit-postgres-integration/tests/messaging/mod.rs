@@ -8,6 +8,7 @@ use rss_transactional_messaging::{
 };
 use rss_transactional_messaging_postgres::*;
 mod local;
+mod scoped;
 
 fn execution() -> anyhow::Result<ExecutionBinding> {
     Ok(ExecutionBinding::new(
@@ -233,6 +234,7 @@ pub(super) async fn run(
     }
     Box::pin(local::run(ledger, admin, fixture, control, &runtime)).await?;
     fenced(ledger, admin, &runtime, control).await?;
+    Box::pin(scoped::run(admin, fixture, plain, ledger, control)).await?;
     runtime.close().await;
     Ok(())
 }
@@ -395,6 +397,27 @@ async fn install(admin: &PgPool) -> anyhow::Result<()> {
 
 async fn connect(fixture: &testkit::PgTlsFixture, role: &str) -> anyhow::Result<Arc<PgRuntime>> {
     connect_with(fixture, role, TestClock).await
+}
+async fn consumer_runtime(
+    fixture: &testkit::PgTlsFixture,
+    role: &str,
+) -> anyhow::Result<Arc<PgRuntime>> {
+    let p = fixture.params();
+    Ok(Arc::new(
+        PgRuntime::connect_consumer(
+            PgConfig::new(
+                &p.host,
+                p.port,
+                &p.database,
+                role,
+                PgPassword::new("fixture-password"),
+                PgPrivateCa::from_pem(fixture.ca_pem().as_bytes().to_vec())?,
+            ),
+            TestClock,
+            StorageIdentity::new([1; 16], [2; 16])?,
+        )
+        .await?,
+    ))
 }
 async fn connect_with(
     fixture: &testkit::PgTlsFixture,
