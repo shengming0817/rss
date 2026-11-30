@@ -34,6 +34,7 @@ async fn identity_postgres() -> anyhow::Result<()> {
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::roles::roles(&f).await?;
+    cases::roles::quoted_personnel_reader(&f).await?;
     cases::roles::check_delegation(&f).await?;
     cases::roles::capacity_definer(&f).await?;
     cases::sessions::rotation(&f).await?;

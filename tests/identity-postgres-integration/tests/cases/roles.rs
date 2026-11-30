@@ -57,6 +57,42 @@ pub async fn roles(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub async fn quoted_personnel_reader(f: &Fixture) -> anyhow::Result<()> {
+    use rss_identity_postgres::{
+        AuthorityError, StorageMismatch, grant_personnel_fact_read, verify_personnel_fact_read,
+    };
+    use sqlx::Connection;
+
+    let role = "Personnel Reader";
+    let mut owner = f.owner.acquire().await?;
+    sqlx::query(r#"CREATE ROLE "Personnel Reader" LOGIN PASSWORD 'fixture-only'"#)
+        .execute(&mut *owner)
+        .await?;
+    grant_personnel_fact_read(&mut owner, role).await?;
+    let options = f
+        .owner
+        .connect_options()
+        .as_ref()
+        .clone()
+        .username(role)
+        .password("fixture-only");
+    let mut reader = sqlx::PgConnection::connect_with(&options).await?;
+    verify_personnel_fact_read(&mut reader).await?;
+
+    let mut tx = owner.begin().await?;
+    sqlx::query(r#"SET LOCAL SESSION AUTHORIZATION "Personnel Reader""#)
+        .execute(&mut *tx)
+        .await?;
+    assert!(matches!(
+        verify_personnel_fact_read(&mut tx).await,
+        Err(AuthorityError::StorageIncompatible(
+            StorageMismatch::Privileges
+        ))
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
 pub async fn check_delegation(f: &Fixture) -> anyhow::Result<()> {
     let mut shared = f.owner.begin().await?;
     sqlx::raw_sql("GRANT MAINTAIN ON rss_audit.records TO identity_maintenance; SET LOCAL ROLE identity_maintenance")
