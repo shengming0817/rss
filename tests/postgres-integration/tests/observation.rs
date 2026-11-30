@@ -360,7 +360,9 @@ async fn role_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
             .await?,
         0
     );
-    missing_tenant(pool).await?;
+    for binding in ["", "00000000-0000-0000-0000-000000000002"] {
+        reject_tenant_binding(pool, binding).await?;
+    }
     sqlx::query("ALTER TABLE rss_observation.batches NO FORCE ROW LEVEL SECURITY")
         .execute(admin)
         .await?;
@@ -370,7 +372,7 @@ async fn role_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
         .await?;
     schema_checks(admin, pool).await
 }
-async fn missing_tenant(pool: &PgPool) -> anyhow::Result<()> {
+async fn reject_tenant_binding(pool: &PgPool, binding: &str) -> anyhow::Result<()> {
     let request_scope = scope(TENANT, "registration", "source", "epoch")?.encode()?;
     for query in [
         "SELECT rss_observation.activate($1,NULL,'{}','{}')",
@@ -378,8 +380,8 @@ async fn missing_tenant(pool: &PgPool) -> anyhow::Result<()> {
         "SELECT rss_observation.commit_batch($1,'id',1,NULL,NULL,1,'{}','{}',1,false)",
     ] {
         let mut tx = pool.begin().await?;
-        // A missing tenant binding must fail before the function locks or mutates any row.
-        sqlx::query("SET LOCAL rss.tenant_id=''")
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(binding)
             .execute(&mut *tx)
             .await?;
         let error = sqlx::query(query)

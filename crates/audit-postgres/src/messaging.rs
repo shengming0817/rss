@@ -166,6 +166,12 @@ impl From<Error> for PgError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn ledger_permission_denial_is_permanent() {
+        let denied = Error::from(rss_ledger_postgres::Error::PermissionDenied);
+        assert_eq!(PgError::from(denied).kind(), MessagingErrorKind::Permanent);
+    }
     #[test]
     fn preserves_all_owner_classifications() {
         for kind in [

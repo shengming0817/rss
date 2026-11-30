@@ -87,7 +87,9 @@ impl From<Error> for PgError {
             Error::StorageContract | Error::Admission(_) => MessagingErrorKind::Invariant,
             Error::Cancelled(_) => MessagingErrorKind::DeadlineElapsed,
             Error::Rollback { .. } => MessagingErrorKind::Transient,
-            Error::Rejected | Error::ReadBudgetExceeded => MessagingErrorKind::Permanent,
+            Error::Rejected | Error::ReadBudgetExceeded | Error::PermissionDenied => {
+                MessagingErrorKind::Permanent
+            }
             Error::Protocol(error) => match error {
                 rss_ledger::Error::InvalidInput
                 | rss_ledger::Error::InvalidKey

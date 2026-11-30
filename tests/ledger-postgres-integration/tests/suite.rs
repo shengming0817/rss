@@ -237,10 +237,15 @@ async fn readonly(
     .await?;
     assert_eq!(window.verified().entries().len(), 1);
     assert_eq!(window.verified().entries()[0].payload(), b"readable");
-    assert!(matches!(
-        lock_head_in_transaction(&mut tx, &auth()?, &ledger, control).await,
-        Err(Error::StorageContract)
-    ));
+    let denied = lock_head_in_transaction(&mut tx, &auth()?, &ledger, control)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("read-only role acquired a write lock"))?;
+    assert!(matches!(denied, Error::PermissionDenied));
+    assert_eq!(
+        rss_transactional_messaging_postgres::PgError::from(denied).kind(),
+        rss_transactional_messaging::error::MessagingErrorKind::Permanent
+    );
     tx.rollback().await?;
     Ok(())
 }

@@ -36,6 +36,9 @@ pub enum Error {
     /// Stable record identity was reused with different bytes.
     #[error("ledger record identity conflict")]
     Conflict,
+    /// PostgreSQL denied a privilege required by the operation.
+    #[error("ledger operation permission denied")]
+    PermissionDenied,
     /// Live schema contract is unsafe or stored state is inconsistent.
     #[error("incompatible ledger storage contract")]
     StorageContract,
@@ -62,28 +65,24 @@ pub enum Error {
 }
 pub(crate) fn sql_error(e: sqlx::Error) -> Error {
     match e.as_database_error().and_then(|e| e.code()).as_deref() {
-        Some("57014") => Error::Cancelled(
-            rss_transactional_messaging::transaction::LocalTxDeadlineStage::Operation,
-        ),
         Some("PL001") => rss_ledger::Error::ScopeMismatch.into(),
         Some("PL002") => rss_ledger::Error::UnsupportedKey.into(),
         Some("PL003") => rss_ledger::Error::UnsupportedEncoding.into(),
         Some("PL004") => rss_ledger::Error::SequenceExhausted.into(),
         Some("PL005") => rss_ledger::Error::SequenceGap.into(),
-        Some("23505") => Error::StorageContract,
-        Some("42501" | "42P01" | "42883" | "23514" | "23503") => Error::StorageContract,
-        _ => Error::Storage(RedactedSource::new(e)),
+        Some("42P01" | "42883" | "23505" | "23514" | "23503") => Error::StorageContract,
+        _ => e.into(),
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("57014") {
-            Self::Cancelled(
+        match error.as_database_error().and_then(|e| e.code()).as_deref() {
+            Some("42501") => Self::PermissionDenied,
+            Some("57014") => Self::Cancelled(
                 rss_transactional_messaging::transaction::LocalTxDeadlineStage::Operation,
-            )
-        } else {
-            Self::Storage(RedactedSource::new(error))
+            ),
+            _ => Self::Storage(RedactedSource::new(error)),
         }
     }
 }

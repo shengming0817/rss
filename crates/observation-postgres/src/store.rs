@@ -53,11 +53,16 @@ impl<C: Clock> PgStore<C> {
             let mut tx = lease.connection.begin().await.map_err(sql_error)?;
             let result = async {
                 let budget = watchdog(deadline.remaining(clock.now()).ok_or(ErrorKind::Deadline)?);
-                sqlx::query("SELECT set_config('statement_timeout',$1,true)")
-                    .bind(budget)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(sql_error)?;
+                // PostgreSQL deparses catalog definitions using the connection's namespace and quoting.
+                sqlx::query(
+                    "SELECT pg_catalog.set_config('statement_timeout',$1,true),
+                            pg_catalog.set_config('search_path','pg_catalog,pg_temp',true),
+                            pg_catalog.set_config('quote_all_identifiers','off',true)",
+                )
+                .bind(budget)
+                .execute(&mut *tx)
+                .await
+                .map_err(sql_error)?;
                 probe::validate(&mut tx).await
             }
             .await;

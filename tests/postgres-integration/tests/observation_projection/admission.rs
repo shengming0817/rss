@@ -2,6 +2,35 @@ use super::fixture::*;
 use rss_observation::{Body, ObservationStore};
 use rss_projection::Source;
 #[tokio::test]
+async fn catalog_admission_is_independent_of_schema_visibility() -> anyhow::Result<()> {
+    use rss_observation_postgres::{PgMaintenance, PgStore};
+    let f = Fixture::new().await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(f.options.clone())
+        .await?;
+    sqlx::raw_sql("SET search_path=rss_observation,public; SET quote_all_identifiers=on")
+        .execute(&pool)
+        .await?;
+    let session = || {
+        sqlx::query_as::<_, (i32, String, String)>(
+            "SELECT pg_backend_pid(),current_setting('search_path'),current_setting('quote_all_identifiers')",
+        )
+    };
+    let original = session().fetch_one(&pool).await?;
+    for grant in [
+        "REVOKE USAGE ON SCHEMA rss_observation FROM handoff_runtime",
+        "GRANT USAGE ON SCHEMA rss_observation TO handoff_runtime",
+    ] {
+        sqlx::query(grant).execute(&f.owner).await?;
+        PgStore::new(pool.clone(), Clock, deadline()).await?;
+        PgMaintenance::new(pool.clone(), Clock, deadline()).await?;
+        assert_eq!(session().fetch_one(&pool).await?, original);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_select_is_reported_by_the_read() -> anyhow::Result<()> {
     use rss_observation::{ErrorKind, ReadGrant};
 
