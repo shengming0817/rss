@@ -126,8 +126,14 @@ async fn exercise(
     subject: &PlatformBinding,
     provider: ProviderId,
 ) -> Result<()> {
+    runtime_session(f, &logins[0]).await?;
+    access_admission(f, &logins[1], subject, provider).await?;
+    personnel_value(f, &logins[2]).await
+}
+
+async fn runtime_session(f: &Fixture, login_role: &str) -> Result<()> {
     let scope = binding(f.key.tenant);
-    let runtime = f.runtime_as(&logins[0]).await?;
+    let runtime = f.runtime_as(login_role).await?;
     let store = Authority::connect_runtime(
         runtime.clone(),
         kdf()?,
@@ -155,10 +161,18 @@ async fn exercise(
         f.key
     );
     runtime.close().await;
+    Ok(())
+}
 
-    let mut access = connect(f, &logins[1]).await?;
+async fn access_admission(
+    f: &Fixture,
+    login_role: &str,
+    subject: &PlatformBinding,
+    provider: ProviderId,
+) -> Result<()> {
+    let mut access = connect(f, login_role).await?;
     let mut tx = access.begin().await?;
-    fence(&mut tx, scope).await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
     verify_storage_on(&mut tx, f.instance).await?;
     admit_platform_subject_on(&mut tx, f.instance, subject, None).await?;
     let source = admit_profile_source_on(
@@ -170,11 +184,14 @@ async fn exercise(
     .await?;
     assert!(source.provider_config_version.is_some());
     tx.commit().await?;
+    Ok(())
+}
 
-    let mut reader = connect(f, &logins[2]).await?;
+async fn personnel_value(f: &Fixture, login_role: &str) -> Result<()> {
+    let mut reader = connect(f, login_role).await?;
     verify_personnel_connection(&mut reader).await?;
     let mut tx = reader.begin().await?;
-    fence(&mut tx, scope).await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
     let page = read_field(&mut tx, f, f.instance, f.key.tenant, "displayName").await?;
     let [fact] = page.items.as_slice() else {
         anyhow::bail!("expected the requested principal")
@@ -240,6 +257,13 @@ async fn operation_profiles(f: &Fixture) -> Result<()> {
             .await,
         Err(AuthorityError::Rejected)
     ));
+    denied_session_insert(f, &store).await?;
+    runtime.close().await;
+    Ok(())
+}
+
+async fn denied_session_insert(f: &Fixture, store: &Authority) -> Result<()> {
+    let scope = binding(f.key.tenant);
     sqlx::query("REVOKE INSERT ON identity_authority.sessions FROM svc_0_4_0")
         .execute(&f.owner)
         .await?;
@@ -256,11 +280,19 @@ async fn operation_profiles(f: &Fixture) -> Result<()> {
             .await,
         Err(AuthorityError::RolledBack(StorageFailure::PermissionDenied))
     ));
-    runtime.close().await;
     Ok(())
 }
 
 async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId) -> Result<()> {
+    dedicated_reader_cannot_write(f).await?;
+    let mut shared = connect(f, "svc_0_4_0").await?;
+    reject_wrong_scope_or_field(f, &mut shared).await?;
+    expired_profile_and_disabled_provider(f, &mut shared, provider).await?;
+    disabled_subject(f, &mut shared, subject).await?;
+    missing_grant(f, &mut shared, subject, provider).await
+}
+
+async fn dedicated_reader_cannot_write(f: &Fixture) -> Result<()> {
     let mut reader = connect(f, "svc_0_0_2").await?;
     let mut tx = reader.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;
@@ -274,8 +306,10 @@ async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId
         Some("42501")
     );
     tx.rollback().await?;
+    Ok(())
+}
 
-    let mut shared = connect(f, "svc_0_4_0").await?;
+async fn reject_wrong_scope_or_field(f: &Fixture, shared: &mut PgConnection) -> Result<()> {
     let mut tx = shared.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;
     let other = InstanceId::generate();
@@ -296,6 +330,14 @@ async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId
         ));
     }
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn expired_profile_and_disabled_provider(
+    f: &Fixture,
+    shared: &mut PgConnection,
+    provider: ProviderId,
+) -> Result<()> {
     sqlx::query("UPDATE identity_authority.profile_observations SET observed_at=1,expires_at=2 WHERE source='local'")
         .execute(&f.owner).await?;
     sqlx::query("UPDATE identity_authority.providers SET enabled=false WHERE provider_id=$1::uuid")
@@ -320,6 +362,14 @@ async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId
         Err(ProfileSourceAdmissionError::Rejected)
     ));
     tx.commit().await?;
+    Ok(())
+}
+
+async fn disabled_subject(
+    f: &Fixture,
+    shared: &mut PgConnection,
+    subject: &PlatformBinding,
+) -> Result<()> {
     sqlx::query("UPDATE identity_authority.accounts SET enabled=false WHERE principal_id=$1")
         .bind(f.key.principal.as_uuid())
         .execute(&f.owner)
@@ -336,7 +386,7 @@ async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId
         (ProfileStatus::Unavailable, &None)
     );
     tx.commit().await?;
-    missing_grant(f, &mut shared, subject, provider).await
+    Ok(())
 }
 
 async fn missing_grant(
@@ -349,6 +399,16 @@ async fn missing_grant(
         .execute(&f.owner).await?;
     sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION identity_authority.share_subject(uuid),identity_authority.share_provider(uuid) FROM svc_0_4_0")
         .execute(&f.owner).await?;
+    denied_subject_function(f, shared, subject).await?;
+    denied_provider_function(f, shared, provider).await?;
+    denied_personnel_function(f, shared).await
+}
+
+async fn denied_subject_function(
+    f: &Fixture,
+    shared: &mut PgConnection,
+    subject: &PlatformBinding,
+) -> Result<()> {
     let mut tx = shared.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;
     assert!(matches!(
@@ -358,6 +418,14 @@ async fn missing_grant(
         ))
     ));
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn denied_provider_function(
+    f: &Fixture,
+    shared: &mut PgConnection,
+    provider: ProviderId,
+) -> Result<()> {
     let mut tx = shared.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;
     assert!(matches!(
@@ -373,6 +441,10 @@ async fn missing_grant(
         ))
     ));
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn denied_personnel_function(f: &Fixture, shared: &mut PgConnection) -> Result<()> {
     verify_personnel_connection(shared).await?;
     let mut tx = shared.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;
