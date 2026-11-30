@@ -2,40 +2,61 @@ use super::fixture::*;
 use rss_observation::{Body, ObservationStore};
 use rss_projection::Source;
 #[tokio::test]
-async fn required_permissions_are_checked() -> anyhow::Result<()> {
+async fn catalog_admission_is_independent_of_schema_visibility() -> anyhow::Result<()> {
+    use rss_observation_postgres::{PgMaintenance, PgStore};
     let f = Fixture::new().await?;
-    let can_read_admissions: bool = sqlx::query_scalar(
-        "SELECT has_any_column_privilege(current_user,'rss_observation.admissions','SELECT')",
-    )
-    .fetch_one(&f.pool)
-    .await?;
-    assert!(!can_read_admissions);
-    for (revoke, restore) in [
-        (
-            "REVOKE USAGE ON SCHEMA rss_observation FROM handoff_runtime",
-            "GRANT USAGE ON SCHEMA rss_observation TO handoff_runtime",
-        ),
-        (
-            "REVOKE SELECT ON rss_observation.streams FROM handoff_runtime",
-            "GRANT SELECT ON rss_observation.streams TO handoff_runtime",
-        ),
-        (
-            "REVOKE SELECT ON rss_observation.batches FROM handoff_runtime",
-            "GRANT SELECT ON rss_observation.batches TO handoff_runtime",
-        ),
-        (
-            "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_observation FROM handoff_runtime",
-            "GRANT EXECUTE ON FUNCTION rss_observation.activate(text,numeric,text,text), rss_observation.lock_stream(text), rss_observation.commit_batch(text,text,numeric,bytea,bytea,bigint,text,text,numeric,boolean) TO handoff_runtime",
-        ),
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(f.options.clone())
+        .await?;
+    sqlx::raw_sql("SET search_path=rss_observation,public; SET quote_all_identifiers=on")
+        .execute(&pool)
+        .await?;
+    let session = || {
+        sqlx::query_as::<_, (i32, String, String)>(
+            "SELECT pg_backend_pid(),current_setting('search_path'),current_setting('quote_all_identifiers')",
+        )
+    };
+    let original = session().fetch_one(&pool).await?;
+    for grant in [
+        "REVOKE USAGE ON SCHEMA rss_observation FROM handoff_runtime",
+        "GRANT USAGE ON SCHEMA rss_observation TO handoff_runtime",
     ] {
-        sqlx::raw_sql(revoke).execute(&f.owner).await?;
-        let admitted = f.store().await;
-        sqlx::raw_sql(restore).execute(&f.owner).await?;
-        assert!(admitted.is_err());
-        assert!(f.store().await.is_ok());
+        sqlx::query(grant).execute(&f.owner).await?;
+        PgStore::new(pool.clone(), Clock, deadline()).await?;
+        PgMaintenance::new(pool.clone(), Clock, deadline()).await?;
+        assert_eq!(session().fetch_one(&pool).await?, original);
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn missing_select_is_reported_by_the_read() -> anyhow::Result<()> {
+    use rss_observation::{ErrorKind, ReadGrant};
+
+    let f = Fixture::new().await?;
+    let scope = scope(TENANT, "device", "registration", "source", "epoch")?;
+    let grant = ReadGrant::verify(&Trusted, scope.clone())?;
+    sqlx::query("REVOKE SELECT ON rss_observation.streams FROM handoff_runtime")
+        .execute(&f.owner)
+        .await?;
+    let store = f.store().await?;
+    assert_eq!(
+        store
+            .state(&grant, deadline())
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Unauthorized)
+    );
+    sqlx::query("GRANT SELECT ON rss_observation.streams TO handoff_runtime")
+        .execute(&f.owner)
+        .await?;
+    activate(&store, &scope, None).await?;
+    store.state(&grant, deadline()).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn permanent_resolver_failures_reject_the_effect() -> anyhow::Result<()> {
     use rss_projection::{Control, GenerationStart, ProjectionScope, ReplayBound};

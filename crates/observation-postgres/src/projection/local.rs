@@ -44,7 +44,7 @@ impl<C: Clock> Source for PgSource<C, LocalPages> {
         scope: &SourceScope,
         control: &Control<'_, T>,
     ) -> Result<Option<Position>, rss_projection::Error> {
-        self.check(scope).map_err(source_error)?;
+        self.check(scope)?;
         Ok(self.bounds(control).await?.high_water)
     }
     async fn read<T: Timer>(
@@ -79,9 +79,9 @@ impl<C: Clock> PgSource<C, LocalPages> {
         tx: &mut PgTransaction<'_>,
         item: &EventWith<VerifiedObservation>,
     ) -> Result<Arc<ApplicableRecord>, rss_projection::Error> {
-        self.check(item.as_ref().source()).map_err(source_error)?;
+        self.check(item.as_ref().source())?;
         if tx.tenant() != self.grant.tenant() {
-            return Err(source_error(ErrorKind::Unauthorized.into()));
+            return Err(scope_mismatch());
         }
         if !tx.has_statement_snapshots() {
             return Err(rss_projection::Error::provider(

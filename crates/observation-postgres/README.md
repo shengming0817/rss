@@ -9,8 +9,7 @@ connection or arbitrary SQL callback is exposed by the observation API.
 ## Installation and privileges
 
 An external migrator executes `MIGRATION_SQL` using a dedicated NOSUPERUSER NOBYPASSRLS schema owner.
-Runtime receives schema USAGE, SELECT on streams, journals and batches, and function EXECUTE, without table DML, TRUNCATE,
-owner-role membership, CREATE or RLS bypass. Tables use FORCE RLS and transaction-local tenant
+Provision runtime logins subject to tenant RLS with the grants needed for their operations. Tables use FORCE RLS and transaction-local tenant
 scope. Functions have fixed search paths and revoke PUBLIC execute. The runtime is trusted
 companion infrastructure; a tenant GUC is isolation inside that boundary, not authentication of
 an attacker who already possesses its database credentials.
@@ -23,9 +22,7 @@ GRANT EXECUTE ON FUNCTION rss_observation.activate(text,numeric,text,text), rss_
 ```
 
 Install `MIGRATION_SQL` in a fresh schema as one transaction. Runtime admission verifies storage
-revision 1, its catalog definitions and effective privileges, including those on the tenant
-admission and journal tables. Both pool constructors check roles the login can assume or administer,
-including indirect membership administration grants.
+revision 1, its catalog definitions and forced RLS. PostgreSQL checks grants when operations execute.
 
 ## Transaction and recovery
 
@@ -68,15 +65,16 @@ clock owns receipt time and baseline expiry; the host-injected clock owns the op
 
 A lifecycle worker that retires streams explicitly also needs
 `GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO observation_runtime`.
-Use `PgStore::new_with_retirement` to verify this permission at startup. After draining accepted submissions, call `ObservationStore::retire` with a `RetirementGrant`
+After draining accepted submissions, call `ObservationStore::retire` with a `RetirementGrant`
 for the scope and its activation revision. Repeat the exact operation after uncertain settlement.
 Retirement preserves the object's current lifecycle revision for the next activation and leaves existing bodies available.
 
 ## Retired stream maintenance
 
-Provision a separate maintenance login with schema USAGE and EXECUTE on
-`rss_observation.reclaim(text,bigint,bigint,numeric,integer)`. Adopt its dedicated pool with
-`PgMaintenance::new`. Runtime and maintenance admission both verify the role split, RLS and storage revision.
+Maintenance needs schema USAGE and EXECUTE on
+`rss_observation.reclaim(text,bigint,bigint,numeric,integer)`. The host may grant these
+to the reception login or provision a separate one. Adopt the maintenance pool with
+`PgMaintenance::new`. For independent shutdown, use separate pools even with the same login.
 Each `ObservationMaintenance::reclaim` call requires a freshly verified `MaintenanceGrant`, an absolute
 deadline and a `ScanWindow` (1–1024 candidate identities per host-selected page). The grant binds exact scope, latest permissible
 retention expiry in server Unix seconds and the host-confirmed safe tenant journal position.

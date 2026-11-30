@@ -136,18 +136,6 @@ pub async fn run(
             .await
             .is_err()
     );
-    assert!(
-        PgLedger::new(owner.clone(), auth()?, control)
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql("GRANT UPDATE ON rss_ledger.entries TO ledger_runtime")
-        .execute(owner)
-        .await?;
-    assert!(PgLedger::new(pool.clone(), auth()?, control).await.is_err());
-    sqlx::raw_sql("REVOKE UPDATE ON rss_ledger.entries FROM ledger_runtime")
-        .execute(owner)
-        .await?;
     let wrong = PgLedger::new(
         pool.clone(),
         Authenticator::new(KeyId::parse("fixture-key")?, vec![9; 32])?,
@@ -265,81 +253,35 @@ pub async fn adversarial(
         assert_eq!(value.entry().sequence().get(), 0);
     }
     assert_eq!(inserted, 1);
-    for (change, restore) in [
-        (
-            "GRANT USAGE ON SCHEMA rss_ledger TO ledger_runtime WITH GRANT OPTION",
-            "REVOKE GRANT OPTION FOR USAGE ON SCHEMA rss_ledger FROM ledger_runtime",
-        ),
-        (
-            "GRANT SELECT ON rss_ledger.entries TO ledger_runtime WITH GRANT OPTION",
-            "REVOKE GRANT OPTION FOR SELECT ON rss_ledger.entries FROM ledger_runtime",
-        ),
-        (
-            "GRANT SELECT(payload) ON rss_ledger.entries TO ledger_runtime WITH GRANT OPTION",
-            "REVOKE SELECT(payload) ON rss_ledger.entries FROM ledger_runtime",
-        ),
-        (
-            "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO ledger_runtime WITH GRANT OPTION",
-            "REVOKE GRANT OPTION FOR EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger FROM ledger_runtime",
-        ),
-        (
-            "CREATE ROLE ledger_delegate NOLOGIN; GRANT ledger_delegate TO ledger_runtime WITH ADMIN OPTION",
-            "REVOKE ledger_delegate FROM ledger_runtime; DROP ROLE ledger_delegate",
-        ),
-        (
-            "ALTER ROLE ledger_runtime REPLICATION",
-            "ALTER ROLE ledger_runtime NOREPLICATION",
-        ),
-        (
-            "GRANT SELECT(payload) ON rss_ledger.entries TO PUBLIC",
-            "REVOKE SELECT(payload) ON rss_ledger.entries FROM PUBLIC",
-        ),
+    for (change, restore, expected) in [
         (
             "ALTER TABLE rss_ledger.entries SET UNLOGGED",
             "ALTER TABLE rss_ledger.entries SET LOGGED",
-        ),
-        (
-            "GRANT SELECT ON rss_ledger.entries TO PUBLIC",
-            "REVOKE SELECT ON rss_ledger.entries FROM PUBLIC",
+            AdmissionViolation::Schema,
         ),
         (
             "ALTER TABLE rss_ledger.entries NO FORCE ROW LEVEL SECURITY",
             "ALTER TABLE rss_ledger.entries FORCE ROW LEVEL SECURITY",
+            AdmissionViolation::Rls,
         ),
         (
             "ALTER TABLE rss_ledger.entries DROP CONSTRAINT entries_payload_check",
             "ALTER TABLE rss_ledger.entries ADD CONSTRAINT entries_payload_check CHECK(octet_length(payload)<=1048576)",
+            AdmissionViolation::Constraints,
         ),
         (
             "ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=public",
             "ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=pg_catalog,pg_temp",
-        ),
-        (
-            "GRANT ledger_owner TO ledger_runtime",
-            "REVOKE ledger_owner FROM ledger_runtime",
+            AdmissionViolation::Functions,
         ),
         (
             "ALTER TABLE rss_ledger.entries ADD COLUMN unexpected text",
             "ALTER TABLE rss_ledger.entries DROP COLUMN unexpected",
+            AdmissionViolation::Columns,
         ),
     ] {
         sqlx::raw_sql(change).execute(owner).await?;
         let rejected = PgLedger::new(pool.clone(), auth()?, control).await;
-        let expected = if change.contains("REPLICATION") {
-            AdmissionViolation::Role
-        } else if change.contains("UNLOGGED") {
-            AdmissionViolation::Schema
-        } else if change.contains("ROW LEVEL") {
-            AdmissionViolation::Rls
-        } else if change.contains("CONSTRAINT") {
-            AdmissionViolation::Constraints
-        } else if change.contains("search_path") {
-            AdmissionViolation::Functions
-        } else if change.contains("COLUMN unexpected") {
-            AdmissionViolation::Columns
-        } else {
-            AdmissionViolation::Permissions
-        };
         sqlx::raw_sql(restore).execute(owner).await?;
         assert!(
             matches!(rejected, Err(Error::Admission(kind)) if kind == expected),

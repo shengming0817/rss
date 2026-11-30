@@ -1,10 +1,6 @@
 use crate::{AdmissionViolation as Violation, Error, MIGRATION_SQL};
 use rss_request_context::TenantId;
-use sqlx::{
-    Connection, PgConnection, Postgres, Row, Transaction,
-    postgres::{PgArguments, PgRow},
-    query::Query,
-};
+use sqlx::{Connection, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 
 pub(crate) async fn tenant(connection: &mut PgConnection, expected: TenantId) -> Result<(), Error> {
     let setting: Option<String> =
@@ -16,36 +12,17 @@ pub(crate) async fn tenant(connection: &mut PgConnection, expected: TenantId) ->
     }
     Ok(())
 }
-pub(crate) async fn validate(connection: &mut PgConnection) -> Result<(), Error> {
-    inspect(connection, true).await
-}
-pub(crate) async fn validate_read(connection: &mut PgConnection) -> Result<(), Error> {
-    inspect(connection, false).await
-}
-/// Check the Audit columns, indexes, constraints and append function in the caller's transaction.
-/// Reads only the PostgreSQL catalogs. The caller owns the connection, deadline and settlement.
-/// Use startup admission on the actual runtime connection to verify role privileges and RLS.
+/// Check the Audit schema, tenant isolation and append function using read-only catalogs.
+/// The caller owns the connection, deadline and settlement.
 pub async fn validate_structure(connection: &mut PgConnection) -> Result<(), Error> {
-    let query = structure_query(concat!(
-        include_str!("structure.sql"),
-        "SELECT * FROM structure"
-    ))?;
     let mut scope = CatalogScope::open(connection).await?;
-    let row = query.fetch_one(scope.connection()).await;
+    let result = inspect(scope.connection()).await;
     scope.restore().await?;
-    let row = row?;
-    check(
-        &row,
-        &[
-            ("indexes", Violation::Shape),
-            ("columns", Violation::Shape),
-            ("constraints", Violation::Shape),
-            ("functions", Violation::Functions),
-        ],
-    )
+    result
 }
 
-fn structure_query(sql: &'static str) -> Result<Query<'static, Postgres, PgArguments>, Error> {
+// Caller has pinned catalog rendering for the duration of this check.
+pub(crate) async fn inspect(connection: &mut PgConnection) -> Result<(), Error> {
     let append_body = MIGRATION_SQL
         .split("$append$")
         .nth(1)
@@ -61,29 +38,24 @@ fn structure_query(sql: &'static str) -> Result<Query<'static, Postgres, PgArgum
         "records:UNIQUE (tenant_id, \"position\")",
     ];
     expected.sort();
-    Ok(sqlx::query(sql).bind(append_body).bind(expected))
-}
-
-async fn inspect(connection: &mut PgConnection, require_append: bool) -> Result<(), Error> {
-    let query = structure_query(concat!(
-        include_str!("structure.sql"),
-        include_str!("admission.sql")
-    ))?
-    .bind("(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)")
-    .bind(require_append);
+    let query = sqlx::query(include_str!("structure.sql"))
+        .bind(append_body)
+        .bind(expected)
+        .bind(
+            "(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)",
+        );
     let row = query.fetch_one(connection).await?;
     check(
         &row,
         &[
-            ("roles", Violation::Role),
             ("schema", Violation::Schema),
+            ("sequence", Violation::Shape),
             ("forced_rls", Violation::Rls),
             ("indexes", Violation::Shape),
             ("columns", Violation::Shape),
             ("constraints", Violation::Shape),
             ("policies", Violation::Rls),
             ("functions", Violation::Functions),
-            ("privileges", Violation::Permissions),
         ],
     )
 }

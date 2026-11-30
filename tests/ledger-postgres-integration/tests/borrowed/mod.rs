@@ -18,8 +18,7 @@ pub(super) async fn run<T: ExecutionTimer>(
     replay(pool, control).await?;
     validation_budget(pool).await?;
     cancellation(pool).await?;
-    interruption::run(store, pool, owner, control).await?;
-    permissions(pool, owner, control).await
+    interruption::run(store, pool, owner, control).await
 }
 
 async fn scope<T: ExecutionTimer>(pool: &PgPool, control: &Control<'_, T>) -> anyhow::Result<()> {
@@ -200,27 +199,6 @@ async fn cancellation(pool: &PgPool) -> anyhow::Result<()> {
     ));
     tx.rollback().await?;
 
-    Ok(())
-}
-
-async fn permissions<T: ExecutionTimer>(
-    pool: &PgPool,
-    owner: &PgPool,
-    control: &Control<'_, T>,
-) -> anyhow::Result<()> {
-    let mut connection = pool.acquire().await?;
-    validate_connection(&mut connection, control).await?;
-    sqlx::raw_sql("GRANT UPDATE ON rss_ledger.entries TO ledger_runtime")
-        .execute(owner)
-        .await?;
-    assert!(matches!(
-        validate_connection(&mut connection, control).await,
-        Err(Error::Admission(_))
-    ));
-    sqlx::raw_sql("REVOKE UPDATE ON rss_ledger.entries FROM ledger_runtime")
-        .execute(owner)
-        .await?;
-    validate_connection(&mut connection, control).await?;
     Ok(())
 }
 

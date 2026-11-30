@@ -42,16 +42,6 @@ impl Authority for TenantMaintenance {
 async fn maintenance_permissions_and_tenant_isolation() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let maint_pool = maintenance_role(&f).await?;
-    assert!(
-        PgStore::new(maint_pool.clone(), Clock, deadline())
-            .await
-            .is_err()
-    );
-    assert!(
-        PgMaintenance::new(f.pool.clone(), Clock, deadline())
-            .await
-            .is_err()
-    );
     let s = scope(TENANT, "obj", "r", "src", "old")?;
     let other = scope(OTHER, "obj", "r", "src", "old")?;
     MaintenanceGrant::verify(&TenantMaintenance, s.clone(), EXPIRY, 1)?;
@@ -64,35 +54,6 @@ async fn maintenance_permissions_and_tenant_isolation() -> anyhow::Result<()> {
             ErrorKind::Unauthorized
         );
     }
-    // Validate membership configuration at pool admission, in both directions.
-    sqlx::raw_sql(
-        "CREATE ROLE obs_manager NOLOGIN;
-        GRANT obs_manager TO handoff_runtime WITH SET TRUE, INHERIT FALSE;
-        GRANT obs_maint TO obs_manager WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
-    )
-    .execute(&f.admin)
-    .await?;
-    assert!(
-        PgStore::new(f.pool.clone(), Clock, deadline())
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql(
-        "REVOKE obs_manager FROM handoff_runtime;
-        GRANT handoff_runtime TO obs_maint WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
-    )
-    .execute(&f.admin)
-    .await?;
-    assert!(
-        PgMaintenance::new(maint_pool.clone(), Clock, deadline())
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql("REVOKE handoff_runtime FROM obs_maint")
-        .execute(&f.admin)
-        .await?;
-    let (permitted,raw_write):(bool,bool)=sqlx::query_as("SELECT has_function_privilege(current_user,'rss_observation.reclaim(text,bigint,bigint,numeric,integer)','EXECUTE'),has_table_privilege(current_user,'rss_observation.batches','UPDATE')").fetch_one(&f.pool).await?;
-    assert_eq!((permitted, raw_write), (false, false));
     let mut tx = maint_pool.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(TENANT)
@@ -171,20 +132,6 @@ async fn maintenance_permissions_and_tenant_isolation() -> anyhow::Result<()> {
 #[tokio::test]
 async fn retire_without_successor_serializes_with_last_report() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
-    let store = f.store().await?;
-    let maint_pool = maintenance_role(&f).await?;
-    sqlx::query("GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO obs_maint")
-        .execute(&f.owner)
-        .await?;
-    assert!(
-        PgMaintenance::new(maint_pool.clone(), Clock, deadline())
-            .await
-            .is_err()
-    );
-    sqlx::query("REVOKE EXECUTE ON FUNCTION rss_observation.retire(text,numeric) FROM obs_maint")
-        .execute(&f.owner)
-        .await?;
-    let maint = PgMaintenance::new(maint_pool, Clock, deadline()).await?;
     let restricted = PgPoolOptions::new()
         .after_connect(|connection, _| {
             Box::pin(async move {
@@ -196,26 +143,25 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
         })
         .connect_with(f.options.clone())
         .await?;
-    let missing = PgStore::new_with_retirement(restricted.clone(), Clock, deadline()).await;
-    assert_eq!(
-        missing
-            .err()
-            .context("missing retirement permission admitted")?
-            .kind(),
-        ErrorKind::Unauthorized
-    );
+    let store = std::sync::Arc::new(PgStore::new(restricted, Clock, deadline()).await?);
+    let maint = PgMaintenance::new(f.pool.clone(), Clock, deadline()).await?;
     let old = scope(TENANT, "device", "reg", "da", "epoch")?;
     let retire = || RetirementGrant::verify(&Trusted, old.clone(), 1);
     assert!(RetirementGrant::verify(&TenantMaintenance, old.clone(), 1).is_err());
     activate(&store, &old, None).await?;
-    assert!(store.retire(&retire()?, deadline()).await.is_err());
+    assert_eq!(
+        store
+            .retire(&retire()?, deadline())
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Unauthorized)
+    );
     sqlx::query(
         "GRANT EXECUTE ON FUNCTION rss_observation.retire(text,numeric) TO handoff_runtime",
     )
     .execute(&f.owner)
     .await?;
-    let store =
-        std::sync::Arc::new(PgStore::new_with_retirement(restricted, Clock, deadline()).await?);
     let wrong = RetirementGrant::verify(&Trusted, old.clone(), 2)?;
     assert_eq!(
         store
@@ -270,12 +216,38 @@ async fn retire_without_successor_serializes_with_last_report() -> anyhow::Resul
             .kind(),
         ErrorKind::StaleEpoch
     );
+    let window = ScanWindow::new(None, 1)?;
+    assert_eq!(
+        maint
+            .reclaim(grant(&old, EXPIRY, 1)?, window, deadline())
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Unauthorized)
+    );
+    assert!(matches!(
+        store.receive(&first, deadline()).await?,
+        rss_observation::ReceiveOutcome::Replay(_)
+    ));
+    sqlx::query("GRANT EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) TO handoff_runtime")
+        .execute(&f.owner).await?;
+    let store = f.store().await?;
+    let maint = PgMaintenance::new(f.pool.clone(), Clock, deadline()).await?;
+    // This login can now execute every operation. The host still authorizes each grant.
+    assert_eq!(
+        RetirementGrant::verify(&TenantMaintenance, old.clone(), 1)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Unauthorized)
+    );
+    assert_eq!(
+        MaintenanceGrant::verify(&TenantMaintenance, old.clone(), EXPIRY, 2)
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Unauthorized)
+    );
     let page = maint
-        .reclaim(
-            grant(&old, EXPIRY, 1)?,
-            ScanWindow::new(None, 1)?,
-            deadline(),
-        )
+        .reclaim(grant(&old, EXPIRY, 1)?, window, deadline())
         .await?;
     assert_eq!(page.reclaimed, 1);
     assert_eq!(

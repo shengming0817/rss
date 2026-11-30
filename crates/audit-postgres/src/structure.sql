@@ -10,8 +10,23 @@ WITH relations AS MATERIALIZED (
 ), functions AS MATERIALIZED (
  SELECT p.*, n.nspowner, l.lanname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE n.nspname='rss_audit'
-), structure AS (
+)
 SELECT
+(SELECT count(*)=2 AND array_agg(relname::text ORDER BY relname)=ARRAY['positions','records']
+ AND bool_and(relkind IN ('r','S') AND relpersistence='p' AND relowner=nspowner
+ AND NOT relispartition AND NOT relhassubclass
+ AND NOT EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal)
+ AND NOT EXISTS(SELECT FROM pg_rewrite w WHERE w.ev_class=c.oid))
+ FROM relations c WHERE relkind NOT IN ('i','I')) AS schema,
+(SELECT bool_and(relrowsecurity AND relforcerowsecurity)
+ FROM relations WHERE relkind='r') AS forced_rls,
+(SELECT count(*)=1 AND array_agg(c.relname::text ORDER BY c.relname)=ARRAY['records']
+ AND bool_and(p.polname='tenant_scope' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0::oid]
+ AND pg_get_expr(p.polqual,p.polrelid)=$3 AND pg_get_expr(p.polwithcheck,p.polrelid)=$3)
+ FROM pg_policy p JOIN relations c ON c.oid=p.polrelid) AS policies,
+(SELECT EXISTS(SELECT FROM pg_sequence q JOIN relations c ON c.oid=q.seqrelid
+ WHERE c.relname='positions' AND q.seqtypid='bigint'::regtype AND q.seqincrement=1
+ AND q.seqmin=0 AND q.seqmax=9223372036854775807 AND q.seqstart=0 AND q.seqcache=1 AND NOT q.seqcycle)) AS sequence,
 (SELECT pg_catalog.count(*)=3 AND pg_catalog.bool_and(i.indisvalid AND i.indisready AND i.indislive AND i.indexprs IS NULL)
  AND pg_catalog.count(*) FILTER (WHERE i.indpred IS NULL)=2
  AND pg_catalog.count(*) FILTER (WHERE i.indisunique AND i.indimmediate AND am.amname='btree'
@@ -48,4 +63,3 @@ SELECT
  AND proargnames=ARRAY['p_tenant','p_sources','p_events','p_recorded','p_canonical','p_ledger','source_id','event_id','position']
  AND NOT proisstrict AND NOT proleakproof AND proparallel='u' AND proretset AND pronargdefaults=0)
  FROM functions) AS functions
-)

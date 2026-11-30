@@ -114,7 +114,7 @@ pub(super) async fn run(
 ) -> anyhow::Result<()> {
     install(admin).await?;
     let runtime = connect(fixture, "audit_runtime").await?;
-    startup(plain, ledger, admin, fixture).await?;
+    startup(admin, fixture).await?;
     expired_conflict(fixture).await?;
     for (mode, integrity) in [
         ("borrowed-plain", Integrity::Plain),
@@ -483,63 +483,11 @@ async fn validate_with_settings(
     result
 }
 
-async fn startup(
-    plain: &PgAudit,
-    ledger: &PgAudit,
-    admin: &PgPool,
-    fixture: &testkit::PgTlsFixture,
-) -> anyhow::Result<()> {
+async fn startup(admin: &PgPool, fixture: &testkit::PgTlsFixture) -> anyhow::Result<()> {
     sqlx::raw_sql("CREATE ROLE audit_borrower LOGIN PASSWORD 'fixture-password'; GRANT audit_runtime TO audit_borrower")
         .execute(admin).await?;
     let runtime = connect(fixture, "audit_borrower").await?;
-    for (_store, grant, revoke, is_ledger) in [
-        (
-            plain,
-            "GRANT UPDATE ON rss_audit.records TO audit_borrower",
-            "REVOKE UPDATE ON rss_audit.records FROM audit_borrower",
-            false,
-        ),
-        (
-            ledger,
-            "GRANT UPDATE ON rss_ledger.entries TO audit_borrower",
-            "REVOKE UPDATE ON rss_ledger.entries FROM audit_borrower",
-            true,
-        ),
-    ] {
-        sqlx::raw_sql(grant).execute(admin).await?;
-        let integrity = if is_ledger {
-            Integrity::Ledger(auth()?)
-        } else {
-            Integrity::Plain
-        };
-        runtime
-            .local_tx(execution()?, deadline()?, move |tx| {
-                Box::pin(async move {
-                    let result = validate_with_settings(tx, &integrity).await;
-                    if is_ledger {
-                        assert!(matches!(
-                            result,
-                            Err(rss_audit_postgres::Error::Ledger(
-                                rss_ledger_postgres::Error::Admission(_)
-                            ))
-                        ));
-                    } else {
-                        assert!(matches!(
-                            result,
-                            Err(rss_audit_postgres::Error::Admission(_))
-                        ));
-                    }
-                    Ok(())
-                })
-            })
-            .await
-            .fold(Ok, Err, Err, Err, Err, Err)?;
-        sqlx::raw_sql(revoke).execute(admin).await?;
-        let integrity = if is_ledger {
-            Integrity::Ledger(auth()?)
-        } else {
-            Integrity::Plain
-        };
+    for integrity in [Integrity::Plain, Integrity::Ledger(auth()?)] {
         runtime
             .local_tx(execution()?, deadline()?, move |tx| {
                 Box::pin(async move {

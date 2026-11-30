@@ -19,20 +19,11 @@ pub struct PgStore<C> {
     fault: Mutex<Option<Fault>>,
 }
 impl<C: Clock> PgStore<C> {
-    /// Adopt a dedicated pool after validating the PostgreSQL storage and effective-permission contract.
+    /// Adopt a dedicated pool after validating the PostgreSQL storage contract.
     /// The host configures TLS and credentials and supplies a clock sharing the Deadline domain.
     /// Admission is bounded, executes no migrations and quarantines unconfirmed probe transactions.
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
-        Self::admit(pool, clock, deadline, None, probe::Profile::Reception).await
-    }
-    /// Admit a lifecycle worker that needs reception and explicit stream retirement.
-    /// Missing EXECUTE on retire is reported as Unauthorized during startup.
-    pub async fn new_with_retirement(
-        pool: PgPool,
-        clock: C,
-        deadline: Deadline,
-    ) -> Result<Self, Error> {
-        Self::admit(pool, clock, deadline, None, probe::Profile::Retirement).await
+        Self::admit(pool, clock, deadline, None).await
     }
     /// Integration-only admission fault; only RollbackPending is valid for this boundary.
     #[cfg(feature = "integration")]
@@ -45,21 +36,13 @@ impl<C: Clock> PgStore<C> {
         if !matches!(&fault, Fault::RollbackPending(_)) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Self::admit(
-            pool,
-            clock,
-            deadline,
-            Some(fault),
-            probe::Profile::Reception,
-        )
-        .await
+        Self::admit(pool, clock, deadline, Some(fault)).await
     }
-    pub(crate) async fn admit(
+    async fn admit(
         pool: PgPool,
         clock: C,
         deadline: Deadline,
         _fault: Option<Fault>,
-        profile: probe::Profile,
     ) -> Result<Self, Error> {
         let progress = Progress::new();
         within(&clock, deadline, &progress, async {
@@ -70,12 +53,17 @@ impl<C: Clock> PgStore<C> {
             let mut tx = lease.connection.begin().await.map_err(sql_error)?;
             let result = async {
                 let budget = watchdog(deadline.remaining(clock.now()).ok_or(ErrorKind::Deadline)?);
-                sqlx::query("SELECT set_config('statement_timeout',$1,true)")
-                    .bind(budget)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(sql_error)?;
-                probe::validate(&mut tx, profile).await
+                // PostgreSQL deparses catalog definitions using the connection's namespace and quoting.
+                sqlx::query(
+                    "SELECT pg_catalog.set_config('statement_timeout',$1,true),
+                            pg_catalog.set_config('search_path','pg_catalog,pg_temp',true),
+                            pg_catalog.set_config('quote_all_identifiers','off',true)",
+                )
+                .bind(budget)
+                .execute(&mut *tx)
+                .await
+                .map_err(sql_error)?;
+                probe::validate(&mut tx).await
             }
             .await;
             progress.set(Stage::Rollback);
@@ -375,15 +363,7 @@ impl<C: Clock> ObservationStore for PgStore<C> {
                         .bind(revision)
                         .execute(connection)
                         .await
-                        .map_err(|error| {
-                            if error.as_database_error().and_then(|e| e.code()).as_deref()
-                                == Some("42501")
-                            {
-                                Error::provider(ErrorKind::Unauthorized, error)
-                            } else {
-                                sql_error(error)
-                            }
-                        })?;
+                        .map_err(sql_error)?;
                     Ok(())
                 })
             },

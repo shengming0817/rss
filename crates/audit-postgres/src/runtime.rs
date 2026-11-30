@@ -47,7 +47,7 @@ pub struct PgAudit {
     fault: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 impl PgAudit {
-    /// Validate the actual schema and runtime role, restoring session settings before returning.
+    /// Validate the selected storage schema, restoring session settings before returning.
     pub async fn new<T: ExecutionTimer>(
         pool: PgPool,
         integrity: Integrity,
@@ -66,8 +66,7 @@ impl PgAudit {
             .run(Stage::Acquire, async {
                 let connection = pool.acquire().await?;
                 let mut lease = Lease::new(connection);
-                validate_storage(&mut lease.connection, &integrity, control, budget.is_some())
-                    .await?;
+                validate_storage(&mut lease.connection, &integrity, control).await?;
                 lease.confirmed = true;
                 Ok(())
             })
@@ -101,7 +100,7 @@ impl PgAudit {
         control
             .run(
                 Stage::Setup,
-                validate_storage(connection, &self.integrity, control, true),
+                validate_storage(connection, &self.integrity, control),
             )
             .await
     }
@@ -464,10 +463,9 @@ pub(crate) async fn validate_storage<T: ExecutionTimer>(
     connection: &mut PgConnection,
     integrity: &Integrity,
     control: &Control<'_, T>,
-    append: bool,
 ) -> Result<(), Error> {
     let mut scope = probe::CatalogScope::open(connection).await?;
-    let result = inspect_storage(scope.connection(), integrity, control, append).await;
+    let result = inspect_storage(scope.connection(), integrity, control).await;
     scope.restore().await?;
     result
 }
@@ -476,21 +474,12 @@ async fn inspect_storage<T: ExecutionTimer>(
     connection: &mut PgConnection,
     integrity: &Integrity,
     control: &Control<'_, T>,
-    append: bool,
 ) -> Result<(), Error> {
-    if append {
-        probe::validate(connection).await?;
-    } else {
-        probe::validate_read(connection).await?;
-    }
+    probe::inspect(connection).await?;
     #[cfg(feature = "ledger")]
     if matches!(integrity, Integrity::Ledger(_)) {
         let budget = control.ledger_control(Stage::Setup);
-        if append {
-            rss_ledger_postgres::validate_connection(connection, &budget).await?;
-        } else {
-            rss_ledger_postgres::validate_read_connection(connection, &budget).await?;
-        }
+        rss_ledger_postgres::validate_connection(connection, &budget).await?;
     }
     #[cfg(not(feature = "ledger"))]
     let _ = (integrity, control);

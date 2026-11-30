@@ -111,13 +111,6 @@ pub async fn run(
         Deadline::from_timeout(&clock, Duration::from_secs(30))?,
         &cancel,
     );
-    sqlx::raw_sql("GRANT UPDATE ON rss_ledger.entries TO ledger_runtime")
-        .execute(owner)
-        .await?;
-    assert!(startup(&runtime).await.is_err());
-    sqlx::raw_sql("REVOKE UPDATE ON rss_ledger.entries FROM ledger_runtime")
-        .execute(owner)
-        .await?;
     startup(&runtime).await?;
     for (id, fail, unknown) in [
         ("success", false, false),

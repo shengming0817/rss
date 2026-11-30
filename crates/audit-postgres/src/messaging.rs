@@ -5,7 +5,7 @@ use rss_redact::RedactedSource;
 use rss_transactional_messaging::error::MessagingErrorKind;
 use rss_transactional_messaging_postgres::{PgError, PgTransaction};
 
-/// Validate the actual borrowed writer connection at startup; never acquires or settles.
+/// Validate the selected storage on the borrowed connection at startup; never acquires or settles.
 pub async fn validate_in(tx: &mut PgTransaction<'_>, integrity: &Integrity) -> Result<(), Error> {
     // The fenced transaction owns this connection across both component checks.
     // On timeout its owner rolls back or isolates the connection.
@@ -31,7 +31,7 @@ async fn inspect_in(tx: &mut PgTransaction<'_>, integrity: &Integrity) -> Result
     tx.with_connection(|c| {
         Box::pin(async move {
             sqlx::raw_sql(crate::probe::PIN).execute(&mut *c).await?;
-            Ok(crate::probe::validate(c).await)
+            Ok(crate::probe::inspect(c).await)
         })
     })
     .await??;
@@ -166,6 +166,12 @@ impl From<Error> for PgError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn ledger_permission_denial_is_permanent() {
+        let denied = Error::from(rss_ledger_postgres::Error::PermissionDenied);
+        assert_eq!(PgError::from(denied).kind(), MessagingErrorKind::Permanent);
+    }
     #[test]
     fn preserves_all_owner_classifications() {
         for kind in [

@@ -105,8 +105,9 @@ navigation sequence, records table and batch append function. Source/event IDs a
 complete canonical records remain bounded to 128 KiB. Optional Ledger is installed separately.
 Only fresh installation is supported: existing schemas are rejected, with no upgrade, repair,
 import or compatibility path. The host owns installation and runtime grants.
-Runtime must not own objects or reach the owner, have CREATE/delegation rights or PUBLIC access.
-Grant only:
+Use runtime logins subject to tenant RLS. Readers need schema USAGE and SELECT on records.
+Writers additionally need EXECUTE on the append function. The host may combine these grants
+on one login or provision separate logins.
 
 ```sql
 GRANT USAGE ON SCHEMA rss_audit TO audit_runtime;
@@ -115,15 +116,9 @@ GRANT EXECUTE ON FUNCTION rss_audit.append_batch(uuid,text[],text[],bigint[],byt
     TO audit_runtime;
 ```
 
-No runtime sequence privileges are required or permitted.
-
-Runtime cannot INSERT/UPDATE/DELETE/TRUNCATE tables. Fixed SECURITY DEFINER functions enforce
-tenant scope and append a physical batch. The records table FORCEs RLS, including for
-its owner. Ledger and transactional-messaging installations/grants remain separately owned.
-The host must configure authenticated TLS; Audit does not accept a URL or replace pool settings.
-Admission checks actual role, inherited/switchable access, columns, constraints, RLS, definer
-bodies/configuration, durability and privileges. Incompatible configuration fails startup validation. Privileged
-operators can still alter storage; Audit provides no WORM, retention/hold, key custody or DR policy.
+The SECURITY DEFINER append function owns sequence allocation and checks the tenant.
+The records table enforces RLS for its owner. Ledger and transactional-messaging grants
+belong to their deployments. The host configures authenticated TLS on the supplied pool.
 
 ref: launchbadge/sqlx sqlx-core/src/transaction.rs@v0.9.0
 ref: sea-ql/sea-orm TransactionError<E>@2.0.2 (typed callback error, not settlement authority)
@@ -135,32 +130,32 @@ it does not prove rollback or authorize a retry.
 
 ## Installation and startup validation
 
-`validate_structure(&mut PgConnection)` checks the Audit columns, indexes, constraints, and
+`validate_structure(&mut PgConnection)` checks relation and sequence definitions, tenant RLS, columns, indexes, constraints, and
 `append_batch` signature, output and implementation in one catalog query. An installer
 can call it once per verification transaction, including a read-only snapshot. The
 caller owns the connection, deadline and outer commit or rollback. Catalog probes render
 definitions under a local catalog search path with identifier quoting set to its default.
 They restore the caller’s settings before returning, including on admission failure. If a
 probe on a borrowed transaction is interrupted before cleanup is acknowledged,
-roll back that transaction or retire the connection. Role and RLS admission
-run on the actual runtime connection at startup.
+roll back that transaction or retire the connection.
 
-`PgAudit::new` validates the actual Audit pool's role, schema, RLS, ACLs and functions.
+Both Audit constructors run this structural check on the supplied pool.
 Ledger mode validates Ledger storage on the same lease, including for a one-connection pool.
 For a different borrowed runtime, call `validate_connection(connection, control)` or
-`validate_in(message_transaction, integrity)` during startup using its **actual** credential/connection.
+`validate_in(message_transaction, integrity)` during startup on its own connection.
 The latter inherits the original message owner's budget; both restore the caller’s session settings and retain the same connection and outer transaction. Hosts must bound server
 execution and retire unconfirmed connections after cancellation.
 
 Database engines, controlled deployment roles and trusted host infrastructure are inside the
-trust boundary. Stop and drain relevant writers before schema/role changes, validate the new
-configuration, then resume. Failure keeps service closed. Ordinary operations do not inspect
-catalogs or promise to detect arbitrary administrator GRANT/DDL before the next method call.
+trust boundary. Drain writers before a schema change and validate the new structure before
+resuming. The host configures grants. A structurally valid database can pass startup checks
+with missing grants; PostgreSQL checks SELECT and EXECUTE when the operation runs.
 SQL permissions/RLS, tenant scope, canonical identity and data/Ledger integrity still apply.
 Product authorization and revocation remain live at their separately defined business boundary.
 This is not protection against a database controller or a WORM guarantee.
 
-Read-only hosts use `PgAuditReader` with a separately provisioned credential that has SELECT but no Audit or Ledger append-function authority, including inherited/SET-role authority. It shares the full structural admission and existing bounded page/verified-window/read-transaction implementations, but exposes no append or writer handle. The host owns the pool, deadlines and re-admission after controlled changes.
+`PgAuditReader` exposes bounded pages, verified windows and tenant-scoped read callbacks.
+All three run in PostgreSQL read-only transactions, including when the pool login can append.
 
 ## Borrow an existing SQLx transaction
 
@@ -170,7 +165,7 @@ follow input order; repeated identical identities return the same record and onl
 inserted occurrence has `inserted=true`. Different bytes conflict. Empty input does no DB work.
 New rows return their database-assigned position and reuse the admitted body. Exact replays are checked in a subsequent statement snapshot. Ledger signs new identities in first-occurrence order under one same-chain lock.
 
-The host admits the actual borrowed credential at startup, configures tenant and server timeouts,
+The host validates storage on the borrowed connection at startup, configures tenant and server timeouts,
 and owns isolation, commit/rollback and connection quarantine. The adapter never acquires a second
 connection or changes GUCs. Propagate any error and roll back the whole transaction. Under stronger
 isolation, competing writes can cause serialization failure; only the host retries the transaction.
