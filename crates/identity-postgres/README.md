@@ -4,7 +4,13 @@
 
 ## 全新安装与权限
 
-在 PostgreSQL 17 上按所选 RSS revision 安装事务消息 schema，再以独立的 NOLOGIN、NOSUPERUSER、NOBYPASSRLS owner 安装 Audit schema。选择 Ledger 时一并安装 Ledger schema，并赋予实际写入角色对应的读取和函数执行权限。由宿主迁移程序以安装权限执行 install 和 grant_profile，后者包括 Plain 所需的 Audit schema USAGE、记录读取与 append_batch 函数执行权限。在安装事务内 SET LOCAL ROLE 到实际目标角色再调用 verify_profile。该入口核对 Identity 的 schema 与权限，连接 Authority 时在同一事务中核验所选 Audit 存储结构，实际追加由 PostgreSQL 检查授权。日常服务使用 Runtime 角色；Maintenance 只执行初始化和维护动作；Provisioning 在调用方拥有的目标事务内工作。各角色以自己的凭据运行启动探针。schema、授权 SQL 和签名均随本 crate 提交。
+在 PostgreSQL 17 上按所选 RSS revision 安装事务消息 schema，再以独立的 NOLOGIN、NOSUPERUSER、NOBYPASSRLS owner 安装 Audit schema。选择 Ledger 时一并安装 Ledger schema，并赋予实际写入角色对应的读取和函数执行权限。宿主在安装事务中执行 `install`，按用途调用 `grant_profile`、`grant_platform_subject_admission`（包含来源元数据授权）、`grant_profile_source_admission` 或 `grant_personnel_fact_read`。`grant_profile` 包含 Plain Audit 追加所需的授权。
+
+Runtime、Access 和 Inventory 可以各用一个普通 LOGIN，两两共享，或由同一受信服务共用。将对应授权直接授予 LOGIN，或授予其自动继承的角色。每个持有共享凭据的服务都拥有合并后的数据库权限。需要数据库强制只读时，为读取服务使用独立 LOGIN，仅授予对应读取权限。人员事实读取只需要 schema USAGE 和有界读取函数的 EXECUTE；宿主在每次调用前授权请求的人员字段。
+
+安装核验和 Access 启动调用 `verify_storage_on(connection, instance)`，也可以在迁移事务内 `SET LOCAL ROLE` 后核验。Runtime、Maintenance 和 Provisioning 构造器在带围栏的原事务中核验同一存储契约、实例及所选 Audit 结构。Inventory 启动在真实服务连接上调用 `verify_personnel_connection(connection)`；读取函数在宿主事务内核对实例和租户。两种核验都检查结构签名、强制 RLS、受控函数所有者和运行角色的安全边界。
+
+PostgreSQL 在执行具体操作时核对业务授权。构造成功后，缺少建账权限的 Provisioning 调用仍会在写入时返回权限拒绝，宿主负责回滚原事务。Runtime 与 Maintenance 的公开操作各自受构造时选择的用途约束。
 
 如需复算 schema-signature.sha256，在一次性空 PG 中执行 migrations/0001_authority.sql，再以 search_path=pg_catalog 执行 src/schema-signature.sql。嵌入宿主可调用 schema_signature 在自己的连接上计算相同结果。生产安装调用库的公开 API。
 

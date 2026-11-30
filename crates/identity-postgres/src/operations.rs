@@ -261,6 +261,7 @@ impl Authority {
         actor: AuthenticatedSession,
         deadline: Deadline,
     ) -> Result<(AuthenticatedSession, LoginKey), AuthorityError> {
+        self.require_runtime()?;
         let key = actor.key;
         let checks = self.session_checks.clone();
         let (actor, name) = self.read_sql(actor.binding, deadline, move |c|Box::pin(async move {

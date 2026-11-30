@@ -11,7 +11,7 @@ pub enum ProfileSourceAdmissionError {
     Rejected,
     #[error("profile source storage contract invalid")]
     Invariant,
-    #[error(transparent)]
+    #[error("profile source admission storage failure: {0}")]
     Storage(#[from] rss_transactional_messaging_postgres::PgError),
 }
 impl From<sqlx::Error> for ProfileSourceAdmissionError {

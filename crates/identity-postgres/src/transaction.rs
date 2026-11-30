@@ -179,16 +179,16 @@ impl Authority {
             .await
             .fold(
                 Ok,
-                |e| Err(AuthorityError::NotStarted(e.kind().into())),
+                |e| Err(AuthorityError::NotStarted(e.into())),
                 |e| {
                     Err(if e.kind() == MessagingErrorKind::Conflict {
                         AuthorityError::Rejected
                     } else {
-                        AuthorityError::RolledBack(e.kind().into())
+                        AuthorityError::RolledBack(e.into())
                     })
                 },
-                |e| Err(AuthorityError::RollbackFailed(e.kind().into())),
-                |e| Err(AuthorityError::CommitUnknown(e.kind().into())),
+                |e| Err(AuthorityError::RollbackFailed(e.into())),
+                |e| Err(AuthorityError::CommitUnknown(e.into())),
                 |_| Err(AuthorityError::Fenced),
             )
     }

@@ -9,7 +9,7 @@ use rss_identity_core::account::{LoginKey, Password, SecurityAction};
 use rss_request_context::Deadline;
 
 impl Authority {
-    /// Initialize an admitted tenant once using its independently held maintenance identity.
+    /// Initialize an admitted tenant once through a maintenance Authority.
     pub async fn initialize(
         &self,
         binding: ExecutionBinding,

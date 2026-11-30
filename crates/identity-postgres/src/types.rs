@@ -178,6 +178,8 @@ impl Budget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StorageFailure {
+    #[error("database permission denied")]
+    PermissionDenied,
     #[error("temporarily unavailable")]
     Transient,
     #[error("invalid operation")]
@@ -190,6 +192,16 @@ pub enum StorageFailure {
     Invariant,
     #[error("deadline elapsed")]
     DeadlineElapsed,
+}
+impl From<rss_transactional_messaging_postgres::PgError> for StorageFailure {
+    fn from(error: rss_transactional_messaging_postgres::PgError) -> Self {
+        match error {
+            rss_transactional_messaging_postgres::PgError::PermissionDenied(_) => {
+                Self::PermissionDenied
+            }
+            other => other.kind().into(),
+        }
+    }
 }
 impl From<rss_transactional_messaging::error::MessagingErrorKind> for StorageFailure {
     fn from(k: rss_transactional_messaging::error::MessagingErrorKind) -> Self {
