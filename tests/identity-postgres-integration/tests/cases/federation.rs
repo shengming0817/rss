@@ -146,6 +146,15 @@ pub async fn credential_maintenance(f: &Fixture) -> anyhow::Result<()> {
         Err(unavailable)
     );
 
+    tx.rollback().await?;
+    credential_query_failure(f).await
+}
+
+async fn credential_query_failure(f: &Fixture) -> anyhow::Result<()> {
+    let tenant = f.key.tenant;
+    let correct = credential_keys();
+    let mut tx = f.owner.begin().await?;
+    fence(&mut tx, binding(tenant)).await?;
     sqlx::query(
         "ALTER TABLE identity_authority.provider_credentials RENAME TO unavailable_credentials",
     )
@@ -153,7 +162,9 @@ pub async fn credential_maintenance(f: &Fixture) -> anyhow::Result<()> {
     .await?;
     assert_eq!(
         correct.reencrypt_tenant(&mut tx, f.instance, tenant).await,
-        Err(unavailable)
+        Err(CredentialMaintenanceError::Authority(
+            AuthorityError::Unavailable
+        ))
     );
     tx.rollback().await?;
 
