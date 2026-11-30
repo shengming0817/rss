@@ -22,23 +22,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 pub enum PgStorageContractFailure {
     /// Version or retention policy do not match this adapter.
     Policy,
-    /// Runtime role isolation do not match this adapter.
-    RuntimeRole,
-    /// Relay role posture do not match this adapter.
-    RelayRole,
     /// Column types or nullability do not match this adapter.
     Columns,
     /// Constraint definitions or unique keys do not match this adapter.
     Constraints,
     /// Column defaults or generated identity do not match this adapter.
     Defaults,
-    /// Runtime table, sequence, schema or ownership permissions do not match this adapter.
-    RuntimeAcl,
-    /// Relay table, sequence or schema permissions do not match this adapter.
-    RelayAcl,
     /// Row-security policy descriptors do not match this adapter.
     RlsPolicy,
-    /// Definer ownership, search path or execution permissions do not match this adapter.
+    /// Definer ownership, search path or function definitions do not match this adapter.
     Functions,
 }
 impl PgStorageContractFailure {
@@ -46,13 +38,9 @@ impl PgStorageContractFailure {
     pub const fn as_label(self) -> &'static str {
         match self {
             Self::Policy => "policy",
-            Self::RuntimeRole => "runtime_role",
-            Self::RelayRole => "relay_role",
             Self::Columns => "columns",
             Self::Constraints => "constraints",
             Self::Defaults => "defaults",
-            Self::RuntimeAcl => "runtime_acl",
-            Self::RelayAcl => "relay_acl",
             Self::RlsPolicy => "rls_policy",
             Self::Functions => "functions",
         }
@@ -60,13 +48,9 @@ impl PgStorageContractFailure {
     fn from_label(label: &str) -> Option<Self> {
         match label {
             "policy" => Some(Self::Policy),
-            "runtime_role" => Some(Self::RuntimeRole),
-            "relay_role" => Some(Self::RelayRole),
             "columns" => Some(Self::Columns),
             "constraints" => Some(Self::Constraints),
             "defaults" => Some(Self::Defaults),
-            "runtime_acl" => Some(Self::RuntimeAcl),
-            "relay_acl" => Some(Self::RelayAcl),
             "rls_policy" => Some(Self::RlsPolicy),
             "functions" => Some(Self::Functions),
             _ => None,
@@ -117,7 +101,7 @@ pub enum PgError {
     /// The locked Outbox head or its proposed corruption evidence could not be verified.
     #[error("PostgreSQL Outbox integrity evidence could not be verified")]
     OutboxIntegrity,
-    /// Own schema or effective permissions do not match this adapter.
+    /// Component schema does not match this adapter.
     #[error("incompatible transactional messaging storage contract: {}", .0.as_label())]
     IncompatibleStorageContract(PgStorageContractFailure),
     /// Own schema could not be inspected because required objects or permissions are absent.
@@ -137,7 +121,6 @@ pub enum PgError {
 impl PgError {
     pub(crate) fn probe(source: sqlx::Error) -> Self {
         match Self::from(source) {
-            Self::PermissionDenied(source) => Self::StorageContractProbe(source),
             Self::Operation {
                 kind: MessagingErrorKind::Invariant,
                 source,
@@ -296,8 +279,7 @@ pub enum PgTransactionFault {
 pub(crate) enum Profile {
     Runtime,
     BodyMaintenance,
-    Producer,
-    Consumer,
+    #[cfg(feature = "recovery")]
     Recovery,
     #[cfg(feature = "recovery")]
     Dr,
@@ -350,32 +332,13 @@ impl PgRuntime {
         Ok(())
     }
 
-    /// Connect and validate only this package's schema and effective permissions.
+    /// Connect and validate only this package's schema.
     pub async fn connect<C: ExecutionTimer + 'static>(
         config: PgConfig,
         timer: C,
         storage: StorageIdentity,
     ) -> Result<Self, PgError> {
         Self::connect_profile(config, timer, storage, Profile::Runtime).await
-    }
-    /// Connect a producer that only writes business state and appends/reads its tenant Outbox.
-    /// Requires no Inbox privileges and rejects effective relay function EXECUTE grants.
-    /// Schema, definer isolation, tenant RLS and execution fencing remain fully checked.
-    pub async fn connect_producer<C: ExecutionTimer + 'static>(
-        config: PgConfig,
-        timer: C,
-        storage: StorageIdentity,
-    ) -> Result<Self, PgError> {
-        Self::connect_profile(config, timer, storage, Profile::Producer).await
-    }
-    /// Connect a relay/Inbox consumer without permission to author Outbox messages.
-    /// Producer function EXECUTE must also be absent from every SET-accessible role.
-    pub async fn connect_consumer<C: ExecutionTimer + 'static>(
-        config: PgConfig,
-        timer: C,
-        storage: StorageIdentity,
-    ) -> Result<Self, PgError> {
-        Self::connect_profile(config, timer, storage, Profile::Consumer).await
     }
     async fn check_outbox_storage(&self, cutoff: Deadline) -> Result<(), PgError> {
         let mut query = sqlx::query_scalar::<_, bool>(include_str!("outbox_storage_probe.sql"));
@@ -387,7 +350,7 @@ impl PgRuntime {
             "reclaim_published_bodies",
             "outbox_source_intact",
         ] {
-            query = query.bind(crate::consumer_profile::function_body(
+            query = query.bind(crate::install::function_body(
                 crate::MIGRATION_SQL,
                 name,
             )?);
@@ -413,7 +376,7 @@ impl PgRuntime {
             "archive_claim",
             "archive_purge",
         ] {
-            query = query.bind(crate::consumer_profile::function_body(
+            query = query.bind(crate::install::function_body(
                 crate::MIGRATION_SQL,
                 name,
             )?);
@@ -465,7 +428,7 @@ impl PgRuntime {
         })
         .await??;
         let reserve = u32::from(
-            matches!(profile, Profile::Runtime | Profile::Consumer) && config.max_connections > 1,
+            profile == Profile::Runtime && config.max_connections > 1,
         );
         let runtime = Self {
             ordinary_slots: Arc::new(Semaphore::new((config.max_connections - reserve) as usize)),
@@ -480,8 +443,7 @@ impl PgRuntime {
             fault: std::sync::atomic::AtomicU8::new(0),
         };
         let probe_result: Result<(), PgError> = async {
-            crate::fence::probe(&runtime, profile, cutoff).await?;
-            runtime.check_relay_role(cutoff).await?;
+            crate::fence::probe(&runtime, cutoff).await?;
             // Keep the additional catalog probe out of every caller's inline startup future.
             Box::pin(runtime.check_outbox_storage(cutoff)).await?;
             Box::pin(runtime.check_outbox_policy(cutoff)).await?;
@@ -501,16 +463,12 @@ impl PgRuntime {
             if profile == Profile::BodyMaintenance {
                 return crate::body_maintenance::check(&runtime, cutoff).await;
             }
-            let recovery_operator = profile == Profile::Recovery;
-            let refresh_head = crate::consumer_profile::function_body(
+            let refresh_head = crate::install::function_body(
                 crate::MIGRATION_SQL,
                 "refresh_outbox_head",
             )?;
             let failure = within(&runtime.timer, cutoff, |_| async {
                 sqlx::query_scalar::<_, String>(include_str!("probe.sql"))
-                    .bind(recovery_operator)
-                    .bind(profile == Profile::Producer)
-                    .bind(profile == Profile::Consumer)
                     .bind(refresh_head)
                     .fetch_optional(&runtime.pool)
                     .await
@@ -528,7 +486,7 @@ impl PgRuntime {
                 return Err(PgError::IncompatibleStorageContract(reason));
             }
             #[cfg(feature = "recovery")]
-            if recovery_operator {
+            if profile == Profile::Recovery {
                 crate::recovery::check(
                     &runtime,
                     true,
@@ -547,27 +505,6 @@ impl PgRuntime {
         }
 
         Ok(runtime)
-    }
-
-    // All public profiles share this definer, including those that skip the ordinary schema probe.
-    async fn check_relay_role(&self, cutoff: Deadline) -> Result<(), PgError> {
-        let valid = within(&self.timer, cutoff, |_| async {
-            sqlx::query_scalar::<_, bool>(include_str!("relay_role.sql"))
-                .fetch_one(&self.pool)
-                .await
-        })
-        .await?
-        .map_err(PgError::probe)?;
-        if !valid {
-            let reason = PgStorageContractFailure::RelayRole;
-            tracing::warn!(
-                phase = "probe",
-                reason = reason.as_label(),
-                "PostgreSQL storage contract rejected"
-            );
-            return Err(PgError::IncompatibleStorageContract(reason));
-        }
-        Ok(())
     }
 
     /// Execute one tenant-bound transaction under one cutoff, including settlement.

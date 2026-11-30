@@ -16,13 +16,13 @@ use rss_transactional_messaging_recovery::{
 };
 use std::sync::Arc;
 
-/// Verified permission to atomically capture protected consumer dead letters.
+/// Handle for atomically capturing protected consumer dead letters.
 pub struct PgRecoveryCapture<K> {
     pub(crate) runtime: Arc<PgRuntime>,
     key: Arc<K>,
 }
 impl<K: Aead + Send + Sync> PgRecoveryCapture<K> {
-    /// Validate capture schema, RLS and effective permissions before selecting recovery consumption.
+    /// Validate capture schema and RLS before selecting recovery consumption.
     pub async fn new(
         runtime: Arc<PgRuntime>,
         key: Arc<K>,
@@ -136,7 +136,7 @@ pub(crate) async fn check(
     .await
     .map_err(|_| Error::Deadline)?
     .map_err(|source| match PgError::probe(source) {
-        PgError::PermissionDenied(_) | PgError::StorageContractProbe(_) => Error::StorageContract,
+        PgError::StorageContractProbe(_) => Error::StorageContract,
         other => error(other),
     })?;
     if valid {

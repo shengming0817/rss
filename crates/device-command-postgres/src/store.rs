@@ -11,19 +11,17 @@ pub struct PgStore {
     supersede_batch_size: BatchLimit,
 }
 impl PgStore {
-    /// Validate component storage/role on the caller's configured transaction.
-    /// All later transactions must use this same database and runtime role.
+    /// Validate component storage on the caller's configured transaction.
+    /// All later transactions must belong to the writer's runtime.
     /// `supersede_batch_size` bounds each page within one atomic authority transaction.
-    /// `callers` declares the complete component caller set, including this runtime's login.
     pub async fn new(
         tx: &mut PgTransaction<'_>,
         outbox: PgOutboxWriter,
         clock: crate::CommandClock,
-        callers: &crate::CallerRoles,
         supersede_batch_size: BatchLimit,
     ) -> Result<Self, PgError> {
         outbox.validate_transaction(tx)?;
-        crate::probe::validate(tx, callers).await?;
+        crate::probe::validate(tx).await?;
         Ok(Self {
             outbox,
             clock,

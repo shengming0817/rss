@@ -9,7 +9,7 @@ pub use body_maintenance::{
 };
 mod config;
 mod consumer;
-mod consumer_profile;
+mod install;
 mod envelope;
 mod fence;
 mod inbox;
@@ -28,7 +28,7 @@ pub use config::{PgConfig, PgPassword, PgPrivateCa, PgPrivateCaError};
 pub use consumer::{
     ConsumerRecoveryMode, PgConsumerEffect, PgConsumerEffectFailure, PgConsumerTx, ReceiptOnly,
 };
-pub use consumer_profile::grant_consumer;
+pub use install::grant_consumer;
 pub use inbox::{PgClaimPermit, PgInboxClaim, PgInboxStore};
 pub use outbox::{OutboxWakeup, PgOutboxClaim, PgOutboxScanBudget, PgOutboxStore, PgOutboxWriter};
 #[cfg(feature = "integration")]

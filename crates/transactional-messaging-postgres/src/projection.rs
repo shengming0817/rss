@@ -147,32 +147,19 @@ pub struct PgLocalProjection<H, K> {
 
 impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K> {
     /// Bind existing capture authority, exact ingress identity, and explicit lease budgets.
-    pub async fn new(
+    pub fn new(
         capture: PgRecoveryCapture<K>,
         group: ConsumerGroup,
         domain: MessagingDomain,
         effect: H,
         delivery: DeliveryBudget,
         renewal: LeaseRenewalPolicy,
-        deadline: OperationDeadline,
     ) -> Result<Self, PgError> {
         if !renewal.fits(delivery.lease_ttl()) {
             return Err(PgError::InvalidLeaseDuration);
         }
         let runtime = capture.runtime.clone();
         let inbox = PgInboxStore::new(runtime.clone(), renewal)?;
-        let cutoff = Deadline::from_timeout(&runtime.timer, deadline.timeout())
-            .map_err(|_| PgError::invariant())?;
-        let valid = within(&runtime.timer, cutoff, |_| async {
-            let _slot = runtime.ordinary_slot().await?;
-            sqlx::query_scalar::<_,bool>("SELECT has_function_privilege(current_user,'rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)','EXECUTE') AND NOT EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND (has_function_privilege(r.oid,'rss_transactional_messaging.append_outbox(bytea,jsonb)','EXECUTE') OR has_function_privilege(r.oid,'rss_transactional_messaging.prepare_outbox_partitions(jsonb)','EXECUTE')))")
-                .fetch_one(&runtime.pool).await
-        }).await??;
-        if !valid {
-            return Err(PgError::IncompatibleStorageContract(
-                crate::PgStorageContractFailure::RuntimeAcl,
-            ));
-        }
         Ok(Self {
             outbox: PgOutboxStore::new(runtime.clone(), domain.clone(), delivery)?,
             inbox,

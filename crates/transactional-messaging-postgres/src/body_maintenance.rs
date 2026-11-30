@@ -65,13 +65,12 @@ pub struct PublishedBodyPage {
     /// Resume after this sequence. A byte-blocked body stays ahead of it.
     pub next_seq: i64,
 }
-/// Separate maintenance credential and private transaction owner. No ordinary runtime
-/// profile acquires the release capability. Cancellation never proves rollback.
+/// Published body maintenance with a privately owned pool. Cancellation never proves rollback.
 pub struct PgPublishedBodyMaintenance {
     runtime: PgRuntime,
 }
 impl PgPublishedBodyMaintenance {
-    /// Connect a maintenance-only login with EXECUTE on check_execution and
+    /// Connect a maintenance handle with EXECUTE on check_execution and
     /// reclaim_published_bodies(bigint,bigint,integer,bigint), plus schema USAGE.
     pub async fn connect<C: ExecutionTimer + 'static>(
         config: PgConfig,
@@ -132,7 +131,7 @@ impl PgPublishedBodyMaintenance {
 }
 pub(crate) async fn check(runtime: &PgRuntime, cutoff: Deadline) -> Result<(), PgError> {
     let body =
-        crate::consumer_profile::function_body(crate::MIGRATION_SQL, "reclaim_published_bodies")?;
+        crate::install::function_body(crate::MIGRATION_SQL, "reclaim_published_bodies")?;
     let valid = within(&runtime.timer, cutoff, |_| async {
         sqlx::query_scalar::<_, bool>(include_str!("body_maintenance_probe.sql"))
             .bind(body)

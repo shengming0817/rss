@@ -10,7 +10,7 @@ pub struct PgArchiveRepository {
     retired_scan_limit: u16,
 }
 impl PgArchiveRepository {
-    /// Validate the archive schema and a dedicated, least-privilege archive role.
+    /// Validate the archive schema on its dedicated pool.
     pub async fn connect<C: ExecutionTimer + 'static>(
         config: PgConfig,
         timer: C,

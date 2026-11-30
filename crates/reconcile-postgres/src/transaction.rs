@@ -1,6 +1,5 @@
 //! ref: launchbadge/sqlx sqlx-core/src/transaction.rs and pool/inner.rs@v0.9.0
 //! ref: baseline 5b63e10 adapters/postgres/src/cotx/settlement.rs
-use crate::probe::Identity;
 use futures::future::BoxFuture;
 use rss_reconcile::{Control, Error, ErrorKind, Scope, Timer};
 use rss_request_context::TenantId;
@@ -29,19 +28,17 @@ struct Admission<P> {
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
-    identity: Identity,
     operations: Arc<Mutex<TaskTracker>>,
     #[cfg(feature = "integration")]
     pub(crate) fault: Arc<std::sync::atomic::AtomicU8>,
 }
 impl PgStore {
-    /// Adopt a runtime pool after checking schema identity, RLS and role separation.
+    /// Adopt a runtime pool after checking schema structure and tenant RLS.
     /// No migrations or role grants are executed.
     pub async fn new<T: Timer>(pool: PgPool, control: &Control<'_, T>) -> Result<Self, Error> {
-        let identity = control.run(crate::probe::validate(&pool)).await?;
+        control.run(crate::probe::validate(&pool)).await?;
         Ok(Self {
             pool,
-            identity,
             operations: Arc::new(Mutex::new(TaskTracker::new())),
 
             #[cfg(feature = "integration")]
@@ -213,7 +210,7 @@ impl<P: Send + 'static> PgOperation<'_, P> {
             .fault
             .swap(0, std::sync::atomic::Ordering::SeqCst);
         let result = async {
-            setup(&mut tx, tenant, timeout, &self.store.identity).await?;
+            setup(&mut tx, tenant, timeout).await?;
             operation(
                 &mut context,
                 &mut PgTransaction {
@@ -335,19 +332,17 @@ async fn setup(
     connection: &mut PgConnection,
     tenant: TenantId,
     timeout: Duration,
-    identity: &Identity,
 ) -> Result<(), Error> {
     let millis = i32::try_from(timeout.as_millis().max(1))
         .map_err(|_| Error::new(ErrorKind::InvalidInput))?
         .to_string();
-    let valid: bool = sqlx::query_scalar("SELECT session_user::text=$3 AND current_user::text=$4 AND current_database()::text=$5, set_config('rss.tenant_id',$1,true), set_config('statement_timeout',$2,true), set_config('lock_timeout',$2,true)")
-        .bind(tenant.to_string()).bind(millis).bind(&identity.login).bind(&identity.role).bind(&identity.database)
-        .fetch_one(connection).await.map_err(map_sql)?;
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::new(ErrorKind::StorageContract))
-    }
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true), set_config('statement_timeout',$2,true), set_config('lock_timeout',$2,true)")
+        .bind(tenant.to_string())
+        .bind(millis)
+        .execute(connection)
+        .await
+        .map_err(map_sql)?;
+    Ok(())
 }
 pub(crate) fn map_sql(error: sqlx::Error) -> Error {
     let kind = classify(&error);
