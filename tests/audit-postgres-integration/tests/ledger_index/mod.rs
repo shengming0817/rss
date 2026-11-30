@@ -72,6 +72,29 @@ async fn admission(
     sqlx::raw_sql("CREATE OPERATOR CLASS public.fixture_int8_ops FOR TYPE bigint USING btree FAMILY pg_catalog.integer_ops AS STORAGE bigint")
         .execute(admin).await?;
     PgAuditReader::new(reader.clone(), Integrity::Plain, control).await?;
+    let separate = PgAudit::new(reader.clone(), Integrity::Plain, write_budget()?, control).await?;
+    let t = TenantId::parse("ab000000-0000-4000-8000-000000000001")?;
+    let page = committed(
+        separate
+            .read_page(Cursor::start(t), ReadLimit::new(1, 131072)?, control)
+            .await,
+    )?;
+    assert_eq!(page.records().len(), 1);
+    let record = separate
+        .prepare(event(t, "index", "denied", vec![1])?, control)
+        .await?;
+    rolled_back(separate.append(&record, control).await, |error| {
+        matches!(
+            error,
+            Error::Storage {
+                kind: rss_audit_postgres::StorageFailure::Permanent,
+                ..
+            }
+        )
+    });
+    let absent: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM rss_audit.records WHERE tenant_id=$1::uuid AND event_id='denied')")
+        .bind(t.to_string()).fetch_one(admin).await?;
+    assert!(absent);
     for drift in [
         None,
         Some(

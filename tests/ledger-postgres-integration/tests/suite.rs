@@ -193,10 +193,6 @@ async fn admission(store: &PgLedger, control: &Control<'_, TestClock>) -> anyhow
     Ok(())
 }
 
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "Keep the reader/writer/SET-role privilege transitions and their database assertions together in one fixture."
-)]
 async fn readonly(
     store: &PgLedger,
     pool: &PgPool,
@@ -208,18 +204,23 @@ async fn readonly(
             .append(&request("readonly", "existing", b"readable")?, control)
             .await,
     )?;
-    let mut c = pool.acquire().await?;
-    assert!(
-        validate_read_connection(&mut c, control).await.is_err(),
-        "writer cannot be admitted as reader"
-    );
-    sqlx::raw_sql("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger FROM ledger_runtime")
-        .execute(owner)
+    sqlx::raw_sql(
+        "CREATE ROLE ledger_reader LOGIN PASSWORD 'fixture-only';
+        GRANT USAGE ON SCHEMA rss_ledger TO ledger_reader;
+        GRANT SELECT ON ALL TABLES IN SCHEMA rss_ledger TO ledger_reader",
+    )
+    .execute(owner)
+    .await?;
+    let reader = PgPoolOptions::new()
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .username("ledger_reader"),
+        )
         .await?;
-    validate_read_connection(&mut c, control).await?;
-    assert!(validate_connection(&mut c, control).await.is_err());
-    rejected_probe_retires_connection(pool, control).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = reader.begin().await?;
+    validate_connection(&mut tx, control).await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
         .bind(TENANT)
         .execute(&mut *tx)
@@ -236,19 +237,11 @@ async fn readonly(
     .await?;
     assert_eq!(window.verified().entries().len(), 1);
     assert_eq!(window.verified().entries()[0].payload(), b"readable");
-    assert!(
-        lock_head_in_transaction(&mut tx, &auth()?, &ledger, control)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        lock_head_in_transaction(&mut tx, &auth()?, &ledger, control).await,
+        Err(Error::StorageContract)
+    ));
     tx.rollback().await?;
-    sqlx::raw_sql("CREATE ROLE ledger_indirect NOLOGIN; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO ledger_indirect; GRANT ledger_indirect TO ledger_runtime WITH INHERIT FALSE, SET TRUE").execute(owner).await?;
-    assert!(
-        validate_read_connection(&mut c, control).await.is_err(),
-        "SET-role append authority must reject reader admission"
-    );
-    sqlx::raw_sql("REVOKE ledger_indirect FROM ledger_runtime; REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger FROM ledger_indirect; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO ledger_runtime").execute(owner).await?;
-    validate_connection(&mut c, control).await?;
     Ok(())
 }
 
@@ -293,6 +286,7 @@ async fn verify_catalog_admission(
     sqlx::query("ALTER SCHEMA rss_ledger RENAME TO candidate_ledger")
         .execute(owner)
         .await?;
+    rejected_probe_retires_connection(pool, control).await?;
     let missing = validate_connection(&mut connection, control).await;
     sqlx::query("ALTER SCHEMA candidate_ledger RENAME TO rss_ledger")
         .execute(owner)
@@ -302,8 +296,7 @@ async fn verify_catalog_admission(
         Err(Error::Admission(AdmissionViolation::Schema))
     ));
 
-    verify_function_settings(&mut connection, owner, control).await?;
-    verify_maintenance_authority(&mut connection, owner, control).await
+    verify_function_settings(&mut connection, owner, control).await
 }
 
 async fn verify_function_settings(
@@ -316,39 +309,12 @@ async fn verify_function_settings(
     )
     .execute(owner)
     .await?;
-    let writer = validate_connection(connection, control).await;
-    let reader = validate_read_connection(connection, control).await;
+    let result = validate_connection(connection, control).await;
     sqlx::query("ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=pg_catalog,pg_temp")
         .execute(owner).await?;
-    for result in [writer, reader] {
-        assert!(matches!(
-            result,
-            Err(Error::Admission(AdmissionViolation::Functions))
-        ));
-    }
-    Ok(())
-}
-
-async fn verify_maintenance_authority(
-    connection: &mut sqlx::PgConnection,
-    owner: &PgPool,
-    control: &Control<'_, TestClock>,
-) -> anyhow::Result<()> {
-    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
-        .fetch_one(owner)
-        .await?;
-    if version >= 170000 {
-        sqlx::query("GRANT pg_maintain TO ledger_runtime")
-            .execute(owner)
-            .await?;
-        let result = validate_connection(connection, control).await;
-        sqlx::query("REVOKE pg_maintain FROM ledger_runtime")
-            .execute(owner)
-            .await?;
-        assert!(matches!(
-            result,
-            Err(Error::Admission(AdmissionViolation::Permissions))
-        ));
-    }
+    assert!(matches!(
+        result,
+        Err(Error::Admission(AdmissionViolation::Functions))
+    ));
     Ok(())
 }

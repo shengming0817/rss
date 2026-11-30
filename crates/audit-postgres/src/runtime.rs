@@ -66,8 +66,7 @@ impl PgAudit {
             .run(Stage::Acquire, async {
                 let connection = pool.acquire().await?;
                 let mut lease = Lease::new(connection);
-                validate_storage(&mut lease.connection, &integrity, control)
-                    .await?;
+                validate_storage(&mut lease.connection, &integrity, control).await?;
                 lease.confirmed = true;
                 Ok(())
             })

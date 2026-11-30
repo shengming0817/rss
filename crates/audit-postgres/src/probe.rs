@@ -1,8 +1,6 @@
 use crate::{AdmissionViolation as Violation, Error, MIGRATION_SQL};
 use rss_request_context::TenantId;
-use sqlx::{
-    Connection, PgConnection, Postgres, Row, Transaction, postgres::PgRow,
-};
+use sqlx::{Connection, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 
 pub(crate) async fn tenant(connection: &mut PgConnection, expected: TenantId) -> Result<(), Error> {
     let setting: Option<String> =
@@ -43,7 +41,9 @@ pub(crate) async fn inspect(connection: &mut PgConnection) -> Result<(), Error> 
     let query = sqlx::query(include_str!("structure.sql"))
         .bind(append_body)
         .bind(expected)
-        .bind("(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)");
+        .bind(
+            "(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)",
+        );
     let row = query.fetch_one(connection).await?;
     check(
         &row,

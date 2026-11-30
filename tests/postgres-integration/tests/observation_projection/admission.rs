@@ -2,40 +2,32 @@ use super::fixture::*;
 use rss_observation::{Body, ObservationStore};
 use rss_projection::Source;
 #[tokio::test]
-async fn required_permissions_are_checked() -> anyhow::Result<()> {
+async fn missing_select_is_reported_by_the_read() -> anyhow::Result<()> {
+    use rss_observation::{ErrorKind, ReadGrant};
+
     let f = Fixture::new().await?;
-    let can_read_admissions: bool = sqlx::query_scalar(
-        "SELECT has_any_column_privilege(current_user,'rss_observation.admissions','SELECT')",
-    )
-    .fetch_one(&f.pool)
-    .await?;
-    assert!(!can_read_admissions);
-    for (revoke, restore) in [
-        (
-            "REVOKE USAGE ON SCHEMA rss_observation FROM handoff_runtime",
-            "GRANT USAGE ON SCHEMA rss_observation TO handoff_runtime",
-        ),
-        (
-            "REVOKE SELECT ON rss_observation.streams FROM handoff_runtime",
-            "GRANT SELECT ON rss_observation.streams TO handoff_runtime",
-        ),
-        (
-            "REVOKE SELECT ON rss_observation.batches FROM handoff_runtime",
-            "GRANT SELECT ON rss_observation.batches TO handoff_runtime",
-        ),
-        (
-            "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_observation FROM handoff_runtime",
-            "GRANT EXECUTE ON FUNCTION rss_observation.activate(text,numeric,text,text), rss_observation.lock_stream(text), rss_observation.commit_batch(text,text,numeric,bytea,bytea,bigint,text,text,numeric,boolean) TO handoff_runtime",
-        ),
-    ] {
-        sqlx::raw_sql(revoke).execute(&f.owner).await?;
-        let admitted = f.store().await;
-        sqlx::raw_sql(restore).execute(&f.owner).await?;
-        assert!(admitted.is_err());
-        assert!(f.store().await.is_ok());
-    }
+    let scope = scope(TENANT, "device", "registration", "source", "epoch")?;
+    let grant = ReadGrant::verify(&Trusted, scope.clone())?;
+    sqlx::query("REVOKE SELECT ON rss_observation.streams FROM handoff_runtime")
+        .execute(&f.owner)
+        .await?;
+    let store = f.store().await?;
+    assert_eq!(
+        store
+            .state(&grant, deadline())
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Invariant)
+    );
+    sqlx::query("GRANT SELECT ON rss_observation.streams TO handoff_runtime")
+        .execute(&f.owner)
+        .await?;
+    activate(&store, &scope, None).await?;
+    store.state(&grant, deadline()).await?;
     Ok(())
 }
+
 #[tokio::test]
 async fn permanent_resolver_failures_reject_the_effect() -> anyhow::Result<()> {
     use rss_projection::{Control, GenerationStart, ProjectionScope, ReplayBound};

@@ -58,6 +58,17 @@ pub async fn roles(f: &Fixture) -> anyhow::Result<()> {
 }
 
 pub async fn check_delegation(f: &Fixture) -> anyhow::Result<()> {
+    let mut shared = f.owner.begin().await?;
+    sqlx::raw_sql("GRANT MAINTAIN ON rss_audit.records TO identity_maintenance; SET LOCAL ROLE identity_maintenance")
+        .execute(&mut *shared).await?;
+    rss_identity_postgres::verify_profile(
+        &mut shared,
+        rss_identity_postgres::AuthorityProfile::Maintenance,
+        f.instance,
+    )
+    .await?;
+    shared.rollback().await?;
+
     // Check a non-inherited catalog grant using a disposable NOLOGIN role.
     let mut tx = f.owner.begin().await?;
     sqlx::raw_sql("CREATE ROLE identity_probe_test NOLOGIN; GRANT SELECT ON identity_authority.schema_version TO identity_probe_test WITH GRANT OPTION; GRANT identity_probe_test TO identity_maintenance WITH INHERIT FALSE, SET TRUE; SET LOCAL ROLE identity_maintenance")

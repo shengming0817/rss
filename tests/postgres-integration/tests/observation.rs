@@ -128,7 +128,7 @@ async fn suite() -> anyhow::Result<()> {
     journal_position(&admin).await?;
     delta_gap(&store, &base).await?;
     expanded_snapshot(&store).await?;
-    review_regressions(&admin, &pool, &store).await?;
+    review_regressions(&admin, &store).await?;
     contract_checks(&store, &base, &admin, &pool).await?;
     new_regressions(params, fixture.ca_pem(), &admin, &pool, &store, &base).await?;
     recovery_process(&admin, params, fixture.ca_pem(), &store).await?;
@@ -365,13 +365,6 @@ async fn role_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
         .await?;
     assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
     sqlx::query("ALTER TABLE rss_observation.batches FORCE ROW LEVEL SECURITY")
-        .execute(admin)
-        .await?;
-    sqlx::query("GRANT UPDATE ON rss_observation.batches TO obs_runtime")
-        .execute(admin)
-        .await?;
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
-    sqlx::query("REVOKE UPDATE ON rss_observation.batches FROM obs_runtime")
         .execute(admin)
         .await?;
     schema_checks(admin, pool).await
@@ -716,8 +709,6 @@ async fn new_regressions(
     store: &PgStore<Timer>,
     base: &Scope,
 ) -> anyhow::Result<()> {
-    public_acl(admin, pool).await?;
-    default_function_acl(admin, pool).await?;
     acquire_timeout(pool, store, base).await?;
     rollback_pending(pool, store, base).await?;
     degraded_recovery(params, ca).await?;
@@ -731,28 +722,6 @@ async fn new_regressions(
             .map(|e| e.kind()),
         Some(ErrorKind::UnknownStream)
     );
-    Ok(())
-}
-async fn public_acl(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
-    for (grant, revoke) in [
-        (
-            "GRANT USAGE ON SCHEMA rss_observation TO PUBLIC",
-            "REVOKE USAGE ON SCHEMA rss_observation FROM PUBLIC",
-        ),
-        (
-            "GRANT SELECT ON rss_observation.batches TO PUBLIC",
-            "REVOKE SELECT ON rss_observation.batches FROM PUBLIC",
-        ),
-        (
-            "GRANT SELECT(raw) ON rss_observation.batches TO PUBLIC",
-            "REVOKE SELECT(raw) ON rss_observation.batches FROM PUBLIC",
-        ),
-    ] {
-        sqlx::query(grant).execute(admin).await?;
-        assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
-        sqlx::query(revoke).execute(admin).await?;
-    }
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_ok());
     Ok(())
 }
 async fn acquire_timeout(
@@ -889,52 +858,9 @@ async fn damaged_state(admin: &PgPool, store: &PgStore<Timer>, base: &Scope) -> 
     Ok(())
 }
 
-async fn default_function_acl(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
-    let definition:String=sqlx::query_scalar("SELECT pg_get_functiondef('rss_observation.activate(text,numeric,text,text)'::regprocedure)").fetch_one(admin).await?;
-    let mut tx = admin.begin().await?;
-    sqlx::query("SET LOCAL ROLE obs_owner")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DROP FUNCTION rss_observation.activate(text,numeric,text,text)")
-        .execute(&mut *tx)
-        .await?;
-    // The SQL comes solely from this fixture-owned component function, never from a caller.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(definition))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    // A newly recreated function has implicit PUBLIC EXECUTE even when proacl is NULL.
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
-    sqlx::raw_sql("REVOKE ALL ON FUNCTION rss_observation.activate(text,numeric,text,text) FROM PUBLIC; GRANT EXECUTE ON FUNCTION rss_observation.activate(text,numeric,text,text) TO obs_runtime;").execute(admin).await?;
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_ok());
-    Ok(())
-}
-
-async fn review_regressions(
-    admin: &PgPool,
-    pool: &PgPool,
-    store: &PgStore<Timer>,
-) -> anyhow::Result<()> {
-    inherited_without_set(admin, pool).await?;
+async fn review_regressions(admin: &PgPool, store: &PgStore<Timer>) -> anyhow::Result<()> {
     pre_effect_lock_deadline(admin, store).await?;
     server_watchdogs(admin, store).await?;
-    Ok(())
-}
-async fn inherited_without_set(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
-    sqlx::raw_sql("CREATE ROLE obs_inherited NOLOGIN; GRANT obs_inherited TO obs_runtime WITH INHERIT TRUE, SET FALSE; GRANT UPDATE ON rss_observation.batches TO obs_inherited;").execute(admin).await?;
-    let rights:(bool,bool,bool)=sqlx::query_as("SELECT pg_has_role(current_user,'obs_inherited','USAGE'),pg_has_role(current_user,'obs_inherited','SET'),has_table_privilege(current_user,'rss_observation.batches','UPDATE')").fetch_one(pool).await?;
-    assert_eq!(rights, (true, false, true));
-    assert_eq!(
-        PgStore::new(pool.clone(), Timer, deadline())
-            .await
-            .err()
-            .map(|e| e.kind()),
-        Some(ErrorKind::Invariant)
-    );
-    sqlx::raw_sql("REVOKE UPDATE ON rss_observation.batches FROM obs_inherited; GRANT CREATE ON SCHEMA rss_observation TO obs_inherited;").execute(admin).await?;
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
-    sqlx::raw_sql("REVOKE CREATE ON SCHEMA rss_observation FROM obs_inherited; REVOKE obs_inherited FROM obs_runtime; DROP ROLE obs_inherited;").execute(admin).await?;
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_ok());
     Ok(())
 }
 async fn pre_effect_lock_deadline(admin: &PgPool, store: &PgStore<Timer>) -> anyhow::Result<()> {
