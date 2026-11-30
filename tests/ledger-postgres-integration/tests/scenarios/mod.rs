@@ -424,10 +424,10 @@ async fn exhaustion(
     control: &Control<'_, TestClock>,
 ) -> anyhow::Result<()> {
     // Independently authenticated max-sequence fixture: exercise signed SQL range exhaustion.
-    sqlx::query("INSERT INTO rss_ledger.heads VALUES($1::uuid,'exhausted','fixture-key',1,9223372036854775807,decode($2,'hex'))")
-        .bind(TENANT).bind("393718760c147493c7e504e8753d2912e4a28c44d2aac6d8d8550debf55e2983").execute(owner).await?;
-    sqlx::query("INSERT INTO rss_ledger.entries VALUES($1::uuid,'exhausted','last',9223372036854775807,decode(repeat('00',32),'hex'),decode($2,'hex'),''::bytea,1,'fixture-key')")
-        .bind(TENANT).bind("393718760c147493c7e504e8753d2912e4a28c44d2aac6d8d8550debf55e2983").execute(owner).await?;
+    sqlx::query("INSERT INTO rss_ledger.heads VALUES($1::uuid,'exhausted','fixture-key',2,9223372036854775807,decode($2,'hex'))")
+        .bind(TENANT).bind("c642ee6a288c909a6d5661b1b4f0c9c070597b7030633a2f34650b790b0b50e8").execute(owner).await?;
+    sqlx::query("INSERT INTO rss_ledger.entries VALUES($1::uuid,'exhausted','last',9223372036854775807,decode(repeat('00',32),'hex'),decode($2,'hex'),''::bytea,2,'fixture-key',decode(repeat('00',32),'hex'))")
+        .bind(TENANT).bind("c642ee6a288c909a6d5661b1b4f0c9c070597b7030633a2f34650b790b0b50e8").execute(owner).await?;
     let r = request("exhausted", "new", b"")?;
     assert!(matches!(
         observe(store.append(&r, control).await),
@@ -545,8 +545,8 @@ async fn definer_scope(
     control: &Control<'_, TestClock>,
 ) -> anyhow::Result<()> {
     for statement in [
-        "SELECT rss_ledger.prepare_append($1::uuid,'cross-sql','fixture-key',1::smallint)",
-        "SELECT rss_ledger.insert_entries($1::uuid,'cross-sql','fixture-key',1::smallint,ARRAY['r'],ARRAY[0::bigint],ARRAY[decode(repeat('00',32),'hex')],ARRAY[decode(repeat('00',32),'hex')],ARRAY[''::bytea])",
+        "SELECT rss_ledger.prepare_append($1::uuid,'cross-sql','fixture-key',2::smallint)",
+        "SELECT rss_ledger.insert_entries($1::uuid,'cross-sql','fixture-key',2::smallint,ARRAY['r'],ARRAY[0::bigint],ARRAY[decode(repeat('00',32),'hex')],ARRAY[decode(repeat('00',32),'hex')],ARRAY[''::bytea],ARRAY[decode(repeat('00',32),'hex')])",
     ] {
         let result: LocalTxAttempt<Committed<()>, Error> = store
             .local_tx(TenantId::parse(TENANT)?, control, move |tx| {

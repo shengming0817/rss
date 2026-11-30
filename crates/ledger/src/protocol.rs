@@ -1,7 +1,8 @@
 //! ref: RustCrypto/MACs hmac/src/lib.rs@hmac-v0.12.1
 use crate::*;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// One exact key identity and injected secret. Key rotation is owned by the product.
@@ -29,23 +30,51 @@ impl Authenticator {
     }
     /// Exact canonical authentication input, suitable for independent protocol implementations.
     pub fn canonical_bytes(entry: &Entry) -> Result<Vec<u8>, Error> {
-        let mut bytes = Vec::with_capacity(entry.encoded_len() - entry.tag().as_bytes().len());
+        Self::head_bytes(
+            entry.ledger(),
+            entry.sequence(),
+            entry.key_id(),
+            &entry.body_digest(),
+        )
+    }
+
+    fn head_bytes(
+        ledger: &LedgerId,
+        seq: Sequence,
+        key: &KeyId,
+        digest: &[u8; 32],
+    ) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
         bytes.extend_from_slice(b"rss.ledger.entry\0");
-        bytes.extend_from_slice(&entry.encoding().get().to_be_bytes());
-        bytes.extend_from_slice(&entry.ledger().tenant().octets());
-        field(&mut bytes, entry.ledger().chain().as_str())?;
-        bytes.extend_from_slice(&entry.sequence().get().to_be_bytes());
-        field(&mut bytes, entry.record_id().as_str())?;
-        field(&mut bytes, entry.key_id().as_str())?;
-        bytes.extend_from_slice(entry.previous_tag().as_bytes());
-        bytes.extend_from_slice(
-            &u64::try_from(entry.payload().len())
-                .map_err(|_| Error::InvalidInput)?
-                .to_be_bytes(),
-        );
-        bytes.extend_from_slice(entry.payload());
+        bytes.extend_from_slice(&EncodingVersion::V2.get().to_be_bytes());
+        bytes.extend_from_slice(&ledger.tenant().octets());
+        field(&mut bytes, ledger.chain().as_str())?;
+        bytes.extend_from_slice(&seq.get().to_be_bytes());
+        field(&mut bytes, key.as_str())?;
+        bytes.extend_from_slice(digest);
         Ok(bytes)
     }
+
+    /// Resume only after authenticating the locked tail at the supplied coordinates.
+    /// The storage adapter must compute the digest from the actual tail in its lock scope.
+    pub fn appender_from_digest<'a>(
+        &'a self,
+        ledger: &'a LedgerId,
+        seq: Sequence,
+        tag: AuthenticationTag,
+        digest: &[u8; 32],
+    ) -> Result<ChainAppender<'a>, Error> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| Error::InvalidKey)?;
+        mac.update(&Self::head_bytes(ledger, seq, self.key_id(), digest)?);
+        mac.verify_slice(tag.as_bytes())
+            .map_err(|_| Error::Authentication)?;
+        Ok(ChainAppender {
+            auth: self,
+            ledger,
+            tail: Some((seq, tag)),
+        })
+    }
+
     fn mac(&self, entry: &Entry) -> Result<Hmac<Sha256>, Error> {
         if entry.key_id() != &self.key_id {
             return Err(Error::UnsupportedKey);
@@ -168,12 +197,17 @@ impl ChainAppender<'_> {
             Some((seq, tag)) => (seq.next()?, tag),
             None => (Sequence::new(0), AuthenticationTag::genesis()),
         };
+        let mut salt = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut salt)
+            .map_err(|_| Error::Entropy)?;
         let mut entry = Entry::from_parts(
             request.clone(),
+            salt,
             sequence,
             previous,
             AuthenticationTag::genesis(),
-            EncodingVersion::V1,
+            EncodingVersion::V2,
             self.auth.key_id.clone(),
         );
         #[cfg(feature = "integration")]
@@ -181,6 +215,21 @@ impl ChainAppender<'_> {
         entry.tag = AuthenticationTag::new(self.auth.mac(&entry)?.finalize().into_bytes().into());
         self.tail = Some((sequence, entry.tag()));
         Ok(entry)
+    }
+}
+impl Entry {
+    /// Commitment to the original record ID, predecessor and complete body.
+    pub fn body_digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"rss.ledger.body\0");
+        hash.update(self.salt());
+        let id = self.record_id().as_str().as_bytes();
+        hash.update((id.len() as u32).to_be_bytes());
+        hash.update(id);
+        hash.update(self.previous_tag().as_bytes());
+        hash.update((self.payload().len() as u64).to_be_bytes());
+        hash.update(self.payload());
+        hash.finalize().into()
     }
 }
 fn field(bytes: &mut Vec<u8>, value: &str) -> Result<(), Error> {

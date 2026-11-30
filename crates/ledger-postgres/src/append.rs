@@ -140,7 +140,7 @@ async fn locked_signer<'a>(
     ledger: &'a LedgerId,
 ) -> Result<ChainAppender<'a>, Error> {
     let head =
-        sqlx::query("SELECT seq,tag FROM rss_ledger.prepare_append($1::uuid,$2,$3,1::smallint)")
+        sqlx::query("SELECT seq,tag FROM rss_ledger.prepare_append($1::uuid,$2,$3,2::smallint)")
             .bind(ledger.tenant().to_string())
             .bind(ledger.chain().as_str())
             .bind(auth.key_id().as_str())
@@ -206,7 +206,7 @@ async fn persist(
         .collect();
     let tags: Vec<_> = entries.iter().map(|e| *e.tag().as_bytes()).collect();
     let payloads: Vec<_> = entries.iter().map(Entry::payload).collect();
-    sqlx::query("SELECT rss_ledger.insert_entries($1::uuid,$2,$3,1::smallint,$4,$5,$6,$7,$8)")
+    sqlx::query("SELECT rss_ledger.insert_entries($1::uuid,$2,$3,2::smallint,$4,$5,$6,$7,$8,$9)")
         .bind(ledger.tenant().to_string())
         .bind(ledger.chain().as_str())
         .bind(auth.key_id().as_str())
@@ -215,6 +215,12 @@ async fn persist(
         .bind(previous.iter().map(|v| v.as_slice()).collect::<Vec<_>>())
         .bind(tags.iter().map(|v| v.as_slice()).collect::<Vec<_>>())
         .bind(payloads)
+        .bind(
+            entries
+                .iter()
+                .map(|e| e.salt().as_slice())
+                .collect::<Vec<_>>(),
+        )
         .execute(c)
         .await
         .map_err(sql_error)?;

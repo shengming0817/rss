@@ -51,7 +51,7 @@ async fn business<T: ExecutionTimer>(store: &PgLedger, request: AppendRequest, c
 
 `StagedAppend` 不是提交证明；只有外层 `Committed<T>` 回执确认独立事务提交。回执构造器私有。
 独立重试按稳定身份返回原始记录和认证值，不增加序号；同身份不同 payload 冲突。
-同链批可通过 `append_batch_in_transaction` 或消息事务 `append_batch_in` 追加，按输入顺序返回暂存的序号和新增标志。单条和批量共用追加实现。批初始化时认证起始链尾，历史 ID 命中时另外验证对应条目，每组最多 32 个请求集合查重和持久化，全部使用同一实际事务。显式授予写函数的宿主使用 `rss_ledger.prepare_append(uuid,text,text,smallint)` 和 `rss_ledger.insert_entries(uuid,text,text,smallint,text[],bigint[],bytea[],bytea[],bytea[])`。
+同链批可通过 `append_batch_in_transaction` 或消息事务 `append_batch_in` 追加，按输入顺序返回暂存的序号和新增标志。单条和批量共用追加实现。批初始化时认证起始链尾，历史 ID 命中时另外验证对应条目，每组最多 32 个请求集合查重和持久化，全部使用同一实际事务。显式授予写函数的宿主使用 `rss_ledger.prepare_append(uuid,text,text,smallint)` 和 `rss_ledger.insert_entries(uuid,text,text,smallint,text[],bigint[],bytea[],bytea[],bytea[],bytea[])`。
 
 身份/配置检查和记录认证先于幂等返回。同链行锁、checked 分配、写入和链头更新保持在同一个事务。
 PG 序号范围为 `0..=i64::MAX`，耗尽显式拒绝。
@@ -147,7 +147,7 @@ SQL 权限、RLS、租户与数据完整性检查仍生效；产品业务撤权�
 `ReadLimit::new(records, max_encoded_bytes)` 两项必填，分别接受 1..=1024 条和
 1..=i64::MAX 字节；旧单参数构造器已删除，所有调用方必须显式选择预算。
 条数不含前驱，字节预算包含完整前驱与全部请求记录，按 core 的 `Entry::encoded_len()` 计费：
-127 字节 V1 固定开销加 chain/record/key 的 UTF-8 字节及 payload 字节，包含记录自身 tag。
+159 字节 V2 固定开销加 chain/record/key 的 UTF-8 字节及 payload 字节，包含记录自身 tag。
 
 单条 SQL 在同一快照读取 head 和范围内的数量、字段长度，先验证小型元数据并评估总预算。
 长度阶段只汇总标量，不物化 payload；失败只传回小型状态行，通过后才返回完整记录。

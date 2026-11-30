@@ -98,6 +98,7 @@ fn verified_window_rechecks_audit_identity() -> Result<(), Box<dyn std::error::E
     )?;
     let tampered = Entry::from_parts(
         tampered_request,
+        *entry.salt(),
         entry.sequence(),
         entry.previous_tag(),
         entry.tag(),

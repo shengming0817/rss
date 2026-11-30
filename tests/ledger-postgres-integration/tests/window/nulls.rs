@@ -28,7 +28,7 @@ pub(super) async fn run(
         ),
         (
             "ALTER TABLE rss_ledger.heads ALTER COLUMN encoding_version DROP NOT NULL; UPDATE rss_ledger.heads SET encoding_version=NULL WHERE chain_id='window-nulls'",
-            "UPDATE rss_ledger.heads SET encoding_version=1 WHERE chain_id='window-nulls'; ALTER TABLE rss_ledger.heads ALTER COLUMN encoding_version SET NOT NULL",
+            "UPDATE rss_ledger.heads SET encoding_version=2 WHERE chain_id='window-nulls'; ALTER TABLE rss_ledger.heads ALTER COLUMN encoding_version SET NOT NULL",
         ),
     ] {
         sqlx::raw_sql(damage).execute(owner).await?;

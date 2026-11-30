@@ -78,7 +78,7 @@ pub(crate) async fn lock_head(
     auth: &Authenticator,
     ledger: &LedgerId,
 ) -> Result<(), Error> {
-    sqlx::query("SELECT 1 FROM rss_ledger.prepare_append($1::uuid,$2,$3,1::smallint)")
+    sqlx::query("SELECT 1 FROM rss_ledger.prepare_append($1::uuid,$2,$3,2::smallint)")
         .bind(ledger.tenant().to_string())
         .bind(ledger.chain().as_str())
         .bind(auth.key_id().as_str())
@@ -125,7 +125,7 @@ pub(crate) async fn window(
         .bind(end)
         .bind(limit.encoded_bytes)
         .bind(auth.key_id().as_str())
-        .bind(i64::try_from(V1_ENTRY_FIXED_BYTES).map_err(|_| Error::StorageContract)?)
+        .bind(i64::try_from(V2_ENTRY_FIXED_BYTES).map_err(|_| Error::StorageContract)?)
         .bind(i64::try_from(MAX_PAYLOAD_BYTES).map_err(|_| Error::StorageContract)?)
         .fetch(connection);
     let mut header = None;
@@ -232,6 +232,9 @@ pub(crate) fn decode(row: PgRow) -> Result<Entry, Error> {
     .map_err(|_| Error::StorageContract)?;
     Ok(Entry::from_parts(
         request,
+        row.try_get::<&[u8], _>("salt")?
+            .try_into()
+            .map_err(|_| Error::StorageContract)?,
         decode_sequence(row.try_get("seq").map_err(|_| Error::StorageContract)?)?,
         AuthenticationTag::from_bytes(
             &row.try_get::<Vec<u8>, _>("previous_tag")

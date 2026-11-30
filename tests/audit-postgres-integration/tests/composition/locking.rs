@@ -162,7 +162,7 @@ async fn assert_head_locked(pool: &PgPool) -> anyhow::Result<()> {
     .execute(&mut *tx)
     .await?;
     let result =
-        sqlx::query("SELECT rss_ledger.prepare_append($1::uuid,$2,'audit-fixture',1::smallint)")
+        sqlx::query("SELECT rss_ledger.prepare_append($1::uuid,$2,'audit-fixture',2::smallint)")
             .bind(tenant()?.to_string())
             .bind(AUDIT_CHAIN_ID)
             .execute(&mut *tx)

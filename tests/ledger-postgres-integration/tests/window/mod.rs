@@ -19,7 +19,7 @@ fn query(
         .bind(start.saturating_add(i64::from(count) - 1))
         .bind(budget)
         .bind("fixture-key")
-        .bind(rss_ledger::V1_ENTRY_FIXED_BYTES as i64)
+        .bind(rss_ledger::V2_ENTRY_FIXED_BYTES as i64)
         .bind(rss_ledger::MAX_PAYLOAD_BYTES as i64)
 }
 
@@ -306,8 +306,8 @@ async fn malformed(
             1,
         ),
         (
-            "ALTER TABLE rss_ledger.entries DROP CONSTRAINT entries_encoding_version_check; UPDATE rss_ledger.entries SET encoding_version=2 WHERE chain_id='window-malformed';",
-            "UPDATE rss_ledger.entries SET encoding_version=1 WHERE chain_id='window-malformed' AND $1::bytea IS NOT NULL",
+            "ALTER TABLE rss_ledger.entries DROP CONSTRAINT entries_encoding_version_check; UPDATE rss_ledger.entries SET encoding_version=3 WHERE chain_id='window-malformed';",
+            "UPDATE rss_ledger.entries SET encoding_version=2 WHERE chain_id='window-malformed' AND $1::bytea IS NOT NULL",
             2,
         ),
     ] {
@@ -350,7 +350,7 @@ async fn restore_constraint(
             Observed::RolledBack(Error::Protocol(rss_ledger::Error::UnsupportedKey))
         )),
         _ => {
-            sqlx::raw_sql("ALTER TABLE rss_ledger.entries ADD CONSTRAINT entries_encoding_version_check CHECK(encoding_version=1)").execute(owner).await?;
+            sqlx::raw_sql("ALTER TABLE rss_ledger.entries ADD CONSTRAINT entries_encoding_version_check CHECK(encoding_version=2)").execute(owner).await?;
             assert!(matches!(
                 result,
                 Observed::RolledBack(Error::Protocol(rss_ledger::Error::UnsupportedEncoding))
