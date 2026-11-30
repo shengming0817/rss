@@ -116,6 +116,15 @@ async fn connect(f: &Fixture, role: &str) -> Result<PgConnection> {
     Ok(PgConnection::connect_with(&options).await?)
 }
 
+async fn tenant_transaction(
+    c: &mut PgConnection,
+    tenant: TenantId,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = c.begin().await?;
+    fence(&mut tx, binding(tenant)).await?;
+    Ok(tx)
+}
+
 fn kdf() -> Result<Arc<PasswordKdf>> {
     Ok(Arc::new(PasswordKdf::new(
         NonZeroUsize::MIN,
@@ -174,8 +183,7 @@ async fn access_admission(
     provider: ProviderId,
 ) -> Result<()> {
     let mut access = connect(f, login_role).await?;
-    let mut tx = access.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(&mut access, f.key.tenant).await?;
     verify_storage_on(&mut tx, f.instance).await?;
     admit_platform_subject_on(&mut tx, f.instance, subject, None).await?;
     let source = admit_profile_source_on(
@@ -198,8 +206,7 @@ async fn dedicated_federated_subject(
     let service = oidc::service(f);
     let subject = federated_binding(f, local, &service, provider).await?;
     let mut access = connect(f, "svc_0_0_1").await?;
-    let mut tx = access.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(&mut access, f.key.tenant).await?;
     let version = admit_platform_subject_on(&mut tx, f.instance, &subject, None).await?;
     admit_platform_subject_on(&mut tx, f.instance, &subject, Some(version)).await?;
     tx.commit().await?;
@@ -213,8 +220,7 @@ async fn dedicated_federated_subject(
             deadline(),
         )
         .await?;
-    let mut tx = access.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(&mut access, f.key.tenant).await?;
     assert!(matches!(
         admit_platform_subject_on(&mut tx, f.instance, &subject, Some(version)).await,
         Err(PlatformSubjectAdmissionError::Rejected)
@@ -252,8 +258,7 @@ async fn federated_binding(
 async fn personnel_value(f: &Fixture, login_role: &str) -> Result<()> {
     let mut reader = connect(f, login_role).await?;
     verify_personnel_connection(&mut reader).await?;
-    let mut tx = reader.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(&mut reader, f.key.tenant).await?;
     let page = read_field(&mut tx, f, f.instance, f.key.tenant, "displayName").await?;
     let [fact] = page.items.as_slice() else {
         anyhow::bail!("expected the requested principal")
@@ -356,8 +361,7 @@ async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId
 
 async fn dedicated_reader_cannot_write(f: &Fixture) -> Result<()> {
     let mut reader = connect(f, "svc_0_0_2").await?;
-    let mut tx = reader.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(&mut reader, f.key.tenant).await?;
     let denied = sqlx::query("UPDATE identity_authority.accounts SET enabled=false WHERE false")
         .execute(&mut *tx)
         .await
@@ -372,8 +376,7 @@ async fn dedicated_reader_cannot_write(f: &Fixture) -> Result<()> {
 }
 
 async fn reject_wrong_scope_or_field(f: &Fixture, shared: &mut PgConnection) -> Result<()> {
-    let mut tx = shared.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(shared, f.key.tenant).await?;
     let other = InstanceId::generate();
     assert_eq!(
         verify_storage_on(&mut tx, other).await,
@@ -402,8 +405,7 @@ async fn expired_profile_and_disabled_provider(
 ) -> Result<()> {
     sqlx::query("UPDATE identity_authority.profile_observations SET observed_at=1,expires_at=2 WHERE source='local'")
         .execute(&f.owner).await?;
-    let mut tx = shared.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(shared, f.key.tenant).await?;
     let page = read_field(&mut tx, f, f.instance, f.key.tenant, "displayName").await?;
     assert_eq!(
         (page.items[0].status, &page.items[0].value),
@@ -432,8 +434,7 @@ async fn disabled_subject(
         .bind(f.key.principal.as_uuid())
         .execute(&f.owner)
         .await?;
-    let mut tx = shared.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(shared, f.key.tenant).await?;
     assert!(matches!(
         admit_platform_subject_on(&mut tx, f.instance, subject, None).await,
         Err(PlatformSubjectAdmissionError::Rejected)
@@ -467,8 +468,7 @@ async fn denied_subject_function(
     shared: &mut PgConnection,
     subject: &PlatformBinding,
 ) -> Result<()> {
-    let mut tx = shared.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(shared, f.key.tenant).await?;
     assert!(matches!(
         admit_platform_subject_on(&mut tx, f.instance, subject, None).await,
         Err(PlatformSubjectAdmissionError::Storage(
@@ -484,8 +484,7 @@ async fn denied_provider_function(
     shared: &mut PgConnection,
     provider: ProviderId,
 ) -> Result<()> {
-    let mut tx = shared.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(shared, f.key.tenant).await?;
     assert!(matches!(
         admit_profile_source_on(
             &mut tx,
@@ -504,8 +503,7 @@ async fn denied_provider_function(
 
 async fn denied_personnel_function(f: &Fixture, shared: &mut PgConnection) -> Result<()> {
     verify_personnel_connection(shared).await?;
-    let mut tx = shared.begin().await?;
-    fence(&mut tx, binding(f.key.tenant)).await?;
+    let mut tx = tenant_transaction(shared, f.key.tenant).await?;
     admit_profile_source_on(
         &mut tx,
         f.instance,
