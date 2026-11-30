@@ -225,6 +225,31 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     assert_eq!(f.events().await?, events_before_rollback);
     borrowed_failures(f, &runtime, &service, &actor, target).await?;
     assert_eq!(super::sessions::ledger_state(f).await?, before_rollback);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "REVOKE SELECT ON identity_authority.sessions FROM {role}"
+    )))
+    .execute(&f.owner)
+    .await?;
+    let outcome = runtime
+        .local_tx_until(binding(target), deadline(), move |tx| {
+            Box::pin(async move {
+                host_authorization(tx).await?;
+                match service.authorize_in(tx, actor).await {
+                    Err(ProvisioningError::Storage(error)) => Err(error),
+                    result => Ok(result.is_ok()),
+                }
+            })
+        })
+        .await;
+    assert!(outcome.fold(
+        |_| false,
+        |_| false,
+        |e| matches!(e, PgError::PermissionDenied(_)),
+        |_| false,
+        |_| false,
+        |_| false
+    ));
+    assert_eq!(f.events().await?, events_before_rollback);
     runtime.close().await;
     Ok(())
 }

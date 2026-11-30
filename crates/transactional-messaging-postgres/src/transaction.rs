@@ -973,6 +973,7 @@ impl PgTransaction<'_> {
     /// Its execution fence is checked and held through the outer commit or rollback.
     /// On success the original tenant and execution context are restored; `tenant_id`,
     /// `expected_epoch`, and outbox ownership never change. This grants no product authorization.
+    /// Return callback failures as `PgError` (SQLx errors convert with `?`).
     /// Errors or cancellation permanently prevent further SQL and commit on this view.
     pub async fn with_tenant_connection<T: Send, F>(
         &mut self,
@@ -980,7 +981,7 @@ impl PgTransaction<'_> {
         operation: F,
     ) -> Result<T, PgError>
     where
-        F: for<'a> FnOnce(&'a mut PgConnection) -> BoxFuture<'a, Result<T, sqlx::Error>> + Send,
+        F: for<'a> FnOnce(&'a mut PgConnection) -> BoxFuture<'a, Result<T, PgError>> + Send,
     {
         self.check_scope()?;
         // ref: sqlx-core 0.9.0 transaction.rs: mark unfinished before awaiting I/O.

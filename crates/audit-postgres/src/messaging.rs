@@ -134,6 +134,10 @@ impl From<Error> for PgError {
         // Preserve the original message owner's closed classification without an error side channel.
         let kind = match error {
             Error::Messaging(original) => return original,
+            Error::Storage {
+                kind: crate::StorageFailure::PermissionDenied,
+                source,
+            } => return Self::PermissionDenied(source),
             #[cfg(feature = "ledger")]
             Error::Ledger(original) => return original.into(),
             Error::WriteBusy => MessagingErrorKind::Transient,
@@ -170,7 +174,9 @@ mod tests {
     #[test]
     fn ledger_permission_denial_is_permanent() {
         let denied = Error::from(rss_ledger_postgres::Error::PermissionDenied);
-        assert_eq!(PgError::from(denied).kind(), MessagingErrorKind::Permanent);
+        let error = PgError::from(denied);
+        assert!(matches!(error, PgError::PermissionDenied(_)));
+        assert_eq!(error.kind(), MessagingErrorKind::Permanent);
     }
     #[test]
     fn preserves_all_owner_classifications() {

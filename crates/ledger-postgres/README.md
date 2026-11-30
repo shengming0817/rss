@@ -133,7 +133,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO application_runtime;
 ```
 
 安装与启动核验关系、列、约束、强制 RLS、租户策略以及函数签名、执行设置和函数体。
-部署方持有角色授权，PostgreSQL 在实际操作时检查所需权限。缺少授权时，Ledger 返回脱敏的 `PermissionDenied`，消息组合将其归类为 `Permanent`。产品负责业务授权与撤权。
+部署方持有角色授权，PostgreSQL 在实际操作时检查所需权限。缺少授权时，Ledger 返回脱敏的 `PermissionDenied`，消息组合保留权限拒绝，重试分类为 `Permanent`。产品负责业务授权与撤权。
 
 仅支持全新安装，无历史导入、升级或双读兼容；宿主持有安装执行。RecordId 最多 514 字节，ChainId/KeyId 仍为 255 字节。
 具有管理员或持钥权限的主体仍处于信任边界内；该模型不能宣称防管理员重写或 WORM。

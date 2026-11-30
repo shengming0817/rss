@@ -127,7 +127,7 @@ async fn check_separate_login(
         matches!(
             error,
             Error::Storage {
-                kind: rss_audit_postgres::StorageFailure::Permanent,
+                kind: rss_audit_postgres::StorageFailure::PermissionDenied,
                 ..
             }
         )

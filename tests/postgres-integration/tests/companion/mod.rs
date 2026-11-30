@@ -18,8 +18,8 @@ pub(super) async fn run(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyhow
     runtime.local_tx(crate::execution(target, 1), deadline(), move |tx| Box::pin(async move {
         assert_eq!(tx.expected_epoch(), crate::execution(target, 1).epoch());
         let scope: (String, String, String, String) = tx.with_tenant_connection(crate::execution(source, 2), |c| Box::pin(async move {
-            sqlx::query_as("SELECT current_setting('rss.tenant_id'),current_setting('rss.execution_epoch'),current_setting('rss.storage_target'),current_setting('rss.storage_lineage')")
-                .fetch_one(c).await
+            Ok(sqlx::query_as("SELECT current_setting('rss.tenant_id'),current_setting('rss.execution_epoch'),current_setting('rss.storage_target'),current_setting('rss.storage_lineage')")
+                .fetch_one(c).await?)
         })).await?;
         assert_eq!(scope, (source.to_string(), "2".into(), "01".repeat(16), "02".repeat(16)));
         assert_eq!(tx.tenant_id(), target);
@@ -124,7 +124,7 @@ async fn poison(
                     let _ = sent.send(());
                     std::future::pending::<()>().await;
                 }
-                Err::<(), _>(sqlx::Error::RowNotFound)
+                Err::<(), _>(sqlx::Error::RowNotFound.into())
             })
         }),
     );

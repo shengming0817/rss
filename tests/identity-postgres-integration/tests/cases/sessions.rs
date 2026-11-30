@@ -58,6 +58,30 @@ pub async fn audit_settlement(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     assert_eq!(f.events().await?, before);
     assert_eq!(ledger_state(f).await?, ledger_before);
     f.store.inspect_session(scope, old()?, deadline()).await?;
+    let append = if ledger {
+        "rss_ledger.insert_entries(uuid,text,text,smallint,text[],bigint[],bytea[],bytea[],bytea[])"
+    } else {
+        "rss_audit.append_batch(uuid,text[],text[],bigint[],bytea[],bigint[])"
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "REVOKE EXECUTE ON FUNCTION {append} FROM identity_runtime"
+    )))
+    .execute(&f.owner)
+    .await?;
+    assert!(matches!(
+        f.store.refresh_session(scope, old()?, deadline()).await,
+        Err(AuthorityError::RolledBack(
+            rss_identity_postgres::StorageFailure::PermissionDenied
+        ))
+    ));
+    assert_eq!(f.events().await?, before);
+    assert_eq!(ledger_state(f).await?, ledger_before);
+    f.store.inspect_session(scope, old()?, deadline()).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT EXECUTE ON FUNCTION {append} TO identity_runtime"
+    )))
+    .execute(&f.owner)
+    .await?;
     sqlx::raw_sql("CREATE FUNCTION public.reject_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture audit rejection'; END $$; CREATE TRIGGER reject_event BEFORE INSERT ON rss_audit.records FOR EACH ROW EXECUTE FUNCTION public.reject_event()").execute(&f.owner).await?;
     assert!(matches!(
         f.store.refresh_session(scope, old()?, deadline()).await,
