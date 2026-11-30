@@ -144,7 +144,7 @@ async fn producer(clock: &FakeClock) -> anyhow::Result<()> {
                 },
             )?,
         );
-        let (registration, _, mut completion) = worker.into_registration(
+        let (registration, _, completion) = worker.into_registration(
             binding()?,
             "example-relay",
             ShutdownBudget::new(Duration::from_secs(2))?,
@@ -156,22 +156,34 @@ async fn producer(clock: &FakeClock) -> anyhow::Result<()> {
         let mut startup = stack.startup()?;
         let _status = startup.stage_task_with_token(registration);
         startup.commit().finish();
-        let (early, notification) = tokio::select! {
-            result = &mut completion => (Some(result), Ok(())),
-            notified = tokio::time::timeout(Duration::from_secs(5), publisher.1.notified()) => (None, notified),
-        };
-        // Drain and inspect the typed result even when publication was never observed.
-        let shutdown = stack.shutdown().join().await;
-        let result = match early {
-            Some(result) => result,
-            None => completion.await,
-        };
-        result??;
-        notification?;
-        assert!(shutdown?.is_clean());
+        finish_relay(stack, completion, &publisher.1).await?;
         assert_eq!(store.settlements(), [OutboxDisposition::Published]);
         assert_eq!(publisher.0.load(Ordering::SeqCst), 1);
     }
+    Ok(())
+}
+
+#[cfg(feature = "managed-worker")]
+async fn finish_relay(
+    stack: rss_runtime::ShutdownStack,
+    mut completion: rss_transactional_messaging_runtime::relay::RelayCompletion<
+        rss_transactional_messaging::outbox::OutboxMessage,
+    >,
+    published: &tokio::sync::Notify,
+) -> anyhow::Result<()> {
+    let (early, notification) = tokio::select! {
+        result = &mut completion => (Some(result), Ok(())),
+        notified = tokio::time::timeout(Duration::from_secs(5), published.notified()) => (None, notified),
+    };
+    // Drain and inspect the typed result even when publication was never observed.
+    let shutdown = stack.shutdown().join().await;
+    let result = match early {
+        Some(result) => result,
+        None => completion.await,
+    };
+    result??;
+    notification?;
+    assert!(shutdown?.is_clean());
     Ok(())
 }
 

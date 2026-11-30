@@ -3,6 +3,24 @@ use super::*;
 use rss_transactional_messaging::message::*;
 use std::num::NonZeroUsize;
 
+// The preceding restore scenario installs this independently selected lineage and resets epoch 1.
+fn binding(epoch: i64) -> anyhow::Result<ExecutionBinding> {
+    Ok(ExecutionBinding::new(
+        StorageIdentity::new([1; 16], [3; 16])?,
+        tenant(),
+        Epoch::new(epoch)?,
+    ))
+}
+async fn fixture_tx(
+    owner: &sqlx::PgPool,
+    epoch: i64,
+) -> anyhow::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = owner.begin().await?;
+    sqlx::query("SELECT set_config('rss.execution_epoch',$1,true),set_config('rss.storage_lineage',repeat('03',16),true)")
+        .bind(epoch.to_string()).execute(&mut *tx).await?;
+    Ok(tx)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     PublishedTakeover,
@@ -181,7 +199,9 @@ async fn scenario(
             None
         );
     } else {
-        states::fixture_sql(owner, epoch, "UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp() WHERE domain='attempt-evidence'").await?;
+        let mut tx = fixture_tx(owner, epoch).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp() WHERE domain='attempt-evidence'").execute(&mut *tx).await?;
+        tx.commit().await?;
         if case == Case::ExpiredScan {
             expire_claim(owner, epoch, id).await?;
             assert!(
@@ -226,11 +246,7 @@ async fn scenario(
 }
 
 async fn expire_claim(owner: &sqlx::PgPool, epoch: i64, id: &MessageId) -> anyhow::Result<()> {
-    let mut tx = owner.begin().await?;
-    sqlx::query("SELECT set_config('rss.execution_epoch',$1,true)")
-        .bind(epoch.to_string())
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = fixture_tx(owner, epoch).await?;
     sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=clock_timestamp() WHERE message_id=$1 AND status='publishing'")
         .bind(id.as_str()).execute(&mut *tx).await?;
     tx.commit().await?;
