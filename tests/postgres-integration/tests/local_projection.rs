@@ -198,10 +198,13 @@ struct Fixture {
 }
 impl Fixture {
     async fn append(&self, id: &str, domain: &str) -> anyhow::Result<()> {
-        let writer = PgOutboxWriter::new(self.producer.clone(), MessagingDomain::parse(domain)?);
+        Self::append_on(&self.producer, id, domain).await
+    }
+    async fn append_on(runtime: &Arc<PgRuntime>, id: &str, domain: &str) -> anyhow::Result<()> {
+        let writer = PgOutboxWriter::new(runtime.clone(), MessagingDomain::parse(domain)?);
         let message = PendingMessage::new(message(id, domain)?);
         committed(
-            self.producer
+            runtime
                 .local_tx_with_context(
                     crate::execution(tenant(), 1),
                     deadline(),
@@ -241,23 +244,19 @@ impl Fixture {
         group: ConsumerGroup,
     ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
         let capture = PgRecoveryCapture::new(runtime, Arc::new(Key(1)), deadline()).await?;
-        Ok(Arc::new(
-            PgLocalProjection::new(
-                capture,
-                group,
-                domain,
-                effect,
-                DeliveryBudget::new(
-                    Duration::from_secs(2),
-                    Duration::from_millis(400),
-                    Duration::from_millis(400),
-                    Duration::from_millis(400),
-                )?,
-                LeaseRenewalPolicy::from_ttl(Duration::from_secs(2))?,
-                deadline(),
-            )
-            .await?,
-        ))
+        Ok(Arc::new(PgLocalProjection::new(
+            capture,
+            group,
+            domain,
+            effect,
+            DeliveryBudget::new(
+                Duration::from_secs(2),
+                Duration::from_millis(400),
+                Duration::from_millis(400),
+                Duration::from_millis(400),
+            )?,
+            LeaseRenewalPolicy::from_ttl(Duration::from_secs(2))?,
+        )?))
     }
     async fn state(&self, id: &str) -> anyhow::Result<(i64, i64, Option<String>, String)> {
         Ok(sqlx::query_as("SELECT (SELECT count(*) FROM public.effect_a WHERE id=$1),(SELECT count(*) FROM public.effect_b WHERE id=$1),(SELECT disposition FROM rss_transactional_messaging.inbox WHERE message_id=$1 AND consumer_group='projection'),(SELECT status FROM rss_transactional_messaging.outbox WHERE message_id=$1)")
@@ -352,7 +351,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         grant_consumer(&mut tx, "projection_worker").await?;
         tx.commit().await?;
     }
-    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_producer; GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO projection_producer; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO projection_producer;").execute(&owner).await?;
+    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_producer; GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO projection_producer; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO projection_producer,projection_worker;").execute(&owner).await?;
     sqlx::raw_sql("GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO projection_worker; CREATE TABLE public.effect_a(id text PRIMARY KEY); CREATE TABLE public.effect_b(id text PRIMARY KEY); GRANT INSERT ON public.effect_a TO projection_worker;").execute(&owner).await?;
     if candidate.is_none() {
         sqlx::raw_sql("GRANT SELECT ON public.effect_a TO projection_worker; GRANT SELECT,INSERT ON public.effect_b TO projection_worker").execute(&owner).await?;
@@ -369,7 +368,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         ))
     };
     let producer = Arc::new(
-        PgRuntime::connect_producer(
+        PgRuntime::connect(
             config("projection_producer")?,
             Timer::new(),
             fence_fixture::storage(),
@@ -378,7 +377,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
     );
     let worker_config = config("projection_worker")?;
     let worker = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             worker_config.clone(),
             Timer::new(),
             fence_fixture::storage(),
@@ -969,8 +968,7 @@ async fn cancellation_and_restart(f: &Fixture) -> anyhow::Result<()> {
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id='atomic-cancelled'").execute(&f.owner).await?;
     sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id='atomic-cancelled'").execute(&f.owner).await?;
     let runtime = Arc::new(
-        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-            .await?,
+        PgRuntime::connect(f.config.clone(), Timer::new(), fence_fixture::storage()).await?,
     );
     let capture = PgRecoveryCapture::new(runtime.clone(), Arc::new(Key(1)), deadline()).await?;
     let restarted = PgLocalProjection::new(
@@ -989,9 +987,7 @@ async fn cancellation_and_restart(f: &Fixture) -> anyhow::Result<()> {
             Duration::from_millis(400),
         )?,
         LeaseRenewalPolicy::from_ttl(Duration::from_secs(2))?,
-        deadline(),
-    )
-    .await?;
+    )?;
     assert_eq!(
         committed_projection(only(
             collect_batch(restarted.project_batch(
@@ -1020,7 +1016,7 @@ async fn cancellation_and_restart(f: &Fixture) -> anyhow::Result<()> {
 )]
 async fn pool_capacity(f: &Fixture) -> anyhow::Result<()> {
     let one = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             f.config.clone().with_pool_limits(0, 1),
             Timer::new(),
             fence_fixture::storage(),
@@ -1044,9 +1040,10 @@ async fn pool_capacity(f: &Fixture) -> anyhow::Result<()> {
         )),
         "a one-connection pool cannot renew while holding an effect connection"
     );
+    Fixture::append_on(&one, "single-connection", "pool-writes").await?;
     one.close().await;
     let runtime = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             f.config.clone().with_pool_limits(0, 2),
             Timer::new(),
             fence_fixture::storage(),
@@ -1090,6 +1087,13 @@ async fn pool_capacity(f: &Fixture) -> anyhow::Result<()> {
         }
     });
     gate.entered.notified().await;
+    let write = Fixture::append_on(&runtime, "pooled-producer", "pool-writes");
+    tokio::pin!(write);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut write)
+            .await
+            .is_err()
+    );
     let second = tokio::spawn(async move {
         only(
             collect_batch(b.project_batch(
@@ -1109,6 +1113,7 @@ async fn pool_capacity(f: &Fixture) -> anyhow::Result<()> {
         "capacity waiting must precede durable claiming"
     );
     gate.resume.notify_one();
+    write.await?;
     assert_eq!(
         committed_projection(first.await??)?.disposition(),
         TerminalDisposition::Succeeded
@@ -1290,7 +1295,7 @@ async fn drifted_dr_output(f: &Fixture) -> anyhow::Result<()> {
         GRANT EXECUTE ON FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid) TO projection_worker").execute(&mut *tx).await?;
     tx.commit().await?;
     let admitted =
-        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
+        PgRuntime::connect(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
     sqlx::raw_sql("DROP FUNCTION rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid);
         ALTER FUNCTION rss_transactional_messaging.saved_dr_status(uuid,bigint,uuid) RENAME TO local_projection_dr_status").execute(&f.owner).await?;
     assert!(matches!(

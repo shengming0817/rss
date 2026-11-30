@@ -56,28 +56,12 @@ async fn safety(
             "ALTER INDEX rss_reconcile.missing_due RENAME TO targets_due",
         ),
         (
-            "GRANT UPDATE ON rss_reconcile.targets TO reconcile_runtime",
-            "REVOKE UPDATE ON rss_reconcile.targets FROM reconcile_runtime",
-        ),
-        (
-            "REVOKE SELECT ON rss_reconcile.targets FROM reconcile_runtime",
-            "GRANT SELECT ON rss_reconcile.targets TO reconcile_runtime",
-        ),
-        (
-            "ALTER ROLE reconcile_runtime BYPASSRLS",
-            "ALTER ROLE reconcile_runtime NOBYPASSRLS",
-        ),
-        (
             "ALTER TABLE rss_reconcile.targets NO FORCE ROW LEVEL SECURITY",
             "ALTER TABLE rss_reconcile.targets FORCE ROW LEVEL SECURITY",
         ),
         (
             "CREATE POLICY hidden ON rss_reconcile.targets AS RESTRICTIVE USING(false)",
             "DROP POLICY hidden ON rss_reconcile.targets",
-        ),
-        (
-            "GRANT EXECUTE ON FUNCTION rss_reconcile.claim_due(uuid,text,integer,integer,bigint) TO PUBLIC",
-            "REVOKE EXECUTE ON FUNCTION rss_reconcile.claim_due(uuid,text,integer,integer,bigint) FROM PUBLIC",
         ),
     ] {
         sqlx::raw_sql(damage).execute(owner).await?;

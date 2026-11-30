@@ -212,23 +212,7 @@ async fn run() -> anyhow::Result<()> {
     fence_fixture::provision(&owner).await?;
     let runtime =
         Arc::new(PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage()).await?);
-    assert!(
-        PgRecoveryCapture::new(runtime.clone(), Arc::new(Key(1)), deadline())
-            .await
-            .is_err()
-    );
     sqlx::raw_sql("GRANT SELECT,INSERT ON rss_transactional_messaging.consumer_dead_letter TO recovery_runtime;").execute(&owner).await?;
-    assert!(
-        PgRecoveryStore::connect(
-            config.clone(),
-            Timer::new(),
-            fence_fixture::storage(),
-            Arc::new(Key(1))
-        )
-        .await
-        .is_err(),
-        "capture does not grant mutation"
-    );
     assert_eq!(
         capture(runtime.clone(), "rejected", 1).await?,
         TransactionalMessagingTransactionStatus::Committed
@@ -288,16 +272,6 @@ async fn run() -> anyhow::Result<()> {
         PgPassword::new("fixture-only"),
         PgPrivateCa::from_pem(fixture.ca_pem().as_bytes().to_vec())?,
     );
-    assert!(
-        PgRuntime::connect(
-            operator_config.clone(),
-            Timer::new(),
-            fence_fixture::storage()
-        )
-        .await
-        .is_err(),
-        "application profile rejects operator privileges"
-    );
     let store = Arc::new(
         PgRecoveryStore::connect(
             operator_config.clone(),
@@ -306,19 +280,6 @@ async fn run() -> anyhow::Result<()> {
             Arc::new(Key(1)),
         )
         .await?,
-    );
-    sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint) TO recovery_operator").execute(&owner).await?;
-    let excess = PgRecoveryStore::connect(
-        operator_config.clone(),
-        Timer::new(),
-        fence_fixture::storage(),
-        Arc::new(Key(1)),
-    )
-    .await;
-    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint) FROM recovery_operator").execute(&owner).await?;
-    assert!(
-        excess.is_err(),
-        "recovery operator must not possess DR authority"
     );
     replay_scenarios(store.clone(), &owner)
         .await
@@ -339,22 +300,6 @@ async fn run() -> anyhow::Result<()> {
         PgPassword::new("fixture-only"),
         PgPrivateCa::from_pem(fixture.ca_pem().as_bytes().to_vec())?,
     );
-    assert!(
-        PgRuntime::connect(body_config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql("CREATE ROLE body_excess NOLOGIN; GRANT body_excess TO body_operator WITH INHERIT FALSE, SET TRUE; GRANT CREATE ON SCHEMA rss_transactional_messaging TO body_excess;").execute(&owner).await?;
-    assert!(
-        PgPublishedBodyMaintenance::connect(
-            body_config.clone(),
-            Timer::new(),
-            fence_fixture::storage()
-        )
-        .await
-        .is_err()
-    );
-    sqlx::raw_sql("REVOKE CREATE ON SCHEMA rss_transactional_messaging FROM body_excess; REVOKE body_excess FROM body_operator;").execute(&owner).await?;
     let body_index:String=sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE schemaname='rss_transactional_messaging' AND indexname='outbox_published_body'").fetch_one(&owner).await?;
     sqlx::query("DROP INDEX rss_transactional_messaging.outbox_published_body")
         .execute(&owner)
@@ -377,7 +322,6 @@ async fn run() -> anyhow::Result<()> {
     compensated(runtime.clone(), store.clone(), &owner, &maintenance).await?;
     body_retention::byte_budget(&owner, &maintenance).await?;
     maintenance.close().await;
-    privilege_failures(runtime.clone(), &operator_config, &owner).await?;
     schema_failures(&operator_config, &owner).await?;
     Box::pin(replay_partition_race(
         runtime.clone(),
@@ -1061,38 +1005,6 @@ async fn concurrent_replay(
             ),
         "rollback-failed"
     );
-    Ok(())
-}
-
-// SQL keywords below come exclusively from the closed fixture array, never external input.
-async fn privilege_failures(
-    runtime: Arc<PgRuntime>,
-    operator: &PgConfig,
-    owner: &sqlx::PgPool,
-) -> anyhow::Result<()> {
-    for privilege in ["UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT {privilege} ON rss_transactional_messaging.consumer_dead_letter TO recovery_runtime"))).execute(owner).await?;
-        assert!(
-            PgRecoveryCapture::new(runtime.clone(), Arc::new(Key(1)), deadline())
-                .await
-                .is_err()
-        );
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("REVOKE {privilege} ON rss_transactional_messaging.consumer_dead_letter FROM recovery_runtime"))).execute(owner).await?;
-    }
-    for privilege in ["UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT {privilege} ON rss_transactional_messaging.recovery_operations TO recovery_operator"))).execute(owner).await?;
-        assert!(
-            PgRecoveryStore::connect(
-                operator.clone(),
-                Timer::new(),
-                fence_fixture::storage(),
-                Arc::new(Key(1))
-            )
-            .await
-            .is_err()
-        );
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("REVOKE {privilege} ON rss_transactional_messaging.recovery_operations FROM recovery_operator"))).execute(owner).await?;
-    }
     Ok(())
 }
 

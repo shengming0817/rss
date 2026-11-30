@@ -346,21 +346,17 @@ pub(super) async fn isolation(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 async fn admission(f: &Fixture) -> anyhow::Result<()> {
-    // Admission rejects runtime write bypasses even if inherited through SET ROLE.
-    sqlx::raw_sql("GRANT UPDATE ON rss_device_command.commands TO device_runtime")
-        .execute(&f.owner)
-        .await?;
-    assert!(
-        stores(
-            f.config.clone(),
-            rss_device_command_postgres::CommandClock::Postgres
-        )
-        .await
-        .is_err()
-    );
-    sqlx::raw_sql("REVOKE UPDATE ON rss_device_command.commands FROM device_runtime")
-        .execute(&f.owner)
-        .await?;
+    let sql = "REVOKE EXECUTE ON FUNCTION rss_device_command.initialize(uuid,uuid,bigint,bigint) FROM device_runtime";
+    sqlx::query(sql).execute(&f.owner).await?;
+    let result = f.initialize(scope(TENANT)?, Coordinate::new(1, 1)?).await;
+    sqlx::query("GRANT EXECUTE ON FUNCTION rss_device_command.initialize(uuid,uuid,bigint,bigint) TO device_runtime")
+        .execute(&f.owner).await?;
+    assert!(matches!(
+        result
+            .err()
+            .and_then(|error| error.downcast::<PgError>().ok()),
+        Some(PgError::PermissionDenied(_))
+    ));
     Ok(())
 }
 

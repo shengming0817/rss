@@ -26,10 +26,7 @@ pub(crate) async fn setup(
     }
     Ok(())
 }
-pub(crate) async fn probe(
-    runtime: &PgRuntime,
-    cutoff: Deadline,
-) -> Result<(), PgError> {
+pub(crate) async fn probe(runtime: &PgRuntime, cutoff: Deadline) -> Result<(), PgError> {
     let valid = within(&runtime.timer, cutoff, |_| async {
         sqlx::query_scalar::<_, bool>(include_str!("fence_probe.sql"))
             .fetch_one(&runtime.pool)

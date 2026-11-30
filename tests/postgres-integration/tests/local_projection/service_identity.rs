@@ -20,7 +20,7 @@ pub(super) async fn multiple_domains(f: &Fixture) -> anyhow::Result<()> {
     ];
     let mut projections = Vec::new();
     for (id, domain, group) in routes {
-        f.append(id, domain).await?;
+        Fixture::append_on(&f.worker, id, domain).await?;
         projections.push(
             Fixture::projection_for(
                 f.worker.clone(),

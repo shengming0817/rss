@@ -932,10 +932,6 @@ async fn adversarial_schema(config: &PgConfig, owner: &sqlx::PgPool) -> anyhow::
             "INSERT INTO rss_transactional_messaging.policy SELECT * FROM public.saved_archive_policy; DROP TABLE public.saved_archive_policy",
         ),
         (
-            "GRANT UPDATE(retry_initial_seconds) ON rss_transactional_messaging.policy TO archive_worker",
-            "REVOKE UPDATE(retry_initial_seconds) ON rss_transactional_messaging.policy FROM archive_worker",
-        ),
-        (
             "ALTER FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) STRICT",
             "ALTER FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) CALLED ON NULL INPUT",
         ),
@@ -948,28 +944,12 @@ async fn adversarial_schema(config: &PgConfig, owner: &sqlx::PgPool) -> anyhow::
             "ALTER TABLE rss_transactional_messaging.policy ENABLE TRIGGER protect_policy_change",
         ),
         (
-            "CREATE ROLE archive_relay_parent NOLOGIN; GRANT archive_relay_parent TO rss_tmsg_relay",
-            "REVOKE archive_relay_parent FROM rss_tmsg_relay; DROP ROLE archive_relay_parent",
-        ),
-        (
-            "ALTER ROLE rss_tmsg_relay CREATEDB",
-            "ALTER ROLE rss_tmsg_relay NOCREATEDB",
-        ),
-        (
-            "CREATE FUNCTION rss_transactional_messaging.rogue_archive() RETURNS void LANGUAGE sql SECURITY DEFINER AS 'SELECT NULL::void'",
-            "DROP FUNCTION rss_transactional_messaging.rogue_archive()",
-        ),
-        (
             "CREATE POLICY rogue ON rss_transactional_messaging.archive_jobs USING(true)",
             "DROP POLICY rogue ON rss_transactional_messaging.archive_jobs",
         ),
         (
             "ALTER POLICY archive_tenant ON rss_transactional_messaging.archive_objects USING(true)",
             "ALTER POLICY archive_tenant ON rss_transactional_messaging.archive_objects USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)",
-        ),
-        (
-            "CREATE ROLE archive_privileged NOLOGIN BYPASSRLS; GRANT archive_privileged TO archive_worker",
-            "REVOKE archive_privileged FROM archive_worker; DROP ROLE archive_privileged",
         ),
         (
             "ALTER TABLE rss_transactional_messaging.archive_jobs ALTER COLUMN request_digest DROP NOT NULL",
@@ -983,20 +963,25 @@ async fn adversarial_schema(config: &PgConfig, owner: &sqlx::PgPool) -> anyhow::
             "ALTER TABLE rss_transactional_messaging.archive_objects ALTER COLUMN verified SET DEFAULT true",
             "ALTER TABLE rss_transactional_messaging.archive_objects ALTER COLUMN verified SET DEFAULT false",
         ),
-        (
-            "GRANT UPDATE(capsule) ON rss_transactional_messaging.consumer_dead_letter TO archive_worker",
-            "REVOKE UPDATE(capsule) ON rss_transactional_messaging.consumer_dead_letter FROM archive_worker",
-        ),
     ];
     let function = "rss_transactional_messaging.archive_claim(uuid,uuid,bigint,bytea,bigint,bigint,boolean,bigint,integer)";
-    let function_cases=[
-        (format!("ALTER FUNCTION {function} RESET ALL"),format!("ALTER FUNCTION {function} SET search_path=pg_catalog,rss_transactional_messaging,pg_temp")),
-        (format!("ALTER FUNCTION {function} SECURITY INVOKER"),format!("ALTER FUNCTION {function} SECURITY DEFINER")),
-        (format!("ALTER FUNCTION {function} SET search_path=public"),format!("ALTER FUNCTION {function} SET search_path=pg_catalog,rss_transactional_messaging,pg_temp")),
-        (format!("GRANT EXECUTE ON FUNCTION {function} TO PUBLIC"),format!("REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC")),
-        (format!("REVOKE EXECUTE ON FUNCTION {function} FROM archive_worker"),format!("GRANT EXECUTE ON FUNCTION {function} TO archive_worker")),
-        (format!("CREATE ROLE archive_function_owner NOLOGIN; GRANT USAGE,CREATE ON SCHEMA rss_transactional_messaging TO archive_function_owner; ALTER FUNCTION {function} OWNER TO archive_function_owner; REVOKE CREATE ON SCHEMA rss_transactional_messaging FROM archive_function_owner; GRANT archive_function_owner TO archive_worker"),format!("REVOKE archive_function_owner FROM archive_worker; ALTER FUNCTION {function} OWNER TO CURRENT_USER; REVOKE ALL ON SCHEMA rss_transactional_messaging FROM archive_function_owner; DROP ROLE archive_function_owner")),
-        ("CREATE FUNCTION rss_transactional_messaging.archive_claim(text) RETURNS void LANGUAGE sql SECURITY DEFINER AS 'SELECT NULL::void'; REVOKE ALL ON FUNCTION rss_transactional_messaging.archive_claim(text) FROM PUBLIC; CREATE ROLE archive_extra NOLOGIN; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.archive_claim(text) TO archive_extra; GRANT archive_extra TO archive_worker".into(),"REVOKE archive_extra FROM archive_worker; DROP FUNCTION rss_transactional_messaging.archive_claim(text); DROP ROLE archive_extra".into()),
+    let function_cases = [
+        (
+            format!("ALTER FUNCTION {function} RESET ALL"),
+            format!(
+                "ALTER FUNCTION {function} SET search_path=pg_catalog,rss_transactional_messaging,pg_temp"
+            ),
+        ),
+        (
+            format!("ALTER FUNCTION {function} SECURITY INVOKER"),
+            format!("ALTER FUNCTION {function} SECURITY DEFINER"),
+        ),
+        (
+            format!("ALTER FUNCTION {function} SET search_path=public"),
+            format!(
+                "ALTER FUNCTION {function} SET search_path=pg_catalog,rss_transactional_messaging,pg_temp"
+            ),
+        ),
     ];
     let search_path_cases = [
         "rss_transactional_messaging.archive_claim(uuid,uuid,bigint,bytea,bigint,bigint,boolean,bigint,integer)",

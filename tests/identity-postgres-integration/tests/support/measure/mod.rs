@@ -254,7 +254,7 @@ async fn run_fixture(
         mixed::configure_trace(&f).await?;
     }
     let runtime = Arc::new(
-        PgRuntime::connect_producer(
+        PgRuntime::connect(
             PgConfig::new(
                 &f.provider.host,
                 f.provider.port,

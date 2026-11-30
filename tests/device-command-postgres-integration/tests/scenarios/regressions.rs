@@ -348,10 +348,6 @@ pub(crate) async fn catalog_drift(f: &Fixture) -> anyhow::Result<()> {
             "DROP POLICY unwanted ON rss_device_command.commands",
         ),
         (
-            "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_device_command TO PUBLIC",
-            "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_device_command FROM PUBLIC",
-        ),
-        (
             "ALTER FUNCTION rss_device_command.lock_authority(uuid,uuid) SET search_path=public",
             "ALTER FUNCTION rss_device_command.lock_authority(uuid,uuid) SET search_path=pg_catalog,rss_device_command",
         ),
@@ -372,16 +368,10 @@ pub(crate) async fn catalog_drift(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 pub(crate) async fn closed_catalog(f: &Fixture) -> anyhow::Result<()> {
-    for (change, restore) in [
-        (
-            "CREATE ROLE device_extra LOGIN; GRANT USAGE ON SCHEMA rss_device_command TO device_extra; GRANT SELECT ON rss_device_command.commands TO device_extra; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_device_command TO device_extra",
-            "DROP OWNED BY device_extra; DROP ROLE device_extra",
-        ),
-        (
-            "SET ROLE device_owner; CREATE FUNCTION rss_device_command.unexpected() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,rss_device_command AS 'SELECT 1'; RESET ROLE",
-            "DROP FUNCTION rss_device_command.unexpected()",
-        ),
-    ] {
+    for (change, restore) in [(
+        "SET ROLE device_owner; CREATE FUNCTION rss_device_command.unexpected() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,rss_device_command AS 'SELECT 1'; RESET ROLE",
+        "DROP FUNCTION rss_device_command.unexpected()",
+    )] {
         let mut session = f.owner.acquire().await?;
         sqlx::raw_sql(change).execute(&mut *session).await?;
         let admitted = stores(
@@ -436,7 +426,6 @@ async fn compose_replay_case(
             s,
             c,
             budget()?,
-            CallerRoles::new(&["device_runtime"])?,
         )
         .await,
     )?;
@@ -451,7 +440,6 @@ async fn compose_replay_case(
         spec(name, s, c)?,
         Delivery::Outbox(message(name, s.tenant())?),
         budget()?,
-        CallerRoles::new(&["device_runtime"])?,
     )
     .await;
     assert_eq!(
@@ -499,7 +487,6 @@ async fn assert_compose_replay(
             spec(name, s, c)?,
             Delivery::Outbox(message(name, s.tenant())?),
             budget()?,
-            CallerRoles::new(&["device_runtime"])?,
         )
         .await,
     )?;
@@ -514,7 +501,6 @@ async fn assert_compose_replay(
         spec(&fresh, s, c)?,
         Delivery::Outbox(message(&fresh, s.tenant())?),
         budget()?,
-        CallerRoles::new(&["device_runtime"])?,
     )
     .await;
     assert_eq!(

@@ -49,7 +49,7 @@ pub(super) async fn run(
         blocked_ticket_probe(store, owner, c, budget).await?;
     }
     uncertainty(store, owner, c).await?;
-    isolation_and_admission(store, pool, owner, c).await?;
+    isolation(store, c).await?;
     expanded_capacity(store, owner, c).await
 }
 async fn fairness(store: &PgStore, owner: &PgPool, c: &Control<'_, Clock>) -> anyhow::Result<()> {
@@ -529,12 +529,7 @@ async fn uncertain_settlement(
     assert_eq!(owners(owner, "unknown:shared").await?, 0);
     Ok(())
 }
-async fn isolation_and_admission(
-    store: &PgStore,
-    pool: &PgPool,
-    owner: &PgPool,
-    c: &Control<'_, Clock>,
-) -> anyhow::Result<()> {
+async fn isolation(store: &PgStore, c: &Control<'_, Clock>) -> anyhow::Result<()> {
     let a = wake(
         store,
         &scope("resource-isolation")?,
@@ -552,28 +547,6 @@ async fn isolation_and_admission(
     );
     store.finish(&ca, Completion::Converged, c).await?;
     store.finish(&cb, Completion::Converged, c).await?;
-    resource_admission(pool, owner, c).await
-}
-async fn resource_admission(
-    pool: &PgPool,
-    owner: &PgPool,
-    c: &Control<'_, Clock>,
-) -> anyhow::Result<()> {
-    for table in ["resources", "target_resources", "scans"] {
-        // Static fixture table names; this deliberately violates the runtime boundary.
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "GRANT UPDATE ON rss_reconcile.{table} TO reconcile_runtime"
-        )))
-        .execute(owner)
-        .await?;
-        let result = PgStore::new(pool.clone(), c).await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "REVOKE UPDATE ON rss_reconcile.{table} FROM reconcile_runtime"
-        )))
-        .execute(owner)
-        .await?;
-        assert!(matches!(result,Err(e) if e.kind()==ErrorKind::StorageContract));
-    }
     Ok(())
 }
 

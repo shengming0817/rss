@@ -122,9 +122,8 @@ async fn interoperability(runtime: Arc<PgRuntime>) -> anyhow::Result<()> {
 }
 
 async fn rejection(runtime: Arc<PgRuntime>, config: PgConfig) -> anyhow::Result<()> {
-    let foreign = Arc::new(
-        PgRuntime::connect_producer(config, Timer::new(), fence_fixture::storage()).await?,
-    );
+    let foreign =
+        Arc::new(PgRuntime::connect(config, Timer::new(), fence_fixture::storage()).await?);
     let tenant = message("writer-rejected").metadata().tenant_id();
     let other_tenant = TenantId::parse("f47ac10b-58cc-4372-a567-0e02b2c3d480")?;
     for (owner, tx_tenant, domain) in [

@@ -9,10 +9,10 @@ pub use body_maintenance::{
 };
 mod config;
 mod consumer;
-mod install;
 mod envelope;
 mod fence;
 mod inbox;
+mod install;
 mod outbox;
 mod outbox_admission;
 #[cfg(feature = "recovery")]
@@ -28,8 +28,8 @@ pub use config::{PgConfig, PgPassword, PgPrivateCa, PgPrivateCaError};
 pub use consumer::{
     ConsumerRecoveryMode, PgConsumerEffect, PgConsumerEffectFailure, PgConsumerTx, ReceiptOnly,
 };
-pub use install::grant_consumer;
 pub use inbox::{PgClaimPermit, PgInboxClaim, PgInboxStore};
+pub use install::grant_consumer;
 pub use outbox::{OutboxWakeup, PgOutboxClaim, PgOutboxScanBudget, PgOutboxStore, PgOutboxWriter};
 #[cfg(feature = "integration")]
 pub use transaction::PgTransactionFault;

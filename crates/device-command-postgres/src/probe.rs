@@ -4,9 +4,7 @@ use rss_device_command::Error;
 use rss_transactional_messaging_postgres::{PgError, PgTransaction};
 use sqlx::{PgConnection, Row};
 
-pub(crate) async fn validate(
-    tx: &mut PgTransaction<'_>,
-) -> Result<(), PgError> {
+pub(crate) async fn validate(tx: &mut PgTransaction<'_>) -> Result<(), PgError> {
     let failure = tx
         .with_connection(move |conn| {
             Box::pin(async move {

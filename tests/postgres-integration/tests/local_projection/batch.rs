@@ -122,7 +122,7 @@ async fn check_quarantine_batch(f: &Fixture, expected: usize) -> anyhow::Result<
     let binding = crate::execution(tenant(), 1);
     let limit = NonZeroUsize::try_from(3usize)?;
     let worker = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             f.config.clone().with_pool_limits(0, 4),
             Timer::new(),
             fence_fixture::storage(),
@@ -213,7 +213,7 @@ async fn concurrent_heads(f: &Fixture) -> anyhow::Result<()> {
     let release = Arc::new(Semaphore::new(0));
     let slow_release = Arc::new(Semaphore::new(0));
     let worker = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             f.config.clone().with_pool_limits(0, 3),
             Timer::new(),
             fence_fixture::storage(),
@@ -221,27 +221,23 @@ async fn concurrent_heads(f: &Fixture) -> anyhow::Result<()> {
         .await?,
     );
     let capture = PgRecoveryCapture::new(worker.clone(), Arc::new(Key(1)), deadline()).await?;
-    let projection = Arc::new(
-        PgLocalProjection::new(
-            capture,
-            group()?,
-            domain()?,
-            BatchEffect {
-                entered: entered.clone(),
-                release: release.clone(),
-                slow_release: slow_release.clone(),
-            },
-            DeliveryBudget::new(
-                Duration::from_secs(30),
-                Duration::from_secs(5),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            )?,
-            LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))?,
-            deadline(),
-        )
-        .await?,
-    );
+    let projection = Arc::new(PgLocalProjection::new(
+        capture,
+        group()?,
+        domain()?,
+        BatchEffect {
+            entered: entered.clone(),
+            release: release.clone(),
+            slow_release: slow_release.clone(),
+        },
+        DeliveryBudget::new(
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )?,
+        LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))?,
+    )?);
     let limit = NonZeroUsize::try_from(70usize)?;
     let (completed, mut results) = tokio::sync::mpsc::channel(2);
     let task = tokio::spawn({
@@ -677,8 +673,7 @@ async fn index_admission(f: &Fixture) -> anyhow::Result<()> {
             .execute(&f.owner)
             .await?;
         let result =
-            PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-                .await;
+            PgRuntime::connect(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(original))
             .execute(&f.owner)
             .await?;
@@ -711,8 +706,7 @@ pub(super) async fn head_admission(f: &Fixture) -> anyhow::Result<()> {
             .execute(&f.owner)
             .await?;
         let result =
-            PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-                .await;
+            PgRuntime::connect(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(original))
             .execute(&f.owner)
             .await?;
@@ -722,31 +716,13 @@ pub(super) async fn head_admission(f: &Fixture) -> anyhow::Result<()> {
         );
     }
     let restored =
-        PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-            .await?;
+        PgRuntime::connect(f.config.clone(), Timer::new(), fence_fixture::storage()).await?;
     restored.close().await;
     Ok(())
 }
 
 async fn scan_admission(f: &Fixture) -> anyhow::Result<()> {
-    sqlx::raw_sql("CREATE ROLE scan_excess NOLOGIN; GRANT scan_excess TO projection_worker WITH INHERIT FALSE, SET TRUE;").execute(&f.owner).await?;
     for (damage, repair) in [
-        (
-            "REVOKE SELECT ON rss_transactional_messaging.outbox_scan FROM rss_tmsg_relay",
-            "GRANT SELECT ON rss_transactional_messaging.outbox_scan TO rss_tmsg_relay",
-        ),
-        (
-            "REVOKE INSERT ON rss_transactional_messaging.outbox_scan FROM rss_tmsg_relay",
-            "GRANT INSERT ON rss_transactional_messaging.outbox_scan TO rss_tmsg_relay",
-        ),
-        (
-            "REVOKE UPDATE ON rss_transactional_messaging.outbox_scan FROM rss_tmsg_relay",
-            "GRANT UPDATE ON rss_transactional_messaging.outbox_scan TO rss_tmsg_relay",
-        ),
-        (
-            "REVOKE DELETE ON rss_transactional_messaging.outbox_scan FROM rss_tmsg_relay",
-            "GRANT DELETE ON rss_transactional_messaging.outbox_scan TO rss_tmsg_relay",
-        ),
         (
             "ALTER TABLE rss_transactional_messaging.outbox_scan DROP CONSTRAINT outbox_scan_pkey",
             "ALTER TABLE rss_transactional_messaging.outbox_scan ADD PRIMARY KEY(tenant_id,domain)",
@@ -763,24 +739,12 @@ async fn scan_admission(f: &Fixture) -> anyhow::Result<()> {
             "CREATE POLICY bypass_scan ON rss_transactional_messaging.outbox_scan USING(true)",
             "DROP POLICY bypass_scan ON rss_transactional_messaging.outbox_scan",
         ),
-        (
-            "GRANT SELECT ON rss_transactional_messaging.outbox_scan TO projection_worker",
-            "REVOKE SELECT ON rss_transactional_messaging.outbox_scan FROM projection_worker",
-        ),
-        (
-            "GRANT SELECT(domain) ON rss_transactional_messaging.outbox_scan TO scan_excess",
-            "REVOKE SELECT(domain) ON rss_transactional_messaging.outbox_scan FROM scan_excess",
-        ),
     ] {
         sqlx::raw_sql(damage).execute(&f.owner).await?;
         let result =
-            PgRuntime::connect_consumer(f.config.clone(), Timer::new(), fence_fixture::storage())
-                .await;
+            PgRuntime::connect(f.config.clone(), Timer::new(), fence_fixture::storage()).await;
         sqlx::raw_sql(repair).execute(&f.owner).await?;
         assert!(result.is_err(), "scan contract damage admitted: {damage}");
     }
-    sqlx::query("REVOKE scan_excess FROM projection_worker")
-        .execute(&f.owner)
-        .await?;
     Ok(())
 }

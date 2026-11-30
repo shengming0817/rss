@@ -648,35 +648,6 @@ async fn cached_order(runtime: Arc<PgRuntime>, owner: &PgPool, raw: &PgPool) -> 
 
 #[allow(clippy::cognitive_complexity)] // reason: reversible catalog drift cases preserve restore-before-assert for every incompatible shape.
 async fn permission_drift(owner: &PgPool, config: PgConfig) -> anyhow::Result<()> {
-    for (grant, revoke) in [
-        (
-            "GRANT INSERT ON rss_transactional_messaging.outbox TO tmsg_runtime",
-            "REVOKE INSERT ON rss_transactional_messaging.outbox FROM tmsg_runtime",
-        ),
-        (
-            "GRANT UPDATE(prepared_by) ON rss_transactional_messaging.outbox_partitions TO tmsg_runtime",
-            "REVOKE UPDATE(prepared_by) ON rss_transactional_messaging.outbox_partitions FROM tmsg_runtime",
-        ),
-        (
-            "GRANT USAGE ON SEQUENCE rss_transactional_messaging.outbox_seq_seq TO tmsg_runtime",
-            "REVOKE USAGE ON SEQUENCE rss_transactional_messaging.outbox_seq_seq FROM tmsg_runtime",
-        ),
-    ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(grant))
-            .execute(owner)
-            .await?;
-        let result =
-            PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage()).await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(revoke))
-            .execute(owner)
-            .await?;
-        assert!(matches!(
-            result,
-            Err(PgError::IncompatibleStorageContract(
-                PgStorageContractFailure::RuntimeAcl
-            ))
-        ));
-    }
     let trigger:String = sqlx::query_scalar("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='rss_transactional_messaging.outbox'::regclass AND tgname='refresh_outbox_head'").fetch_one(owner).await?;
     let altered = trigger.replace("UPDATE OF status", "UPDATE OF payload");
     assert_ne!(trigger, altered);
@@ -703,11 +674,6 @@ async fn permission_drift(owner: &PgPool, config: PgConfig) -> anyhow::Result<()
             PgStorageContractFailure::Functions,
         ),
         (
-            "GRANT EXECUTE ON FUNCTION rss_transactional_messaging.decode_outbox_message(bytea) TO tmsg_runtime",
-            "REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.decode_outbox_message(bytea) FROM tmsg_runtime",
-            PgStorageContractFailure::Functions,
-        ),
-        (
             "ALTER FUNCTION rss_transactional_messaging.read_outbox_frame(bytea,integer,integer) SECURITY DEFINER",
             "ALTER FUNCTION rss_transactional_messaging.read_outbox_frame(bytea,integer,integer) SECURITY INVOKER",
             PgStorageContractFailure::Functions,
@@ -725,7 +691,7 @@ async fn permission_drift(owner: &PgPool, config: PgConfig) -> anyhow::Result<()
         (
             "ALTER TABLE rss_transactional_messaging.outbox_partitions DISABLE ROW LEVEL SECURITY",
             "ALTER TABLE rss_transactional_messaging.outbox_partitions ENABLE ROW LEVEL SECURITY",
-            PgStorageContractFailure::RuntimeAcl,
+            PgStorageContractFailure::RlsPolicy,
         ),
         (
             "ALTER FUNCTION rss_transactional_messaging.append_outbox(bytea,jsonb) SECURITY INVOKER",

@@ -350,10 +350,7 @@ impl PgRuntime {
             "reclaim_published_bodies",
             "outbox_source_intact",
         ] {
-            query = query.bind(crate::install::function_body(
-                crate::MIGRATION_SQL,
-                name,
-            )?);
+            query = query.bind(crate::install::function_body(crate::MIGRATION_SQL, name)?);
         }
         let valid = within(&self.timer, cutoff, |_| query.fetch_one(&self.pool))
             .await?
@@ -376,10 +373,7 @@ impl PgRuntime {
             "archive_claim",
             "archive_purge",
         ] {
-            query = query.bind(crate::install::function_body(
-                crate::MIGRATION_SQL,
-                name,
-            )?);
+            query = query.bind(crate::install::function_body(crate::MIGRATION_SQL, name)?);
         }
         let valid = within(&self.timer, cutoff, |_| query.fetch_one(&self.pool))
             .await?
@@ -427,9 +421,7 @@ impl PgRuntime {
                 .await
         })
         .await??;
-        let reserve = u32::from(
-            profile == Profile::Runtime && config.max_connections > 1,
-        );
+        let reserve = u32::from(profile == Profile::Runtime && config.max_connections > 1);
         let runtime = Self {
             ordinary_slots: Arc::new(Semaphore::new((config.max_connections - reserve) as usize)),
             pool,
@@ -463,10 +455,8 @@ impl PgRuntime {
             if profile == Profile::BodyMaintenance {
                 return crate::body_maintenance::check(&runtime, cutoff).await;
             }
-            let refresh_head = crate::install::function_body(
-                crate::MIGRATION_SQL,
-                "refresh_outbox_head",
-            )?;
+            let refresh_head =
+                crate::install::function_body(crate::MIGRATION_SQL, "refresh_outbox_head")?;
             let failure = within(&runtime.timer, cutoff, |_| async {
                 sqlx::query_scalar::<_, String>(include_str!("probe.sql"))
                     .bind(refresh_head)

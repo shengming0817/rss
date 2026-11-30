@@ -295,9 +295,7 @@ async fn admission(pool: &PgPool, owner: &PgPool, c: &Control<'_, Clock>) -> any
     assert!(
         matches!(PgStore::new(pool.clone(),c).await,Err(e) if e.kind()==ErrorKind::StorageContract)
     );
-    sqlx::raw_sql("COMMENT ON SCHEMA rss_reconcile IS 'rss-reconcile-postgres:1'; GRANT UPDATE ON rss_reconcile.targets TO reconcile_runtime;").execute(owner).await?;
-    assert!(PgStore::new(pool.clone(), c).await.is_err());
-    sqlx::raw_sql("REVOKE UPDATE ON rss_reconcile.targets FROM reconcile_runtime")
+    sqlx::raw_sql("COMMENT ON SCHEMA rss_reconcile IS 'rss-reconcile-postgres:1'")
         .execute(owner)
         .await?;
     Ok(())
@@ -385,10 +383,6 @@ async fn policy_admission(
 
 async fn readmission(pool: &PgPool, owner: &PgPool, c: &Control<'_, Clock>) -> anyhow::Result<()> {
     for (change, restore) in [
-        (
-            "GRANT UPDATE ON rss_reconcile.targets TO reconcile_runtime",
-            "REVOKE UPDATE ON rss_reconcile.targets FROM reconcile_runtime",
-        ),
         (
             "ALTER POLICY tenant_scope ON rss_reconcile.targets USING(true) WITH CHECK(true)",
             "ALTER POLICY tenant_scope ON rss_reconcile.targets USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)",

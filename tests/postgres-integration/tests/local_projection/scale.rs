@@ -376,7 +376,7 @@ pub(super) async fn bounded_windows(f: &Fixture) -> anyhow::Result<()> {
     scan_matrix(f).await?;
     // One projection permit can drive a full, independently sized scan window.
     let runtime = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             f.config.clone().with_pool_limits(0, 33),
             Timer::new(),
             fence_fixture::storage(),

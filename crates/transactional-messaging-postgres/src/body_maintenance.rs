@@ -130,8 +130,7 @@ impl PgPublishedBodyMaintenance {
     }
 }
 pub(crate) async fn check(runtime: &PgRuntime, cutoff: Deadline) -> Result<(), PgError> {
-    let body =
-        crate::install::function_body(crate::MIGRATION_SQL, "reclaim_published_bodies")?;
+    let body = crate::install::function_body(crate::MIGRATION_SQL, "reclaim_published_bodies")?;
     let valid = within(&runtime.timer, cutoff, |_| async {
         sqlx::query_scalar::<_, bool>(include_str!("body_maintenance_probe.sql"))
             .bind(body)
