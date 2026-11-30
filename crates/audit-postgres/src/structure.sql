@@ -40,7 +40,7 @@ SELECT
    FILTER (WHERE contype<>'n')=$2::pg_catalog.text[]
  FROM constraints) AS constraints,
 (SELECT pg_catalog.count(*)=1 AND pg_catalog.bool_and(proname='append_batch' AND prosrc=$1
- AND prosecdef AND proowner=nspowner AND proconfig=ARRAY['search_path=pg_catalog, rss_audit']
+ AND prosecdef AND proowner=nspowner AND proconfig=ARRAY['search_path=pg_catalog, pg_temp']
  AND prokind='f' AND lanname='plpgsql' AND provolatile='v'
  AND pg_catalog.pg_get_function_identity_arguments(oid)='p_tenant uuid, p_sources text[], p_events text[], p_recorded bigint[], p_canonical bytea[], p_ledger bigint[]'
  AND prorettype='pg_catalog.record'::pg_catalog.regtype AND proallargtypes=ARRAY['pg_catalog.uuid'::pg_catalog.regtype,'pg_catalog.text[]'::pg_catalog.regtype,'pg_catalog.text[]'::pg_catalog.regtype,'pg_catalog.int8[]'::pg_catalog.regtype,'pg_catalog.bytea[]'::pg_catalog.regtype,'pg_catalog.int8[]'::pg_catalog.regtype,'pg_catalog.text'::pg_catalog.regtype,'pg_catalog.text'::pg_catalog.regtype,'pg_catalog.int8'::pg_catalog.regtype]::pg_catalog.oid[]

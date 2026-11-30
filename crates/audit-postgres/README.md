@@ -64,14 +64,15 @@ Plain does not serialize callbacks or product receipts. The host owns their busi
 The product determines the stable identity, recording time and exact canonical bytes before
 append. Use `rss_audit_core::prepare` with recorder-authoritative time from the existing connection.
 Audit accepts prepared records; it does not call back into the product to reconstruct facts.
-Replay preserves the original bytes and timestamp. An absent read is not rollback proof, and an
-unknown business transaction must not be rerun merely to regenerate its audit input.
+An exact replay returns the original Audit position, recording time and optional Ledger sequence.
+Appending missing input creates a fact. To observe the outcome of an uncertain business transaction,
+look up the product's original operation or durable receipt. Its owner defines the evidence of settlement.
 
 The pool-free messaging functions are `validate_in(tx, integrity)`, `lock_head_in(tx, integrity)`,
 `budget.append_in(tx, integrity, prepared)` and `budget.append_batch_in(tx, integrity, batch)`.
 Single-item calls delegate to the physical batch kernel. The batch retains input order and original
-transaction budget; any error must abort the enclosing transaction. No resolver or compatibility
-method remains. Native SQLx and Audit-owned transactions use the same persistence kernel.
+transaction budget. Any error must abort the enclosing transaction. Native SQLx and Audit-owned
+transactions use the same persistence kernel.
 
 ## Integrity and reads
 

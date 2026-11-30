@@ -124,7 +124,7 @@ async fn consumer_effect(
 
 组件提供唯一 fresh-install `MIGRATION_SQL`；产品以独立 `NOLOGIN NOSUPERUSER NOBYPASSRLS` owner 执行。
 运行角色必须与 owner 分离，不可通过 SET ROLE/继承抵达 owner，不得拥有 CREATE、直接写入、TRIGGER 或 MAINTAIN 权限。
-owner 只用于迁移及 SECURITY DEFINER 函数执行，所有表 FORCE RLS，函数固定 `pg_catalog,rss_ledger` search_path。
+owner 只用于迁移及 SECURITY DEFINER 函数执行，所有表 FORCE RLS，函数固定 `pg_catalog,pg_temp` search_path。
 禁止 runtime/可达角色拥有对象 GRANT OPTION 或角色 ADMIN OPTION。PUBLIC 无组件权限。按消费角色授予：
 
 ```sql

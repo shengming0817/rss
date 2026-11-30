@@ -40,7 +40,7 @@ USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)
 WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid);
 
 CREATE FUNCTION rss_ledger.prepare_append(t uuid,c text,k text,v smallint) RETURNS rss_ledger.heads
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_ledger AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE h rss_ledger.heads;
 BEGIN
     IF t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid THEN
@@ -54,7 +54,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION rss_ledger.insert_entries(t uuid,c text,k text,v smallint,r text[],s bigint[],p bytea[],a bytea[],b bytea[]) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_ledger AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE h rss_ledger.heads; n integer := cardinality(r); expected_tag bytea;
 BEGIN
     IF t IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid THEN

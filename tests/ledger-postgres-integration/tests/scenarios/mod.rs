@@ -312,7 +312,7 @@ pub async fn adversarial(
         ),
         (
             "ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=public",
-            "ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=pg_catalog,rss_ledger",
+            "ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=pg_catalog,pg_temp",
         ),
         (
             "GRANT ledger_owner TO ledger_runtime",

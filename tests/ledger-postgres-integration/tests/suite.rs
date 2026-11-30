@@ -318,7 +318,7 @@ async fn verify_function_settings(
     .await?;
     let writer = validate_connection(connection, control).await;
     let reader = validate_read_connection(connection, control).await;
-    sqlx::query("ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=pg_catalog,rss_ledger")
+    sqlx::query("ALTER FUNCTION rss_ledger.prepare_append(uuid,text,text,smallint) SET search_path=pg_catalog,pg_temp")
         .execute(owner).await?;
     for result in [writer, reader] {
         assert!(matches!(

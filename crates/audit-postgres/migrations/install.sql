@@ -26,7 +26,7 @@ REVOKE ALL ON ALL TABLES IN SCHEMA rss_audit FROM PUBLIC;
 CREATE FUNCTION rss_audit.append_batch(p_tenant uuid,p_sources text[],p_events text[],
  p_recorded bigint[],p_canonical bytea[],p_ledger bigint[])
 RETURNS TABLE(source_id text,event_id text,"position" bigint)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_audit AS $append$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $append$
 BEGIN
  IF p_tenant IS DISTINCT FROM NULLIF(current_setting('rss.tenant_id',true),'')::uuid THEN
   RAISE EXCEPTION 'audit tenant mismatch' USING ERRCODE='PA001';
