@@ -609,6 +609,37 @@ async fn success_and_duplicate(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn source_unknown(
+    projection: &PgLocalProjection<Effect, Key>,
+    result: Result<PgProjectionOutcome, PgError>,
+    id: &str,
+) -> anyhow::Result<()> {
+    let Err(PgError::Outbox(failure)) = result else {
+        anyhow::bail!("expected original source settlement failure")
+    };
+    assert!(failure.attempt().as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true,
+        |_| false
+    ));
+    let recovery = failure
+        .recovery()
+        .ok_or_else(|| anyhow::anyhow!("missing source recovery"))?;
+    assert_eq!(recovery.message().id.as_str(), id);
+    assert_eq!(recovery.disposition(), OutboxDisposition::DeadLetter);
+    assert_eq!(
+        projection
+            .resolve_outbox_settlement(recovery, deadline())
+            .await
+            .into_result()?,
+        Some(OutboxDisposition::DeadLetter)
+    );
+    Ok(())
+}
+
 async fn ingress_rejection(f: &Fixture) -> anyhow::Result<()> {
     let p = f
         .projection(Effect {
@@ -622,19 +653,25 @@ async fn ingress_rejection(f: &Fixture) -> anyhow::Result<()> {
             .await?
     );
     f.append("ingress-denied", "orders").await?;
-    assert!(matches!(
+    p.inject_next_projection_fault(
+        PgTransactionFault::CommitUnknownAfterAck,
+        std::future::ready(()),
+    )?;
+    source_unknown(
+        &p,
         only(
             collect_batch(p.project_batch(
                 crate::execution(crate::fixture_tenant(), 1),
                 &RejectIngress,
                 NonZeroUsize::MIN,
                 deadline(),
-                Duration::from_secs(5)
+                Duration::from_secs(5),
             ))
-            .await?
-        )?,
-        PgProjectionOutcome::Rejected(EnvelopeValidationFailure::UnsupportedContract)
-    ));
+            .await?,
+        ),
+        "ingress-denied",
+    )
+    .await?;
     assert_eq!(
         f.state("ingress-denied").await?,
         (0, 0, None, "dead_letter".into())

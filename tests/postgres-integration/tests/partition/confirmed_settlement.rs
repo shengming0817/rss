@@ -30,6 +30,7 @@ pub(super) async fn run(
         scenario(&runtime, &store, raw, owner, mode).await?;
     }
     claim_outcomes(runtime.clone(), raw, owner).await?;
+    takeover(&store, raw, owner).await?;
     runtime_readback(runtime, raw).await?;
     sqlx::raw_sql("DROP TRIGGER observe_confirmed ON rss_transactional_messaging.outbox; DROP FUNCTION public.observe_confirmed(); DROP SEQUENCE public.settle_seen").execute(owner).await?;
     Ok(())
@@ -370,5 +371,58 @@ async fn runtime_readback(runtime: Arc<PgRuntime>, raw: &PgPool) -> anyhow::Resu
             .into_result()?,
         Some(OutboxDisposition::Published)
     );
+    Ok(())
+}
+
+async fn takeover(store: &PgOutboxStore<()>, raw: &PgPool, owner: &PgPool) -> anyhow::Result<()> {
+    for disposition in [OutboxDisposition::Published, OutboxDisposition::DeadLetter] {
+        let name = format!("takeover-{disposition:?}");
+        let old = claimed(store, raw, &name).await?;
+        let old_recovery = store.settlement_recovery(&old, disposition);
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1")
+            .bind(&name).execute(owner).await?;
+        let new = store
+            .claim_partition_heads(
+                crate::execution(message(&name).metadata().tenant_id(), 1),
+                NonZeroUsize::MIN,
+                deadline(),
+            )
+            .await
+            .into_result()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("replacement claim"))?;
+        let new_recovery = store.settlement_recovery(&new, disposition);
+        let settlement = || match disposition {
+            OutboxDisposition::Published => OutboxSettlement::Published(()),
+            _ => OutboxSettlement::DeadLetter,
+        };
+        assert!(store.settle(old, settlement(), deadline()).await.fold(
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| true
+        ));
+        store
+            .settle(new, settlement(), deadline())
+            .await
+            .into_result()?;
+        assert_eq!(
+            store
+                .resolve_settlement(&old_recovery, deadline())
+                .await
+                .into_result()?,
+            None
+        );
+        assert_eq!(
+            store
+                .resolve_settlement(&new_recovery, deadline())
+                .await
+                .into_result()?,
+            Some(disposition)
+        );
+    }
     Ok(())
 }

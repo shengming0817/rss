@@ -185,7 +185,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         self
     }
 
-    /// Bind a fault to the next effect transaction, optionally pausing before its connection acquire.
+    /// Bind a fault to the next effect or source-only settlement transaction, optionally pausing before its connection acquire.
     /// Sibling source/Inbox transactions cannot consume this injection. Use only in fixtures.
     #[cfg(feature = "integration")]
     pub fn inject_next_projection_fault(
@@ -330,15 +330,12 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 if reason == EnvelopeValidationFailure::ExecutionMismatch {
                     return Err(PgError::lost());
                 }
-                self.outbox
-                    .settle(
-                        source,
-                        OutboxSettlement::DeadLetter,
-                        remaining(self, cutoff),
-                    )
-                    .await
-                    .into_result()
-                    .map_err(PgError::from)?;
+                self.settle_source(
+                    source,
+                    OutboxSettlement::DeadLetter,
+                    remaining(self, cutoff),
+                )
+                .await?;
                 return Ok(PgProjectionOutcome::Rejected(reason));
             }
         };
@@ -360,11 +357,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         let claim = match acquired {
             IdempotencyDisposition::Acquired(claim) => claim,
             IdempotencyDisposition::InProgress { .. } => {
-                self.outbox
-                    .settle(source, OutboxSettlement::Retry, remaining(self, cutoff))
-                    .await
-                    .into_result()
-                    .map_err(PgError::from)?;
+                self.settle_source(source, OutboxSettlement::Retry, remaining(self, cutoff))
+                    .await?;
                 return Ok(PgProjectionOutcome::InProgress);
             }
             IdempotencyDisposition::Terminal(receipt) => {
@@ -442,16 +436,55 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         source: PgOutboxClaim,
         cutoff: Deadline,
     ) -> Result<PgProjectionOutcome, PgError> {
+        self.settle_source(
+            source,
+            OutboxSettlement::DeadLetter,
+            remaining(self, cutoff),
+        )
+        .await?;
+        Ok(PgProjectionOutcome::DeliveryExpired)
+    }
+
+    async fn settle_source(
+        &self,
+        source: PgOutboxClaim,
+        settlement: OutboxSettlement<()>,
+        deadline: OperationDeadline,
+    ) -> Result<(), PgError> {
+        let recovery = self
+            .outbox
+            .settlement_recovery(&source, settlement.disposition());
+        #[cfg(feature = "integration")]
+        let injection = self.take_projection_fault()?;
         self.outbox
-            .settle(
+            .settle_claim(
                 source,
-                OutboxSettlement::DeadLetter,
-                remaining(self, cutoff),
+                settlement,
+                deadline,
+                #[cfg(feature = "integration")]
+                injection,
             )
             .await
             .into_result()
-            .map_err(PgError::from)?;
-        Ok(PgProjectionOutcome::DeliveryExpired)
+            .map_err(|attempt| {
+                PgError::Outbox(Box::new(crate::PgOutboxFailure::new(
+                    attempt,
+                    Some(recovery),
+                )))
+            })
+    }
+
+    /// Resolve an original source-only settlement (for example ingress rejection or expiry).
+    /// This uses the projection's original runtime/domain and grants no effect execution authority.
+    pub async fn resolve_outbox_settlement(
+        &self,
+        recovery: &crate::PgOutboxRecovery,
+        deadline: OperationDeadline,
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
+        Option<rss_transactional_messaging::outbox::OutboxDisposition>,
+        PgError,
+    > {
+        self.outbox.resolve_settlement(recovery, deadline).await
     }
 
     async fn release_after_rollback(

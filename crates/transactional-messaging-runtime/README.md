@@ -195,7 +195,10 @@ where
 ## Optional RSS lifecycle bridge
 
 Enable `managed-runtime` explicitly to use `into_registration`. It delegates to `run` and returns
-an opaque `ManagedTaskRegistration` and its same-source `TaskStatus`. Stage the registration once
+an opaque `ManagedTaskRegistration` and its same-source `TaskStatus`. Relay registration also returns
+`RelayCompletion<S::Recovery>` with the complete typed result; consumer registration returns two values.
+Observe relay completion while waiting for progress, and inspect it before projecting shutdown errors.
+Stage the registration once
 through `rss-runtime::StartupTransaction` or `LaunchTransaction`; the RSS host owns task supervision,
 panic reporting and the final shutdown timeout. `into_registration` explicitly requires
 `ShutdownBudget` and projects it to `Duration` at this bridge. The worker algorithm retains its

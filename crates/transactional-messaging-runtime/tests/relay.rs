@@ -357,6 +357,15 @@ async fn provider_cannot_return_more_claims_than_the_admitted_bound() {
     .expect_err("provider over-return must fail closed");
 
     assert_eq!(error.failures()[0].kind(), MessagingErrorKind::Invariant);
+    assert_eq!(
+        error.failures()[0].operation(),
+        rss_transactional_messaging_runtime::relay::RelayOperation::Claim
+    );
+    assert!(matches!(
+        error.failures()[0].outcome(),
+        RelayFailureKind::RejectedCommitted(_)
+    ));
+    assert_eq!(error.failures()[0].evidence().messages().len(), 2);
     assert!(publisher.message_ids().is_empty());
 }
 

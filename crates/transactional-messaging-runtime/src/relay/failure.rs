@@ -24,6 +24,10 @@ pub enum RelayFailureKind {
     /// The runtime did not invoke the provider, or lease preparation failed.
     #[error("relay preparation failed: {0}")]
     Preparation(OutboxFailure),
+    /// The provider acknowledged commit, but its returned claims violated the request bound.
+    /// No returned claim was executed; evidence is limited to the admitted request size.
+    #[error("committed relay response rejected: {0}")]
+    RejectedCommitted(OutboxFailure),
     /// Provider-reported canonical transaction outcome.
     #[error("relay transaction failed: {0}")]
     Transaction(LocalTxFailure<OutboxFailure>),
@@ -34,7 +38,7 @@ pub enum RelayFailureKind {
 impl RelayFailureKind {
     fn evidence(&self) -> &OutboxFailure {
         match self {
-            Self::Preparation(e) | Self::Unobserved(e) => e,
+            Self::Preparation(e) | Self::RejectedCommitted(e) | Self::Unobserved(e) => e,
             Self::Transaction(e) => e.error(),
         }
     }
@@ -55,7 +59,7 @@ impl RelayFailureKind {
                 |_| false,
                 |_| false,
             ),
-            Self::Unobserved(_) => false,
+            Self::Unobserved(_) | Self::RejectedCommitted(_) => false,
         }
     }
 }

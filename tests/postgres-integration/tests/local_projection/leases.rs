@@ -6,8 +6,8 @@ use rss_transactional_messaging::{
     inbox::{ConsumerIdentity, IdempotencyDisposition, InboxStore},
 };
 
-async fn project(p: &PgLocalProjection<Effect, Key>) -> anyhow::Result<PgProjectionOutcome> {
-    Ok(only(
+async fn project(p: &PgLocalProjection<Effect, Key>) -> Result<PgProjectionOutcome, PgError> {
+    only(
         collect_batch(p.project_batch(
             execution(tenant(), 1),
             &Validator,
@@ -16,7 +16,7 @@ async fn project(p: &PgLocalProjection<Effect, Key>) -> anyhow::Result<PgProject
             Duration::from_secs(5),
         ))
         .await?,
-    )?)
+    )
 }
 
 pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
@@ -185,10 +185,11 @@ async fn windows(f: &Fixture, p: &PgLocalProjection<Effect, Key>) -> anyhow::Res
 async fn delivery_expired(f: &Fixture, p: &PgLocalProjection<Effect, Key>) -> anyhow::Result<()> {
     f.append("lease-delivery-expired", "orders").await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp() WHERE message_id='lease-delivery-expired'").execute(&f.owner).await?;
-    assert!(matches!(
-        project(p).await?,
-        PgProjectionOutcome::DeliveryExpired
-    ));
+    p.inject_next_projection_fault(
+        PgTransactionFault::CommitUnknownAfterAck,
+        std::future::ready(()),
+    )?;
+    source_unknown(p, project(p).await, "lease-delivery-expired").await?;
     assert_eq!(
         f.state("lease-delivery-expired").await?,
         (0, 0, None, "dead_letter".into())

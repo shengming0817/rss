@@ -1,12 +1,50 @@
 //! Exact, read-only evidence for an original settlement. No lease token is retained.
 use super::*;
+use rss_transactional_messaging::transaction::LocalTxFailure;
+
+/// A canonical Outbox failure and the original settlement's read-only recovery, when available.
+#[derive(thiserror::Error)]
+#[error("{attempt}")]
+pub struct PgOutboxFailure {
+    #[source]
+    attempt: LocalTxFailure<OutboxFailure>,
+    recovery: Option<PgOutboxRecovery>,
+}
+impl std::fmt::Debug for PgOutboxFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgOutboxFailure")
+            .field("attempt", &self.attempt)
+            .field("has_recovery", &self.recovery.is_some())
+            .finish()
+    }
+}
+impl PgOutboxFailure {
+    pub(crate) fn new(
+        attempt: LocalTxFailure<OutboxFailure>,
+        recovery: Option<PgOutboxRecovery>,
+    ) -> Self {
+        Self { attempt, recovery }
+    }
+    /// The provider's original transaction result, never inferred from readback.
+    pub const fn attempt(&self) -> &LocalTxFailure<OutboxFailure> {
+        &self.attempt
+    }
+    /// Exact original settlement evidence; claim failures have no settlement to resolve.
+    pub fn recovery(&self) -> Option<&PgOutboxRecovery> {
+        self.recovery.as_ref()
+    }
+    /// Take both facts without losing the original failure when recovering its settlement.
+    pub fn into_parts(self) -> (LocalTxFailure<OutboxFailure>, Option<PgOutboxRecovery>) {
+        (self.attempt, self.recovery)
+    }
+}
 
 /// Original settlement coordinates. This handle cannot claim, renew, or settle a message.
 pub struct PgOutboxRecovery {
     runtime: Arc<PgRuntime>,
     message: OutboxMessage,
     seq: i64,
-    version: i64,
+    attempt_id: String,
     dr_operation: Option<String>,
     expected: OutboxDisposition,
 }
@@ -14,6 +52,10 @@ impl PgOutboxRecovery {
     /// The original authored identity, independent of the current database state.
     pub fn message(&self) -> &OutboxMessage {
         &self.message
+    }
+    /// Original requested disposition, independent of the current durable state.
+    pub fn disposition(&self) -> OutboxDisposition {
+        self.expected
     }
 }
 impl<R> PgOutboxStore<R> {
@@ -27,7 +69,7 @@ impl<R> PgOutboxStore<R> {
             runtime: self.writer.runtime.clone(),
             message: OutboxMessage::new(claim.binding, &claim.message),
             seq: claim.fence.seq,
-            version: claim.recovery_version,
+            attempt_id: claim.attempt_id.clone(),
             dr_operation: claim.fence.dr_operation.clone(),
             expected,
         }
@@ -47,7 +89,7 @@ impl<R> PgOutboxStore<R> {
         }
         self.writer.runtime.local_tx_with_context(recovery.message.binding, deadline, recovery,
             |recovery, tx| Box::pin(async move {
-                let row = sqlx::query("SELECT domain,message_id,fingerprint,status,source_corrupt,projected_group,recovery_version FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND seq=$2")
+                let row = sqlx::query("SELECT domain,message_id,fingerprint,status,source_corrupt,projected_group,attempt_id::text,settlement_disposition FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND seq=$2")
                     .bind(recovery.message.binding.tenant().to_string()).bind(recovery.seq)
                     .fetch_optional(&mut *tx.connection).await?;
                 let Some(row) = row else { return Ok(None); };
@@ -57,28 +99,30 @@ impl<R> PgOutboxStore<R> {
                     || fingerprint(row.try_get("fingerprint")?)? != recovery.message.fingerprint {
                     return Err(PgError::invariant());
                 }
-                let (status, blocked) = if let Some(operation) = &recovery.dr_operation {
-                    let row = sqlx::query("SELECT status,fingerprint,block_reason,projected_group FROM rss_transactional_messaging.local_projection_dr_status($1::uuid,$2,$3::uuid)")
+                let row = if let Some(operation) = &recovery.dr_operation {
+                    let row = sqlx::query("SELECT status,fingerprint,projected_group,attempt_id::text,settlement_disposition FROM rss_transactional_messaging.local_projection_dr_status($1::uuid,$2,$3::uuid)")
                         .bind(recovery.message.binding.tenant().to_string()).bind(recovery.seq).bind(operation)
                         .fetch_optional(&mut *tx.connection).await?;
                     let Some(row) = row else { return Ok(None); };
                     if fingerprint(row.try_get("fingerprint")?)? != recovery.message.fingerprint { return Err(PgError::invariant()); }
-                    if row.try_get::<Option<&str>, _>("projected_group")?.is_some() { return Ok(None); }
-                    (row.try_get::<String,_>("status")?, row.try_get::<Option<String>,_>("block_reason")?)
+                    row
                 } else {
-                    let expected_version = match recovery.expected {
-                        OutboxDisposition::DeadLetter => recovery.version.checked_add(1),
-                        _ => Some(recovery.version),
-                    };
-                    if Some(row.try_get::<i64, _>("recovery_version")?) != expected_version { return Ok(None); }
-                    if row.try_get::<Option<&str>, _>("projected_group")?.is_some() { return Ok(None); }
-                    (row.try_get::<String,_>("status")?, None)
+                    row
                 };
+                let expected = match recovery.expected {
+                    OutboxDisposition::Published => "published",
+                    OutboxDisposition::DeadLetter => "dead_letter",
+                    OutboxDisposition::Retry => return Ok(None),
+                };
+                if row.try_get::<Option<&str>, _>("attempt_id")? != Some(recovery.attempt_id.as_str())
+                    || row.try_get::<Option<&str>, _>("settlement_disposition")? != Some(expected)
+                    || row.try_get::<Option<&str>, _>("projected_group")?.is_some() {
+                    return Ok(None);
+                }
+                let status: &str = row.try_get("status")?;
                 let matches = match recovery.expected {
                     OutboxDisposition::Published => status == if recovery.dr_operation.is_some() { "completed" } else { "published" },
-                    OutboxDisposition::DeadLetter => if recovery.dr_operation.is_some() {
-                        status == "blocked" && blocked.as_deref() == Some("permanent_publish_failure")
-                    } else { status == "dead_letter" },
+                    OutboxDisposition::DeadLetter => status == if recovery.dr_operation.is_some() { "blocked" } else { "dead_letter" },
                     OutboxDisposition::Retry => false,
                 };
                 Ok(matches.then_some(recovery.expected))

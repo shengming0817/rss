@@ -1,7 +1,7 @@
 -- Bodies come from the single installation artifact, not a second SQL implementation.
 SELECT EXISTS(SELECT FROM pg_proc p
  WHERE p.oid=to_regprocedure('rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid)')
-  AND pg_get_function_result(p.oid)='TABLE(status text, fingerprint bytea, block_reason text, projected_group text)'
+  AND pg_get_function_result(p.oid)='TABLE(status text, fingerprint bytea, block_reason text, projected_group text, attempt_id uuid, settlement_disposition text)'
   AND p.prosrc=$1::text AND p.prosecdef AND p.provolatile='s'
   AND p.prorettype='record'::regtype AND p.proretset AND p.proowner='rss_tmsg_relay'::regrole
   AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql')

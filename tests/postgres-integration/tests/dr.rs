@@ -6,6 +6,8 @@ mod consumer;
 mod fixture;
 #[path = "dr/permissions.rs"]
 mod permissions;
+#[path = "dr/settlement.rs"]
+mod settlement;
 #[path = "dr/states.rs"]
 mod states;
 #[path = "../../fixtures/message_recovery.rs"]
@@ -509,6 +511,12 @@ async fn run() -> anyhow::Result<()> {
         config("dr_runtime")?,
         config("dr_operator")?,
         &owner,
+    ))
+    .await?;
+    Box::pin(settlement::run(
+        &owner,
+        &config("dr_runtime")?,
+        &config("dr_operator")?,
     ))
     .await?;
     store.close().await;

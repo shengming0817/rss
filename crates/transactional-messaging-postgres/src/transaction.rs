@@ -63,7 +63,7 @@ impl PgStorageContractFailure {
 pub enum PgError {
     /// An Outbox operation failed; retains canonical transaction certainty and original evidence.
     #[error(transparent)]
-    Outbox(Box<LocalTxFailure<OutboxFailure>>),
+    Outbox(Box<crate::PgOutboxFailure>),
     /// Archive domain failure, independent of transaction settlement certainty.
     #[cfg(feature = "recovery")]
     #[error(transparent)]
@@ -124,7 +124,7 @@ pub enum PgError {
 
 impl From<LocalTxFailure<OutboxFailure>> for PgError {
     fn from(failure: LocalTxFailure<OutboxFailure>) -> Self {
-        Self::Outbox(Box::new(failure))
+        Self::Outbox(Box::new(crate::PgOutboxFailure::new(failure, None)))
     }
 }
 
@@ -143,7 +143,7 @@ impl PgError {
     pub const fn kind(&self) -> MessagingErrorKind {
         match self {
             Self::Operation { kind, .. } => *kind,
-            Self::Outbox(failure) => failure.error().kind(),
+            Self::Outbox(failure) => failure.attempt().error().kind(),
             Self::OutboxIntegrity
             | Self::IncompatibleStorageContract(_)
             | Self::StorageContractProbe(_) => MessagingErrorKind::Invariant,

@@ -5,7 +5,7 @@ use crate::{
     envelope::Envelope,
     inbox::{fingerprint, milliseconds},
 };
-pub use readback::PgOutboxRecovery;
+pub use readback::{PgOutboxFailure, PgOutboxRecovery};
 use rss_request_context::{Clock, Deadline, ExecutionTimer};
 use rss_transactional_messaging::{
     error::{MessagingError, MessagingErrorKind},
@@ -131,7 +131,7 @@ impl OutboxWriter<Vec<u8>> for PgOutboxWriter {
 
 /// Move-only claim with an internally synchronized, renewed persistent deadline.
 pub struct PgOutboxClaim {
-    recovery_version: i64,
+    attempt_id: String,
     message: PendingMessage<Vec<u8>>,
     fence: ClaimFence,
     pub(crate) binding: ExecutionBinding,
@@ -508,7 +508,7 @@ fn classify_head(
         return Err(PgError::OutboxIntegrity);
     }
     Ok(Ok(PgOutboxClaim {
-        recovery_version: row.try_get("recovery_version")?,
+        attempt_id: row.try_get("attempt_id")?,
         #[cfg(feature = "recovery")]
         initial_window: {
             let micros = row
@@ -561,7 +561,7 @@ impl<R> PgOutboxStore<R> {
             #[cfg(feature = "integration")] None,
             move |evidence, tx| Box::pin(async move {
                 let connection = &mut *tx.connection;
-                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status, recovery_version FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
+                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status, attempt_id::text FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
                     .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
                 use rss_transactional_messaging::outbox::OutboxScanProgress;
                 let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")
@@ -639,9 +639,30 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
     }
     async fn settle(
         &self,
-        mut claim: Self::Claim,
+        claim: Self::Claim,
         settlement: OutboxSettlement<R>,
         deadline: OperationDeadline,
+    ) -> LocalTxAttempt<(), OutboxFailure> {
+        self.settle_claim(
+            claim,
+            settlement,
+            deadline,
+            #[cfg(feature = "integration")]
+            None,
+        )
+        .await
+    }
+}
+
+impl<R: Send> PgOutboxStore<R> {
+    pub(crate) async fn settle_claim(
+        &self,
+        mut claim: PgOutboxClaim,
+        settlement: OutboxSettlement<R>,
+        deadline: OperationDeadline,
+        #[cfg(feature = "integration")] mut injection: Option<
+            crate::transaction::TransactionInjection,
+        >,
     ) -> LocalTxAttempt<(), OutboxFailure> {
         let message = OutboxMessage::new(claim.binding, &claim.message);
         let failure = |error: PgError| OutboxFailure::new(error.port(), vec![message]);
@@ -672,7 +693,7 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
                     (&claim, &mut allocator_busy),
                     true,
                     #[cfg(feature = "integration")]
-                    None,
+                    injection.take(),
                     |(claim, allocator_busy), tx| {
                         Box::pin(async move {
                             let result = claim

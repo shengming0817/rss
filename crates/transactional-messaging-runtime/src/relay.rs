@@ -235,14 +235,26 @@ async fn claim_heads<P, S: OutboxRelayStore<P>>(
     .and_then(|attempt| attempt.into_result().map_err(RelayFailureKind::Transaction))
     .map_err(|outcome| RelayFailure::new(RelayOperation::Claim, outcome, None))
     .and_then(|claims| {
-        claims.validate_limit(limit).map_err(|error| {
+        if let Err(error) = claims.validate_limit(limit) {
             tracing::warn!(
                 actual = error.actual(),
                 limit = error.limit(),
                 "outbox provider exceeded the requested claim limit"
             );
-            RelayFailure::from(MessagingError::new(MessagingErrorKind::Invariant, error))
-        })?;
+            let messages = claims
+                .into_iter()
+                .take(limit.get())
+                .map(|claim| OutboxMessage::new(binding, S::message(&claim)))
+                .collect();
+            return Err(RelayFailure::new(
+                RelayOperation::Claim,
+                RelayFailureKind::RejectedCommitted(OutboxFailure::new(
+                    MessagingError::new(MessagingErrorKind::Invariant, error),
+                    messages,
+                )),
+                None,
+            ));
+        }
         Ok(claims)
     })
     .inspect_err(|error| {

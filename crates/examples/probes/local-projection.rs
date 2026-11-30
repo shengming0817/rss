@@ -69,23 +69,20 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let binding = binding(&input)?;
-    let runtime =
-        Arc::new(PgRuntime::connect(config(&input)?, Timer, binding.storage()).await?);
+    let runtime = Arc::new(PgRuntime::connect(config(&input)?, Timer, binding.storage()).await?);
     let ttl = Duration::from_secs(8);
     let budget = DeliveryBudget::new(ttl, ttl / 8, ttl / 8, ttl / 8)?;
     let projection = async |domain: &str, group: &str| {
         let key = Arc::new(EphemeralKey::from_bytes(&[1; 32], "candidate")?);
         let capture = PgRecoveryCapture::new(runtime.clone(), key, deadline()?).await?;
-        Ok::<_, anyhow::Error>(
-            PgLocalProjection::new(
-                capture,
-                ConsumerGroup::parse(group)?,
-                MessagingDomain::parse(domain)?,
-                Effect,
-                budget,
-                LeaseRenewalPolicy::from_ttl(ttl)?,
-            )?,
-        )
+        Ok::<_, anyhow::Error>(PgLocalProjection::new(
+            capture,
+            ConsumerGroup::parse(group)?,
+            MessagingDomain::parse(domain)?,
+            Effect,
+            budget,
+            LeaseRenewalPolicy::from_ttl(ttl)?,
+        )?)
     };
     let orders = projection("orders", "projection").await?;
     let billing = projection("billing", "billing-projection").await?;
@@ -112,7 +109,8 @@ async fn main() -> anyhow::Result<()> {
         let PgProjectionOutcome::Attempt(attempt) = item.into_outcome()? else {
             anyhow::bail!("no transaction attempt")
         };
-        let (outcome, pending) = attempt.into_parts();
+        let (outcome, pending, cleanup) = attempt.into_parts();
+        anyhow::ensure!(cleanup.is_none(), "unexpected projection cleanup failure");
         anyhow::ensure!(outcome.status() == expected);
         if expected == Status::CommitUnknown {
             anyhow::ensure!(
