@@ -122,17 +122,50 @@ pub async fn check_delegation(f: &Fixture) -> anyhow::Result<()> {
     rss_identity_postgres::verify_storage_on(&mut shared, f.instance).await?;
     shared.rollback().await?;
 
-    // Check a non-inherited catalog grant using a disposable NOLOGIN role.
     let mut tx = f.owner.begin().await?;
-    sqlx::raw_sql("CREATE ROLE identity_probe_test NOLOGIN; GRANT SELECT ON identity_authority.schema_version TO identity_probe_test WITH GRANT OPTION; GRANT identity_probe_test TO identity_maintenance WITH INHERIT FALSE, SET TRUE; SET LOCAL ROLE identity_maintenance")
-        .execute(&mut *tx).await?;
-    assert!(matches!(
-        rss_identity_postgres::verify_storage_on(&mut tx, f.instance).await,
-        Err(rss_identity_postgres::AuthorityError::StorageIncompatible(
-            rss_identity_postgres::StorageMismatch::UnsafeRole
-        ))
-    ));
+    sqlx::raw_sql(
+        "CREATE ROLE probe NOLOGIN CREATEDB; CREATE ROLE intermediary NOLOGIN;
+        GRANT probe TO intermediary WITH INHERIT FALSE, SET TRUE;
+        GRANT intermediary TO identity_maintenance WITH INHERIT TRUE, SET FALSE;
+        SET LOCAL ROLE identity_maintenance",
+    )
+    .execute(&mut *tx)
+    .await?;
+    rss_identity_postgres::verify_storage_on(&mut tx, f.instance).await?;
     tx.rollback().await?;
+    reject_protected_grants(f).await
+}
+
+async fn reject_protected_grants(f: &Fixture) -> anyhow::Result<()> {
+    for grant in [
+        "GRANT EXECUTE ON FUNCTION identity_authority.account_capacity_delta() TO identity_maintenance",
+        "GRANT EXECUTE ON FUNCTION identity_authority.advance_directory_revision() TO identity_maintenance",
+        "GRANT MAINTAIN ON identity_authority.accounts TO identity_maintenance",
+        "GRANT REFERENCES ON identity_authority.accounts TO identity_maintenance",
+        "GRANT REFERENCES(principal_id) ON identity_authority.accounts TO identity_maintenance",
+        "GRANT UPDATE(value) ON identity_authority.directory_revisions TO identity_maintenance",
+        "GRANT SET ON PARAMETER session_replication_role TO identity_maintenance",
+        "CREATE ROLE probe NOLOGIN; GRANT SELECT ON identity_authority.schema_version TO probe WITH GRANT OPTION; GRANT probe TO identity_maintenance WITH INHERIT FALSE, SET TRUE",
+        "CREATE ROLE probe NOLOGIN; GRANT SELECT ON identity_authority.schema_version TO probe WITH GRANT OPTION; GRANT probe TO identity_maintenance WITH INHERIT TRUE, SET FALSE",
+        "CREATE ROLE probe NOLOGIN CREATEDB; GRANT probe TO identity_maintenance WITH INHERIT FALSE, SET TRUE",
+        "CREATE ROLE probe NOLOGIN; GRANT probe TO identity_maintenance WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+    ] {
+        let mut tx = f.owner.begin().await?;
+        sqlx::raw_sql(grant).execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL ROLE identity_maintenance")
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            matches!(
+                rss_identity_postgres::verify_storage_on(&mut tx, f.instance).await,
+                Err(rss_identity_postgres::AuthorityError::StorageIncompatible(
+                    rss_identity_postgres::StorageMismatch::UnsafeRole
+                ))
+            ),
+            "unexpected acceptance or catalog error for {grant}"
+        );
+        tx.rollback().await?;
+    }
     Ok(())
 }
 

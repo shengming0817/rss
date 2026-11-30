@@ -4,12 +4,14 @@ use anyhow::{Context, Result};
 use rss_identity_core::{
     InstanceId,
     account::PasswordKdf,
-    federation::ProviderId,
+    federation::{ProviderId, ProviderView},
     profile::{Extensions, LocalProfile},
 };
 use rss_identity_postgres::{
     personnel_facts::{PersonnelFactPage, PersonnelField, read_personnel_facts_on},
-    platform::{PlatformBinding, PlatformSubjectAdmissionError, admit_platform_subject_on},
+    platform::{
+        ExternalBinding, PlatformBinding, PlatformSubjectAdmissionError, admit_platform_subject_on,
+    },
     *,
 };
 use rss_request_context::TenantId;
@@ -61,6 +63,7 @@ pub async fn run(f: &Fixture) -> Result<()> {
                 .with_context(|| format!("logins {logins:?}"))?;
         }
     }
+    dedicated_federated_subject(f, &subject, &provider).await?;
     operation_profiles(f).await?;
     boundaries(f, &subject, provider.id).await
 }
@@ -185,6 +188,65 @@ async fn access_admission(
     assert!(source.provider_config_version.is_some());
     tx.commit().await?;
     Ok(())
+}
+
+async fn dedicated_federated_subject(
+    f: &Fixture,
+    local: &PlatformBinding,
+    provider: &ProviderView,
+) -> Result<()> {
+    let service = oidc::service(f);
+    let subject = federated_binding(f, local, &service, provider).await?;
+    let mut access = connect(f, "svc_0_0_1").await?;
+    let mut tx = access.begin().await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
+    let version = admit_platform_subject_on(&mut tx, f.instance, &subject, None).await?;
+    admit_platform_subject_on(&mut tx, f.instance, &subject, Some(version)).await?;
+    tx.commit().await?;
+
+    service
+        .enable_provider(
+            oidc::actor(f).await?,
+            provider.id,
+            provider.version,
+            false,
+            deadline(),
+        )
+        .await?;
+    let mut tx = access.begin().await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
+    assert!(matches!(
+        admit_platform_subject_on(&mut tx, f.instance, &subject, Some(version)).await,
+        Err(PlatformSubjectAdmissionError::Rejected)
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn federated_binding(
+    f: &Fixture,
+    local: &PlatformBinding,
+    service: &Federation,
+    provider: &ProviderView,
+) -> Result<PlatformBinding> {
+    let state = oidc::begin(f, service, provider).await?;
+    let issued = oidc::issued(oidc::finish(service, state, "access-linked-subject").await?);
+    let principal = issued.identity().principal_id;
+    let identity_id = sqlx::query_scalar("SELECT identity_id FROM identity_authority.external_identities WHERE tenant_id=$1::uuid AND principal_id=$2 AND provider_id=$3::uuid")
+        .bind(f.key.tenant.to_string()).bind(principal.as_uuid()).bind(provider.id.to_string()).fetch_one(&f.owner).await?;
+    Ok(PlatformBinding {
+        account: rss_identity_core::account::AccountKey {
+            principal,
+            tenant: f.key.tenant,
+        },
+        external_identity: Some(ExternalBinding {
+            identity_id,
+            provider: provider.id,
+            config_version: provider.version,
+            revocation_epoch: provider.revocation_epoch,
+        }),
+        ..local.clone()
+    })
 }
 
 async fn personnel_value(f: &Fixture, login_role: &str) -> Result<()> {
@@ -340,10 +402,6 @@ async fn expired_profile_and_disabled_provider(
 ) -> Result<()> {
     sqlx::query("UPDATE identity_authority.profile_observations SET observed_at=1,expires_at=2 WHERE source='local'")
         .execute(&f.owner).await?;
-    sqlx::query("UPDATE identity_authority.providers SET enabled=false WHERE provider_id=$1::uuid")
-        .bind(provider.to_string())
-        .execute(&f.owner)
-        .await?;
     let mut tx = shared.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;
     let page = read_field(&mut tx, f, f.instance, f.key.tenant, "displayName").await?;

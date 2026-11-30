@@ -1,11 +1,11 @@
 -- Called with a pinned catalog search path after attesting relation/function definitions.
 -- Additional business grants compose; administration, delegation and trigger-owned
 -- capacity are outside the authority of any service LOGIN.
-WITH RECURSIVE reachable(oid) AS (
-    SELECT oid FROM pg_roles WHERE rolname=current_user
-    UNION
-    SELECT m.roleid FROM reachable r JOIN pg_auth_members m ON m.member=r.oid
-    WHERE m.inherit_option OR m.set_option OR m.admin_option
+-- Role attributes require SET ROLE. PostgreSQL's privilege predicates below
+-- also account for object rights inherited by each selectable role.
+-- ref: postgres/postgres src/backend/utils/adt/acl.c@REL_17_6
+WITH selectable AS (
+    SELECT r.* FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET')
 ), ns AS (
     SELECT oid,nspowner FROM pg_namespace WHERE nspname='identity_authority'
 ), relations AS (
@@ -42,15 +42,18 @@ WITH RECURSIVE reachable(oid) AS (
                                      'auth_epoch','membership_epoch','provider_epoch','provider_config_version','session_id'])
 )
 SELECT
-    NOT EXISTS (SELECT FROM reachable u JOIN pg_roles r USING(oid) CROSS JOIN ns
+    NOT EXISTS (SELECT FROM selectable r CROSS JOIN ns
         WHERE r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
         OR has_parameter_privilege(r.oid,'session_replication_role','SET')
         OR has_schema_privilege(r.oid,ns.oid,'CREATE,USAGE WITH GRANT OPTION')
-        OR EXISTS (SELECT FROM pg_auth_members m WHERE m.member=r.oid AND m.admin_option)
-        OR EXISTS (SELECT FROM relations t WHERE t.relowner=r.oid
-                   OR has_table_privilege(r.oid,t.oid,'TRUNCATE,TRIGGER'))
-        OR EXISTS (SELECT FROM functions p WHERE p.proowner=r.oid)
-        OR EXISTS (SELECT FROM protected_grants g WHERE g.grantee IN (0,r.oid))
+        OR pg_has_role(r.oid,ns.nspowner,'USAGE')
+        OR EXISTS (SELECT FROM pg_auth_members m WHERE m.admin_option AND pg_has_role(r.oid,m.member,'USAGE'))
+        OR EXISTS (SELECT FROM relations t WHERE pg_has_role(r.oid,t.relowner,'USAGE')
+                   OR has_table_privilege(r.oid,t.oid,'TRUNCATE,TRIGGER,MAINTAIN')
+                   OR has_any_column_privilege(r.oid,t.oid,'REFERENCES'))
+        OR EXISTS (SELECT FROM functions p WHERE pg_has_role(r.oid,p.proowner,'USAGE')
+                   OR (p.prosecdef AND p.prorettype='trigger'::regtype AND has_function_privilege(r.oid,p.oid,'EXECUTE')))
+        OR EXISTS (SELECT FROM protected_grants g WHERE g.grantee=0 OR pg_has_role(r.oid,g.grantee,'USAGE'))
         OR has_table_privilege(r.oid,'identity_authority.directory_revisions','DELETE')
         OR has_any_column_privilege(r.oid,'identity_authority.directory_revisions','INSERT,UPDATE')
         OR has_table_privilege(r.oid,'identity_authority.tenant_state','DELETE')
