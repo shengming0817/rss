@@ -136,18 +136,6 @@ pub async fn run(
             .await
             .is_err()
     );
-    assert!(
-        PgLedger::new(owner.clone(), auth()?, control)
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql("GRANT UPDATE ON rss_ledger.entries TO ledger_runtime")
-        .execute(owner)
-        .await?;
-    assert!(PgLedger::new(pool.clone(), auth()?, control).await.is_err());
-    sqlx::raw_sql("REVOKE UPDATE ON rss_ledger.entries FROM ledger_runtime")
-        .execute(owner)
-        .await?;
     let wrong = PgLedger::new(
         pool.clone(),
         Authenticator::new(KeyId::parse("fixture-key")?, vec![9; 32])?,

@@ -360,6 +360,17 @@ async fn role_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
             .await?,
         0
     );
+    missing_tenant(pool).await?;
+    sqlx::query("ALTER TABLE rss_observation.batches NO FORCE ROW LEVEL SECURITY")
+        .execute(admin)
+        .await?;
+    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
+    sqlx::query("ALTER TABLE rss_observation.batches FORCE ROW LEVEL SECURITY")
+        .execute(admin)
+        .await?;
+    schema_checks(admin, pool).await
+}
+async fn missing_tenant(pool: &PgPool) -> anyhow::Result<()> {
     let request_scope = scope(TENANT, "registration", "source", "epoch")?.encode()?;
     for query in [
         "SELECT rss_observation.activate($1,NULL,'{}','{}')",
@@ -383,14 +394,7 @@ async fn role_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
         );
         tx.rollback().await?;
     }
-    sqlx::query("ALTER TABLE rss_observation.batches NO FORCE ROW LEVEL SECURITY")
-        .execute(admin)
-        .await?;
-    assert!(PgStore::new(pool.clone(), Timer, deadline()).await.is_err());
-    sqlx::query("ALTER TABLE rss_observation.batches FORCE ROW LEVEL SECURITY")
-        .execute(admin)
-        .await?;
-    schema_checks(admin, pool).await
+    Ok(())
 }
 async fn schema_checks(admin: &PgPool, pool: &PgPool) -> anyhow::Result<()> {
     sqlx::query("ALTER TABLE rss_observation.batches ALTER COLUMN received_at DROP NOT NULL")
