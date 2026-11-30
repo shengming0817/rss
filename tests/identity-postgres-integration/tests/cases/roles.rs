@@ -85,15 +85,15 @@ pub async fn quoted_personnel_reader(f: &Fixture) -> anyhow::Result<()> {
         .execute(&mut reader)
         .await?;
     verify_personnel_connection(&mut reader).await?;
-    sqlx::raw_sql("ROLLBACK TO SAVEPOINT host_reader")
-        .execute(&mut reader)
-        .await?;
     assert_eq!(
         sqlx::query_scalar::<_, String>("SHOW quote_all_identifiers")
             .fetch_one(&mut reader)
             .await?,
         "on"
     );
+    sqlx::raw_sql("ROLLBACK TO SAVEPOINT host_reader")
+        .execute(&mut reader)
+        .await?;
     sqlx::raw_sql("ROLLBACK").execute(&mut reader).await?;
 
     let mut tx = owner.begin().await?;
@@ -159,6 +159,18 @@ pub async fn capacity_definer(f: &Fixture) -> anyhow::Result<()> {
         ALTER FUNCTION identity_authority.lock_session(bytea,uuid,text,text,uuid) OWNER TO capacity_probe_owner;
         GRANT SELECT,UPDATE ON identity_authority.tenants,identity_authority.accounts,identity_authority.memberships,identity_authority.providers TO capacity_probe_owner;
         GRANT SELECT(tenant_id,kind,occupied),UPDATE(occupied) ON identity_authority.tenant_state TO capacity_probe_owner;
+        SET LOCAL ROLE identity_runtime").execute(&mut *tx).await?;
+    assert!(matches!(
+        verify_storage_on(&mut tx, f.instance).await,
+        Err(AuthorityError::StorageIncompatible(
+            StorageMismatch::FunctionSecurity
+        ))
+    ));
+    sqlx::raw_sql("RESET ROLE;
+        GRANT SELECT ON identity_authority.deployment,identity_authority.directory_revisions,
+            identity_authority.external_identities,identity_authority.profile_observations,identity_authority.sessions TO capacity_probe_owner;
+        GRANT INSERT,UPDATE(value) ON identity_authority.directory_revisions TO capacity_probe_owner;
+        GRANT EXECUTE ON FUNCTION identity_authority.profile_path_scalar(jsonb,text[]) TO capacity_probe_owner;
         SET LOCAL ROLE identity_runtime").execute(&mut *tx).await?;
     verify_storage_on(&mut tx, f.instance).await?;
     sqlx::raw_sql("RESET ROLE; REVOKE UPDATE(occupied) ON identity_authority.tenant_state FROM capacity_probe_owner; SET LOCAL ROLE identity_runtime").execute(&mut *tx).await?;

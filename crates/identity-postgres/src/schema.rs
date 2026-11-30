@@ -27,7 +27,7 @@ where
 {
     const PIN: &str =
         "SET LOCAL search_path=pg_catalog,pg_temp; SET LOCAL quote_all_identifiers=off";
-    if c.is_in_transaction() || in_host_transaction(c).await? {
+    if !c.is_in_transaction() && in_host_transaction(c).await? {
         sqlx::raw_sql("SAVEPOINT rss_identity_catalog")
             .execute(&mut *c)
             .await?;
@@ -117,6 +117,16 @@ pub async fn verify_storage_on(
     c: &mut PgConnection,
     instance: InstanceId,
 ) -> Result<(), AuthorityError> {
+    let mismatch = inspect_storage(c, instance)
+        .await
+        .map_err(AuthorityError::from_sql)?;
+    mismatch.map_or(Ok(()), |e| Err(AuthorityError::StorageIncompatible(e)))
+}
+
+pub(crate) async fn inspect_storage(
+    c: &mut PgConnection,
+    instance: InstanceId,
+) -> Result<Option<StorageMismatch>, sqlx::Error> {
     in_catalog(c, move |c| {
         Box::pin(async move {
             if let Some(failure) = catalog_mismatch(c).await? {
@@ -137,22 +147,26 @@ pub async fn verify_storage_on(
         })
     })
     .await
-    .map_err(AuthorityError::from_sql)?
-    .map_or(Ok(()), |e| Err(AuthorityError::StorageIncompatible(e)))
 }
 
 /// Check storage and the authenticated backend LOGIN before using personnel
 /// facts. The bounded function checks instance and tenant in the caller's transaction.
 pub async fn verify_personnel_connection(c: &mut PgConnection) -> Result<(), AuthorityError> {
-    in_catalog(c, |c| Box::pin(async move {
-        let authenticated: bool = sqlx::query_scalar(
-            "SELECT current_user=session_user AND EXISTS (SELECT FROM pg_stat_activity a
-             JOIN pg_roles r ON r.oid=a.usesysid WHERE a.pid=pg_backend_pid() AND r.rolname=current_user)"
-        ).fetch_one(&mut *c).await?;
-        if !authenticated { return Ok(Some(StorageMismatch::UnsafeRole)); }
-        catalog_mismatch(c).await
-    })).await.map_err(AuthorityError::from_sql)?
-      .map_or(Ok(()), |e| Err(AuthorityError::StorageIncompatible(e)))
+    let mismatch = in_catalog(c, |c| Box::pin(inspect_personnel(c)))
+        .await
+        .map_err(AuthorityError::from_sql)?;
+    mismatch.map_or(Ok(()), |e| Err(AuthorityError::StorageIncompatible(e)))
+}
+
+async fn inspect_personnel(c: &mut PgConnection) -> Result<Option<StorageMismatch>, sqlx::Error> {
+    let authenticated: bool = sqlx::query_scalar(
+        "SELECT current_user=session_user AND EXISTS (SELECT FROM pg_stat_activity a
+         JOIN pg_roles r ON r.oid=a.usesysid WHERE a.pid=pg_backend_pid() AND r.rolname=current_user)"
+    ).fetch_one(&mut *c).await?;
+    if !authenticated {
+        return Ok(Some(StorageMismatch::UnsafeRole));
+    }
+    catalog_mismatch(c).await
 }
 
 async fn catalog_mismatch(c: &mut PgConnection) -> Result<Option<StorageMismatch>, sqlx::Error> {

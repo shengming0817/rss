@@ -336,12 +336,43 @@ async fn boundaries(f: &Fixture, subject: &PlatformBinding, provider: ProviderId
         (ProfileStatus::Unavailable, &None)
     );
     tx.commit().await?;
-    missing_grant(f, &mut shared).await
+    missing_grant(f, &mut shared, subject, provider).await
 }
 
-async fn missing_grant(f: &Fixture, shared: &mut PgConnection) -> Result<()> {
+async fn missing_grant(
+    f: &Fixture,
+    shared: &mut PgConnection,
+    subject: &PlatformBinding,
+    provider: ProviderId,
+) -> Result<()> {
     sqlx::query("REVOKE EXECUTE ON FUNCTION identity_authority.personnel_facts(uuid,uuid,uuid[],text,text,text[],bigint) FROM svc_0_4_0")
         .execute(&f.owner).await?;
+    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION identity_authority.share_subject(uuid),identity_authority.share_provider(uuid) FROM svc_0_4_0")
+        .execute(&f.owner).await?;
+    let mut tx = shared.begin().await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
+    assert!(matches!(
+        admit_platform_subject_on(&mut tx, f.instance, subject, None).await,
+        Err(PlatformSubjectAdmissionError::Storage(
+            rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
+        ))
+    ));
+    tx.rollback().await?;
+    let mut tx = shared.begin().await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
+    assert!(matches!(
+        admit_profile_source_on(
+            &mut tx,
+            f.instance,
+            f.key.tenant,
+            ProfileSource::Idp { provider }
+        )
+        .await,
+        Err(ProfileSourceAdmissionError::Storage(
+            rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
+        ))
+    ));
+    tx.rollback().await?;
     verify_personnel_connection(shared).await?;
     let mut tx = shared.begin().await?;
     fence(&mut tx, binding(f.key.tenant)).await?;

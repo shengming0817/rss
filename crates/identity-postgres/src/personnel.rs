@@ -96,11 +96,7 @@ impl PersonnelRead<'_> {
         let mut stream =
             sqlx::query_with(sqlx::AssertSqlSafe(sql), arguments).fetch(&mut *self.connection);
         let mut rows = Vec::new();
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|_| AuthorityError::Unavailable)?
-        {
+        while let Some(row) = stream.try_next().await.map_err(AuthorityError::from_sql)? {
             if rows.len() == max_rows {
                 return Err(AuthorityError::Rejected);
             }

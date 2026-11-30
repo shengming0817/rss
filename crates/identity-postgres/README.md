@@ -8,7 +8,7 @@
 
 Runtime、Access 和 Inventory 可以各用一个普通 LOGIN，两两共享，或由同一受信服务共用。将对应授权直接授予 LOGIN，或授予其自动继承的角色。每个持有共享凭据的服务都拥有合并后的数据库权限。需要数据库强制只读时，为读取服务使用独立 LOGIN，仅授予对应读取权限。人员事实读取只需要 schema USAGE 和有界读取函数的 EXECUTE；宿主在每次调用前授权请求的人员字段。
 
-安装核验和 Access 启动调用 `verify_storage_on(connection, instance)`，也可以在迁移事务内 `SET LOCAL ROLE` 后核验。Runtime、Maintenance 和 Provisioning 构造器在带围栏的原事务中核验同一存储契约、实例及所选 Audit 结构。Inventory 启动在真实服务连接上调用 `verify_personnel_connection(connection)`；读取函数在宿主事务内核对实例和租户。两种核验都检查结构签名、强制 RLS、受控函数所有者和运行角色的安全边界。
+安装核验和 Access 启动调用 `verify_storage_on(connection, instance)`，也可以在迁移事务内 `SET LOCAL ROLE` 后核验。Runtime、Maintenance 和 Provisioning 构造器在带围栏的原事务中核验同一存储契约、实例及所选 Audit 结构。Inventory 启动在真实服务连接上调用 `verify_personnel_connection(connection)`；读取函数在宿主事务内核对实例和租户。宿主若取消正在执行的核验，应回滚当前事务或退回宿主预先建立的保存点，再使用该连接。两种核验都检查结构签名、强制 RLS、受控函数所有者和运行角色的安全边界。
 
 PostgreSQL 在执行具体操作时核对业务授权。构造成功后，缺少建账权限的 Provisioning 调用仍会在写入时返回权限拒绝，宿主负责回滚原事务。Runtime 与 Maintenance 的公开操作各自受构造时选择的用途约束。
 

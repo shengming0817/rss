@@ -24,16 +24,35 @@ WITH RECURSIVE reachable(oid) AS (
            ('share_subject','accounts',ARRAY['tenant_id','principal_id']),
            ('share_subject','memberships',ARRAY['tenant_id','principal_id']),
            ('share_provider','providers',ARRAY['tenant_id','provider_id'])
+), definer_columns(relation, privilege, columns_used) AS (
+    -- advance_directory_revision upserts its counter. personnel_facts reads
+    -- the following columns; the schema owner may hold column-level grants.
+    VALUES ('directory_revisions','INSERT',ARRAY['tenant_id','kind','source','value']),
+           ('directory_revisions','UPDATE',ARRAY['value']),
+           ('directory_revisions','SELECT',ARRAY['tenant_id','kind','source','value']),
+           ('tenants','SELECT',ARRAY['tenant_id']),
+           ('deployment','SELECT',ARRAY['authority_id']),
+           ('accounts','SELECT',ARRAY['tenant_id','principal_id','enabled','auth_epoch']),
+           ('memberships','SELECT',ARRAY['tenant_id','principal_id','active','epoch']),
+           ('providers','SELECT',ARRAY['tenant_id','provider_id','enabled','config_version','revocation_epoch']),
+           ('external_identities','SELECT',ARRAY['tenant_id','principal_id','provider_id']),
+           ('profile_observations','SELECT',ARRAY['tenant_id','principal_id','source','value','snapshot_id','sequence',
+                                                'source_revision','collected_at','config_version','source_epoch','observed_at','expires_at']),
+           ('sessions','SELECT',ARRAY['tenant_id','principal_id','source_provider_id','auth_facts','facts_sequence',
+                                     'auth_epoch','membership_epoch','provider_epoch','provider_config_version','session_id'])
 )
 SELECT
     NOT EXISTS (SELECT FROM reachable u JOIN pg_roles r USING(oid) CROSS JOIN ns
         WHERE r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+        OR has_parameter_privilege(r.oid,'session_replication_role','SET')
         OR has_schema_privilege(r.oid,ns.oid,'CREATE,USAGE WITH GRANT OPTION')
         OR EXISTS (SELECT FROM pg_auth_members m WHERE m.member=r.oid AND m.admin_option)
         OR EXISTS (SELECT FROM relations t WHERE t.relowner=r.oid
                    OR has_table_privilege(r.oid,t.oid,'TRUNCATE,TRIGGER'))
         OR EXISTS (SELECT FROM functions p WHERE p.proowner=r.oid)
         OR EXISTS (SELECT FROM protected_grants g WHERE g.grantee IN (0,r.oid))
+        OR has_table_privilege(r.oid,'identity_authority.directory_revisions','DELETE')
+        OR has_any_column_privilege(r.oid,'identity_authority.directory_revisions','INSERT,UPDATE')
         OR has_table_privilege(r.oid,'identity_authority.tenant_state','DELETE')
         OR has_column_privilege(r.oid,'identity_authority.tenant_state','occupied','INSERT,UPDATE')
     ) AS safe_role,
@@ -52,4 +71,8 @@ SELECT
         AND has_column_privilege(p.proowner,'identity_authority.tenant_state','occupied','UPDATE')
         AND NOT EXISTS (SELECT FROM unnest(ARRAY['tenant_id','kind','occupied']) col
             WHERE NOT has_column_privilege(p.proowner,'identity_authority.tenant_state',col,'SELECT'))
-    ) AS safe_functions
+    )
+    AND NOT EXISTS (SELECT FROM ns CROSS JOIN definer_columns d CROSS JOIN unnest(d.columns_used) col
+        WHERE NOT has_column_privilege(ns.nspowner,format('identity_authority.%I',d.relation),col,d.privilege))
+    AND (SELECT has_function_privilege(nspowner,'identity_authority.profile_path_scalar(jsonb,text[])','EXECUTE') FROM ns)
+    AS safe_functions

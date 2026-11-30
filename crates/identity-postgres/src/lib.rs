@@ -273,7 +273,7 @@ impl Authority {
             provider_capacity: config.provider_capacity,
         };
         let integrity = authority.runtime.audit.clone();
-        Self::read_bundle(
+        let mismatch = Self::read_bundle(
             authority.runtime.clone(),
             probe,
             budget.cutoff,
@@ -283,18 +283,15 @@ impl Authority {
                     rss_audit_postgres::validate_in(tx, &integrity)
                         .await
                         .map_err(rss_transactional_messaging_postgres::PgError::from)?;
-                    transaction::connection(tx, move |c| {
-                        Box::pin(async move {
-                            Ok::<_, rss_transactional_messaging_postgres::PgError>(
-                                verify_storage_on(c, instance).await,
-                            )
-                        })
-                    })
-                    .await
+                    tx.with_connection(move |c| Box::pin(schema::inspect_storage(c, instance)))
+                        .await
                 })
             },
         )
-        .await??;
+        .await?;
+        if let Some(reason) = mismatch {
+            return Err(AuthorityError::StorageIncompatible(reason));
+        }
         Ok(authority)
     }
     /// Observe the host timer used by the fenced PG runtime.
