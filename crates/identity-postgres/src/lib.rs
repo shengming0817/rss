@@ -41,7 +41,7 @@ mod storage;
 mod transaction;
 mod types;
 pub use attempts::{AttemptWindow, AuthenticationPolicy};
-pub use credentials::CredentialKeys;
+pub use credentials::{CredentialKeys, CredentialMaintenanceError};
 pub use department::{
     DepartmentAccessError, TrustedDepartmentSnapshot, VerifiedDepartmentSnapshot,
 };

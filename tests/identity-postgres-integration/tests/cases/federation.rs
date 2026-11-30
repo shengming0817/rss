@@ -121,6 +121,65 @@ pub async fn step_up(f: &Fixture) -> anyhow::Result<()> {
     replay.rollback().await?;
     Ok(())
 }
+pub async fn credential_maintenance(f: &Fixture) -> anyhow::Result<()> {
+    enabled(f, &service(f)).await?;
+    let tenant = f.key.tenant;
+    let missing = CredentialKeys::new("next".into(), vec![("next".into(), [2; 32])])?;
+    let wrong = CredentialKeys::new("fixture".into(), vec![("fixture".into(), [2; 32])])?;
+    let correct = credential_keys();
+    let unavailable = CredentialMaintenanceError::Authority(AuthorityError::Unavailable);
+
+    let mut tx = f.owner.begin().await?;
+    fence(&mut tx, binding(tenant)).await?;
+    assert_eq!(
+        correct
+            .reencrypt_tenant(&mut tx, f.instance, tenant)
+            .await?,
+        1
+    );
+    assert_eq!(
+        missing.reencrypt_tenant(&mut tx, f.instance, tenant).await,
+        Err(CredentialMaintenanceError::MissingKey)
+    );
+    assert_eq!(
+        wrong.reencrypt_tenant(&mut tx, f.instance, tenant).await,
+        Err(unavailable)
+    );
+
+    tx.rollback().await?;
+    credential_query_failure(f).await
+}
+
+async fn credential_query_failure(f: &Fixture) -> anyhow::Result<()> {
+    let tenant = f.key.tenant;
+    let correct = credential_keys();
+    let mut tx = f.owner.begin().await?;
+    fence(&mut tx, binding(tenant)).await?;
+    sqlx::query(
+        "ALTER TABLE identity_authority.provider_credentials RENAME TO unavailable_credentials",
+    )
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(
+        correct.reencrypt_tenant(&mut tx, f.instance, tenant).await,
+        Err(CredentialMaintenanceError::Authority(
+            AuthorityError::Unavailable
+        ))
+    );
+    tx.rollback().await?;
+
+    let mut restored = f.owner.begin().await?;
+    fence(&mut restored, binding(tenant)).await?;
+    assert_eq!(
+        correct
+            .reencrypt_tenant(&mut restored, f.instance, tenant)
+            .await?,
+        1
+    );
+    restored.rollback().await?;
+    Ok(())
+}
+
 pub async fn state_once(f: &Fixture) -> anyhow::Result<()> {
     let upstream = &f.oidc;
     let s = service(f);
