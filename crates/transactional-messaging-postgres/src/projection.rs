@@ -487,6 +487,46 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         self.outbox.resolve_settlement(recovery, deadline).await
     }
 
+    /// Read a normal-delivery goal after an uncertain claim or Retry settlement.
+    /// Both the exact source and this projection's terminal Inbox must match in one SQL
+    /// snapshot. Ordinary relay publication is insufficient. This grants no retry authority
+    /// and does not reinterpret the original transaction outcome. DR attempts use `resolve`.
+    pub async fn resolve_message(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        deadline: OperationDeadline,
+    ) -> Result<Option<PgProjectionReceipt>, PgError> {
+        if message.domain != self.domain {
+            return Err(PgError::invariant());
+        }
+        crate::transaction::settled(self.runtime.local_tx_with_context(message.binding, deadline,
+            (message, &self.group), |(message, group), tx| Box::pin(async move {
+                let row = sqlx::query("SELECT i.contract,i.fingerprint,i.disposition,o.domain,o.fingerprint AS source_fingerprint,o.status,o.source_corrupt,o.projected_group,o.envelope::text,o.payload FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND i.consumer_group=$3")
+                    .bind(message.binding.tenant().to_string()).bind(message.id.as_str()).bind(group.as_str())
+                    .fetch_optional(&mut *tx.connection).await?;
+                let Some(row) = row else { return Ok(None); };
+                if row.try_get::<String,_>("domain")? != message.domain.as_str()
+                    || crate::inbox::fingerprint(row.try_get("source_fingerprint")?)? != message.fingerprint {
+                    return Err(PgError::invariant());
+                }
+                if row.try_get::<bool,_>("source_corrupt")?
+                    || row.try_get::<Option<&str>,_>("projected_group")? != Some(group.as_str()) {
+                    return Ok(None);
+                }
+                let envelope = crate::envelope::Envelope::decode(&row)?;
+                let identity = ConsumerIdentity::new(message.binding.tenant(), (*group).clone(),
+                    message.id.clone(), envelope.metadata().contract().clone());
+                let Some(receipt) = crate::inbox::receipt(&row, &identity)? else { return Ok(None); };
+                if !receipt.matches(&identity, message.fingerprint) { return Err(PgError::invariant()); }
+                let expected = match receipt.disposition() {
+                    TerminalDisposition::Succeeded => "published",
+                    TerminalDisposition::Rejected(_) => "dead_letter",
+                };
+                if row.try_get::<&str,_>("status")? != expected { return Ok(None); }
+                Ok(Some(PgProjectionReceipt { disposition: receipt.disposition() }))
+            })).await)
+    }
+
     async fn release_after_rollback(
         &self,
         status: rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus,
