@@ -225,9 +225,11 @@ impl CredentialKeys {
         version: i64,
         value: &Sealed,
     ) -> Result<ProviderCredentials, CredentialMaintenanceError> {
+        // V1 requires a nonempty secret; its optional CA field may be absent.
+        let minimum = br#"{"secret":"x"}"#.len() + aead::AES_256_GCM.tag_len();
         if value.version != 1
             || !valid_key_id(&value.key_id)
-            || !(aead::AES_256_GCM.tag_len()..=32768).contains(&value.ciphertext.len())
+            || !(minimum..=32768).contains(&value.ciphertext.len())
         {
             return Err(AuthorityError::Unavailable.into());
         }
@@ -365,13 +367,16 @@ mod tests {
             Err(CredentialMaintenanceError::MissingKey)
         ));
         let mut malformed = keys.seal(a, t, p, 1, &plain).unwrap();
-        malformed.ciphertext.clear();
-        assert!(matches!(
-            removed.open(a, t, p, 1, &malformed),
-            Err(CredentialMaintenanceError::Authority(
-                AuthorityError::Unavailable
-            ))
-        ));
+        let tag = aead::AES_256_GCM.tag_len();
+        for length in [tag + br#"{"secret":""}"#.len(), tag, 0] {
+            malformed.ciphertext.truncate(length);
+            assert!(matches!(
+                removed.open(a, t, p, 1, &malformed),
+                Err(CredentialMaintenanceError::Authority(
+                    AuthorityError::Unavailable
+                ))
+            ));
+        }
         let new = rotated
             .seal(a, t, p, 1, &rotated.open(a, t, p, 1, &old).unwrap())
             .unwrap();
