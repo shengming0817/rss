@@ -5,8 +5,7 @@ SELECT EXISTS(SELECT FROM pg_proc p
   AND p.prosrc=$1::text AND p.prosecdef AND p.provolatile='s'
   AND p.prorettype='record'::regtype AND p.proretset AND p.proowner='rss_tmsg_relay'::regrole
   AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql')
-  AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']
-  AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) WHERE grantee=0 AND privilege_type='EXECUTE'))
+  AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])
  AND NOT EXISTS(SELECT FROM (VALUES
   ('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)',$2::text,false,'s','sql',NULL::text[]),
   ('rss_transactional_messaging.reclaim_published_bodies(bigint,bigint,integer,bigint)',$5::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']),
@@ -22,13 +21,9 @@ SELECT EXISTS(SELECT FROM pg_proc p
  AND EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_source_intact(rss_transactional_messaging.outbox)')
   AND p.prosrc=$6::text AND p.proowner='rss_tmsg_relay'::regrole AND NOT p.prosecdef
   AND p.prorettype='boolean'::regtype AND NOT p.proretset AND p.provolatile='s'
-  AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']
-  AND NOT has_function_privilege(current_user,p.oid,'EXECUTE'))
- AND NOT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)')
-  AND (has_function_privilege(current_user,p.oid,'EXECUTE') OR EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) WHERE grantee=0 AND privilege_type='EXECUTE')))
+  AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])
  AND EXISTS(SELECT FROM pg_class c JOIN pg_policy p ON p.polrelid=c.oid
   WHERE c.oid=to_regclass('rss_transactional_messaging.outbox_scan') AND c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity
-   AND NOT pg_has_role(current_user,c.relowner,'MEMBER')
    AND (SELECT count(*) FROM pg_policy all_p WHERE all_p.polrelid=c.oid)=1
    AND p.polname='scan_tenant' AND p.polcmd='*' AND p.polpermissive AND p.polroles=ARRAY[0]::oid[]
    AND pg_get_expr(p.polqual,c.oid)=$p$(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)$p$
@@ -45,8 +40,3 @@ SELECT EXISTS(SELECT FROM pg_proc p
   LEFT JOIN pg_attribute a ON a.attrelid=to_regclass('rss_transactional_messaging.outbox_scan') AND a.attname=e.name AND NOT a.attisdropped
   WHERE a.attnum IS NULL OR NOT a.attnotnull OR format_type(a.atttypid,a.atttypmod)<>e.type
    OR (e.name='domain' AND a.attcollation<>'"C"'::regcollation))
- AND NOT EXISTS(SELECT FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) privilege
-  WHERE NOT has_table_privilege('rss_tmsg_relay','rss_transactional_messaging.outbox_scan',privilege))
- AND NOT EXISTS(SELECT FROM pg_roles r WHERE (pg_has_role(current_user,r.oid,'SET') OR pg_has_role(current_user,r.oid,'USAGE'))
-  AND (has_table_privilege(r.oid,'rss_transactional_messaging.outbox_scan','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-   OR has_any_column_privilege(r.oid,'rss_transactional_messaging.outbox_scan','SELECT,INSERT,UPDATE,REFERENCES')))

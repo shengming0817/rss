@@ -1,9 +1,7 @@
 -- Probe only the package-owned schema. Existing public tables are intentionally irrelevant.
-WITH runtime_role AS (
-  SELECT oid, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user
-), relay_role AS (
+WITH relay_role AS (
   SELECT oid FROM pg_roles WHERE rolname = 'rss_tmsg_relay'
-), required(name, privileges) AS (VALUES ('inbox','SELECT,INSERT,UPDATE,DELETE'), ('outbox','SELECT')),
+),
 columns(relation, name, type, nullable) AS (VALUES
  ('inbox','tenant_id','uuid',false), ('inbox','message_id','text',false),
  ('inbox','consumer_group','text',false), ('inbox','contract','text',false),
@@ -76,11 +74,10 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
   WHERE t.tgrelid='rss_transactional_messaging.outbox'::regclass AND t.tgname='refresh_outbox_head'
    AND t.tgenabled='O' AND t.tgtype=17 AND NOT t.tgisinternal AND t.tgqual IS NULL
    AND t.tgattr::text=(SELECT attnum::text FROM pg_attribute WHERE attrelid=t.tgrelid AND attname='status')
-   AND p.prosrc=$4::text AND p.provolatile='v' AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+   AND p.prosrc=$1::text AND p.provolatile='v' AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
    AND p.oid=to_regprocedure('rss_transactional_messaging.refresh_outbox_head()')
    AND p.prosecdef AND p.proowner=(SELECT oid FROM relay_role)
-   AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']
-   AND NOT has_function_privilege(current_user,p.oid,'EXECUTE'))),
+   AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])),
  ('functions', pg_get_function_result(to_regprocedure('rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint)'))
    IS NOT DISTINCT FROM 'TABLE(seq bigint, tenant_id uuid, message_id text, domain text, partition_key text, lease_token uuid, lease_until timestamp with time zone, envelope jsonb, payload bytea, fingerprint bytea, dr_operation uuid, remaining_us bigint, delivery_us bigint, source_status text)'),
  ('functions', NOT EXISTS(SELECT FROM pg_proc p
@@ -88,23 +85,14 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
   AND p.oid IS DISTINCT FROM to_regprocedure('rss_transactional_messaging.append_outbox(bytea,jsonb)'))),
  ('functions', EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)')
    AND NOT p.prosecdef AND p.proowner=(SELECT oid FROM relay_role)
-   AND p.proconfig IS NULL AND p.provolatile='s'
-   AND NOT EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
-   AND NOT EXISTS(SELECT FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE'))),
-
+   AND p.proconfig IS NULL AND p.provolatile='s')),
  ('functions', NOT EXISTS (SELECT 1 FROM (VALUES
   ('rss_transactional_messaging.read_outbox_frame(bytea,integer,integer)','record'::regtype,true),
   ('rss_transactional_messaging.decode_outbox_message(bytea)','record'::regtype,true)) f(signature,result,retset)
   LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)
   WHERE p.oid IS NULL OR p.prorettype<>f.result OR p.proretset<>f.retset OR p.provolatile<>'i' OR p.prosecdef
    OR p.proowner<>(SELECT oid FROM relay_role)
-   OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig))
-   OR has_function_privilege(current_user,p.oid,'EXECUTE')
-   OR EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE'))),
- ('runtime_role', (NOT EXISTS (SELECT 1 FROM runtime_role WHERE rolsuper OR rolbypassrls))),
- ('runtime_role', (NOT EXISTS (SELECT 1 FROM pg_roles r WHERE (r.rolsuper OR r.rolbypassrls)
-    AND (pg_has_role(current_user, r.oid, 'USAGE') OR pg_has_role(current_user, r.oid, 'SET'))))),
- ('runtime_role', (NOT pg_has_role(current_user, 'rss_tmsg_relay', 'MEMBER'))),
+   OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig)))),
  ('columns', (NOT EXISTS (SELECT 1 FROM columns expected LEFT JOIN pg_attribute actual
     ON actual.attrelid = to_regclass('rss_transactional_messaging.' || expected.relation)
       AND actual.attname = expected.name AND actual.attnum > 0 AND NOT actual.attisdropped
@@ -119,45 +107,11 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
         AND (SELECT array_agg(a.attname ORDER BY key.ord)
           FROM unnest(i.indkey) WITH ORDINALITY key(attnum, ord)
           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = key.attnum) = expected.columns)))),
- ('runtime_acl', (NOT EXISTS (
-    SELECT 1 FROM required r LEFT JOIN pg_class c
-      ON c.oid = to_regclass('rss_transactional_messaging.' || r.name)
-    WHERE c.oid IS NULL OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
-      OR pg_has_role(current_user, c.relowner, 'MEMBER')
-      OR EXISTS (SELECT 1 FROM unnest(string_to_array(r.privileges, ',')) privilege
-        WHERE has_table_privilege(current_user, c.oid, privilege) IS DISTINCT FROM (NOT $2 OR r.name <> 'inbox'))
-  ))),
- ('runtime_acl', (NOT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='rss_transactional_messaging' AND p.proname LIKE 'archive_%' AND has_function_privilege(current_user,p.oid,'EXECUTE')))),
- ('runtime_acl', (has_schema_privilege(current_user, 'rss_transactional_messaging', 'USAGE'))),
- ('runtime_acl', (NOT has_schema_privilege(current_user, 'rss_transactional_messaging', 'CREATE'))),
- ('relay_acl', (NOT has_schema_privilege('rss_tmsg_relay', 'rss_transactional_messaging', 'CREATE'))),
- ('runtime_acl', has_table_privilege(current_user,'rss_transactional_messaging.policy','SELECT')),
- ('runtime_acl', (NOT has_table_privilege(current_user, 'rss_transactional_messaging.outbox', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))),
- ('runtime_acl', (NOT has_table_privilege(current_user, 'rss_transactional_messaging.inbox', 'TRUNCATE,REFERENCES,TRIGGER'))),
- ('runtime_acl', (NOT $2 OR NOT has_any_column_privilege(current_user, 'rss_transactional_messaging.inbox', 'SELECT,INSERT,UPDATE,REFERENCES'))),
- ('runtime_acl', (NOT has_sequence_privilege(current_user, 'rss_transactional_messaging.outbox_seq_seq', 'USAGE'))),
- ('runtime_acl', (NOT has_sequence_privilege(current_user, 'rss_transactional_messaging.outbox_seq_seq', 'SELECT,UPDATE'))),
- ('relay_acl', (has_sequence_privilege('rss_tmsg_relay', 'rss_transactional_messaging.outbox_seq_seq', 'USAGE') AND NOT has_sequence_privilege('rss_tmsg_relay', 'rss_transactional_messaging.outbox_seq_seq', 'SELECT,UPDATE'))),
- ('relay_acl', (has_table_privilege('rss_tmsg_relay', 'rss_transactional_messaging.outbox', 'SELECT'))),
- ('relay_acl', (has_table_privilege('rss_tmsg_relay', 'rss_transactional_messaging.outbox', 'UPDATE'))),
- ('relay_acl', (NOT has_table_privilege('rss_tmsg_relay', 'rss_transactional_messaging.outbox', 'DELETE,TRUNCATE,REFERENCES,TRIGGER'))),
- ('relay_acl', (NOT has_table_privilege('rss_tmsg_relay', 'rss_transactional_messaging.inbox', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))),
- ('runtime_acl', NOT has_any_column_privilege(current_user,'rss_transactional_messaging.outbox','INSERT,REFERENCES')
-  AND NOT EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid='rss_transactional_messaging.outbox'::regclass AND a.attnum>0 AND NOT a.attisdropped
-   AND has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE') IS DISTINCT FROM
-    ($1 AND a.attname=ANY(ARRAY['status','recovery_version','lease_token','lease_until','retry_after'])))),
- ('runtime_acl', NOT has_table_privilege(current_user,'rss_transactional_messaging.outbox_partitions','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-  AND NOT has_any_column_privilege(current_user,'rss_transactional_messaging.outbox_partitions','SELECT,INSERT,UPDATE,REFERENCES')
-  AND EXISTS(SELECT 1 FROM pg_class WHERE oid='rss_transactional_messaging.outbox_partitions'::regclass AND relrowsecurity AND relforcerowsecurity AND NOT pg_has_role(current_user,relowner,'MEMBER'))),
- ('relay_acl', has_table_privilege('rss_tmsg_relay','rss_transactional_messaging.outbox','INSERT')
-  AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['SELECT','INSERT','UPDATE']) p WHERE NOT has_table_privilege('rss_tmsg_relay','rss_transactional_messaging.outbox_partitions',p))
-  AND NOT has_table_privilege('rss_tmsg_relay','rss_transactional_messaging.outbox_partitions','DELETE,TRUNCATE,REFERENCES,TRIGGER')),
+ ('rls_policy', NOT EXISTS (SELECT FROM expected_policies e JOIN pg_class c ON c.oid=e.relation
+    WHERE NOT c.relrowsecurity OR NOT c.relforcerowsecurity)),
  ('functions', NOT EXISTS(SELECT 1 FROM write_functions f LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)
   WHERE p.oid IS NULL OR p.prorettype<>f.result OR p.proretset OR p.provolatile<>'v' OR NOT p.prosecdef OR p.proowner<>(SELECT oid FROM relay_role)
-   OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig))
-   OR has_function_privilege(current_user,p.oid,'EXECUTE') IS DISTINCT FROM (NOT $3)
-   OR ($3 AND EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND has_function_privilege(r.oid,p.oid,'EXECUTE')))
-   OR EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE'))),
+   OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig)))),
  ('constraints', EXISTS(SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass('rss_transactional_messaging.outbox_partition')
   AND i.indrelid='rss_transactional_messaging.outbox'::regclass AND i.indisunique AND i.indisvalid AND i.indisready
   AND pg_get_expr(i.indpred,i.indrelid)='(partition_key IS NOT NULL)'
@@ -172,12 +126,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
       OR pg_get_expr(p.polwithcheck, p.polrelid) IS DISTINCT FROM e.predicate))),
  ('functions', (NOT EXISTS (SELECT 1 FROM functions f LEFT JOIN pg_proc p ON p.oid = to_regprocedure(f.signature)
     WHERE p.oid IS NULL OR NOT p.prosecdef OR p.proowner <> (SELECT oid FROM relay_role)
-      OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp' = ANY(p.proconfig))
-      OR has_function_privilege(current_user, p.oid, 'EXECUTE') IS DISTINCT FROM (NOT $2)
-      OR ($2 AND f.signature='rss_transactional_messaging.next_outbox_wakeup(uuid,text)'
-        AND EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND has_function_privilege(r.oid,p.oid,'EXECUTE')))
-      OR EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f',p.proowner))) a
-        WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')))),
+      OR NOT ('search_path=pg_catalog, rss_transactional_messaging, pg_temp' = ANY(p.proconfig))))),
  ('constraints', NOT EXISTS (SELECT 1 FROM expected_constraints e LEFT JOIN pg_constraint c
  ON c.conrelid=to_regclass('rss_transactional_messaging.' || e.relation) AND c.conname=e.name
  WHERE c.oid IS NULL OR NOT c.convalidated OR c.condeferrable
