@@ -28,6 +28,7 @@ struct Admission<P> {
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
+    database_oid: sqlx::postgres::types::Oid,
     installation: String,
     operations: Arc<Mutex<TaskTracker>>,
     #[cfg(feature = "integration")]
@@ -37,9 +38,10 @@ impl PgStore {
     /// Adopt a runtime pool after checking schema structure and tenant RLS.
     /// No migrations or role grants are executed.
     pub async fn new<T: Timer>(pool: PgPool, control: &Control<'_, T>) -> Result<Self, Error> {
-        let installation = control.run(crate::probe::validate(&pool)).await?;
+        let (database_oid, installation) = control.run(crate::probe::validate(&pool)).await?;
         Ok(Self {
             pool,
+            database_oid,
             installation,
             operations: Arc::new(Mutex::new(TaskTracker::new())),
 
@@ -212,7 +214,14 @@ impl<P: Send + 'static> PgOperation<'_, P> {
             .fault
             .swap(0, std::sync::atomic::Ordering::SeqCst);
         let result = async {
-            setup(&mut tx, tenant, timeout, &self.store.installation).await?;
+            setup(
+                &mut tx,
+                tenant,
+                timeout,
+                self.store.database_oid,
+                &self.store.installation,
+            )
+            .await?;
             operation(
                 &mut context,
                 &mut PgTransaction {
@@ -334,15 +343,17 @@ async fn setup(
     connection: &mut PgConnection,
     tenant: TenantId,
     timeout: Duration,
+    database_oid: sqlx::postgres::types::Oid,
     installation: &str,
 ) -> Result<(), Error> {
     let millis = i32::try_from(timeout.as_millis().max(1))
         .map_err(|_| Error::new(ErrorKind::InvalidInput))?
         .to_string();
-    let same_installation: bool = sqlx::query_scalar("SELECT obj_description('rss_reconcile'::regnamespace,'pg_namespace') IS NOT DISTINCT FROM $3, set_config('rss.tenant_id',$1,true), set_config('statement_timeout',$2,true), set_config('lock_timeout',$2,true)")
+    let same_installation: bool = sqlx::query_scalar("SELECT obj_description('rss_reconcile'::regnamespace,'pg_namespace') IS NOT DISTINCT FROM $3 AND oid=$4, set_config('rss.tenant_id',$1,true), set_config('statement_timeout',$2,true), set_config('lock_timeout',$2,true) FROM pg_catalog.pg_database WHERE datname=current_database()")
         .bind(tenant.to_string())
         .bind(millis)
         .bind(installation)
+        .bind(database_oid)
         .fetch_one(connection)
         .await
         .map_err(map_sql)?;

@@ -4,10 +4,10 @@ use sqlx::{PgConnection, PgPool, Row};
 // CHECK definitions are the catalog projection of MIGRATION_SQL, verified by real PG tests.
 const STRUCTURE: &str = include_str!("structure-admission.sql");
 
-pub(crate) async fn validate(pool: &PgPool) -> Result<String, Error> {
+pub(crate) async fn validate(pool: &PgPool) -> Result<(sqlx::postgres::types::Oid, String), Error> {
     let mut conn = pool.acquire().await.map_err(crate::transaction::map_sql)?;
     validate_connection(&mut conn).await?;
-    sqlx::query_scalar("SELECT obj_description('rss_reconcile'::regnamespace,'pg_namespace')")
+    sqlx::query_as("SELECT oid, obj_description('rss_reconcile'::regnamespace,'pg_namespace') FROM pg_catalog.pg_database WHERE datname=current_database()")
         .fetch_one(&mut *conn)
         .await
         .map_err(crate::transaction::map_sql)
