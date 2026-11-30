@@ -162,15 +162,7 @@ pub(crate) async fn probe(
     if !lock_grants_are_private(connection).await? {
         return Ok(Some("privileges".into()));
     }
-    if result != "ok" {
-        return Ok(Some(result));
-    }
-    let safe: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_roles r WHERE pg_has_role(current_user,r.oid,'SET') AND has_table_privilege(r.oid,'rss_audit.records','MAINTAIN'))")
-        .fetch_one(&mut *connection).await?;
-    if !safe {
-        return Ok(Some("privileges".into()));
-    }
-    Ok(Some("ok".into()))
+    Ok(Some(result))
 }
 
 /// Narrow metadata admission grants for a host business transaction role. In particular this

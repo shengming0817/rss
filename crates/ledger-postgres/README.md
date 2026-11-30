@@ -60,7 +60,7 @@ PG 序号范围为 `0..=i64::MAX`，耗尽显式拒绝。
 
 `append_in_transaction` 与 `read_window_in_transaction` 借用宿主持有的
 `sqlx::Transaction<Postgres>`，接收认证器和宿主的同一绝对 `Control`。
-宿主先在启动阶段对实际运行连接调用 `validate_connection(connection, control)`，完整验证 schema 与权限。
+宿主先在启动阶段对实际运行连接调用 `validate_connection(connection, control)`，验证 Ledger 存储结构。
 操作入口只校验 tenant GUC 和本次操作不变量；tenant 缺失、非法或不匹配时明确拒绝，
 读取不会把 RLS 过滤结果误报为空链。它们不获取其它连接、不改变 GUC/隔离级别、不结算事务。
 宿主必须传播错误、处理真实结算结果，并在未确认结算时隔离连接。
@@ -123,9 +123,9 @@ async fn consumer_effect(
 ## Schema 与权限
 
 组件提供唯一 fresh-install `MIGRATION_SQL`；产品以独立 `NOLOGIN NOSUPERUSER NOBYPASSRLS` owner 执行。
-运行角色必须与 owner 分离，不可通过 SET ROLE/继承抵达 owner，不得拥有 CREATE、直接写入、TRIGGER 或 MAINTAIN 权限。
-owner 只用于迁移及 SECURITY DEFINER 函数执行，所有表 FORCE RLS，函数固定 `pg_catalog,pg_temp` search_path。
-禁止 runtime/可达角色拥有对象 GRANT OPTION 或角色 ADMIN OPTION。PUBLIC 无组件权限。按消费角色授予：
+宿主为运行连接配置受租户 RLS 约束的账号。读操作需要 schema USAGE 和表 SELECT；
+追加和锁定链头还需要函数 EXECUTE。读写可以共用或分开配置登录。建表示例中的权限按操作组合。
+
 
 ```sql
 GRANT USAGE ON SCHEMA rss_ledger TO application_runtime;
@@ -133,10 +133,8 @@ GRANT SELECT ON ALL TABLES IN SCHEMA rss_ledger TO application_runtime;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO application_runtime;
 ```
 
-安装/启动准入核验角色可达权限、列类型/空值、约束、租户 policy、函数体和函数权限。拒绝未知 schema，不自动修补。`AdmissionViolation` 以 Schema/Role/Permissions/Rls/Functions/Columns/Constraints 区分漂移，诊断不包含 SQL、对象名或租户数据。
-数据库引擎、部署角色和宿主基础设施属于信任边界。结构/数据库角色变更前停止相关写入并排空，
-变更后重新验证再恢复服务；失败不接流。不承诺在下一次内部操作主动发现带外 GRANT/DDL。
-SQL 权限、RLS、租户与数据完整性检查仍生效；产品业务撤权不由这项部署检查替代。
+安装与启动核验关系、列、约束、强制 RLS、租户策略以及函数签名、执行设置和函数体。
+部署方持有角色授权，PostgreSQL 在实际操作时检查所需权限。产品负责业务授权与撤权。
 
 仅支持全新安装，无历史导入、升级或双读兼容；宿主持有安装执行。RecordId 最多 514 字节，ChainId/KeyId 仍为 255 字节。
 具有管理员或持钥权限的主体仍处于信任边界内；该模型不能宣称防管理员重写或 WORM。
@@ -184,7 +182,7 @@ ref: launchbadge/sqlx sqlx-core/src/transaction.rs@v0.9.0
 Use `lock_head_in_transaction` (SQLx) or `lock_head_in` (messaging) before business/outbox
 locks when the event depends on the transaction's final facts. Both validate the actual tenant,
 and chain key, use the original connection/budget and retain the lock until settlement.
-Schema and role admission belongs to startup `validate_connection`, not each lock operation.
+Storage validation belongs to startup `validate_connection`, not each lock operation.
 An empty head can be created, but no entry or sequence is allocated. Append through the normal
 API after computing the facts; repeated locking in one transaction is safe. A lock is neither
 a staged event nor commit evidence. Propagate failures to the transaction owner.
@@ -197,4 +195,5 @@ acknowledged within the owner's bounded cleanup. SQLSTATE 57014 is reported as
 `Cancelled(Operation)` because PostgreSQL uses it for both statement timeout and explicit
 query cancellation; the adapter does not claim to distinguish those causes.
 
-Read-only consumers call `validate_read_connection` on their actual connection before borrowing `read_window_in_transaction`. This checks the same Ledger structure and rejects append-function authority, including every reachable SET-role. It does not construct an append-capable `PgLedger` or manage the host connection.
+Read consumers can validate storage on their borrowed connection with `validate_connection`
+and read an authenticated window with `read_window_in_transaction` using the same connection.
