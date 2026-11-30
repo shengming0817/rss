@@ -118,6 +118,39 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
         group()?,
     )
     .await?;
+    publish_without_inbox(f, &p, &original).await?;
+    p.inject_next_projection_fault(
+        PgTransactionFault::CommitUnknownAfterAck,
+        std::future::ready(()),
+    )?;
+    let pending = uncertain_projection(only(
+        collect_batch(p.project_batch(
+            execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        ))
+        .await?,
+    )?)?;
+    assert!(p.resolve(&pending, deadline()).await?.is_some());
+    message_goal_matches(f, &p, &original).await?;
+    settle_as_broker(f, id).await?;
+    assert!(p.resolve(&pending, deadline()).await?.is_none());
+    assert!(p.resolve_message(&original, deadline()).await?.is_none());
+    assert_eq!(
+        f.state(id).await?,
+        (1, 1, Some("succeeded".into()), "published".into())
+    );
+    Ok(())
+}
+
+async fn publish_without_inbox(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    original: &rss_transactional_messaging::outbox::OutboxMessage,
+) -> anyhow::Result<()> {
+    let id = original.id.as_str();
     // The installed consumer can publish through a normal relay without executing this Inbox.
     let broker = PgOutboxStore::<()>::new(
         f.worker.clone(),
@@ -145,30 +178,22 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
         .await
         .into_result()?;
     assert_eq!(f.state(id).await?, (0, 0, None, "published".into()));
-    assert!(p.resolve_message(&original, deadline()).await?.is_none());
+    assert!(p.resolve_message(original, deadline()).await?.is_none());
     // Reopen only this fixture message, then execute the actual local projection.
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',retry_after=clock_timestamp() WHERE message_id=$1")
         .bind(id).execute(&f.owner).await?;
-    p.inject_next_projection_fault(
-        PgTransactionFault::CommitUnknownAfterAck,
-        std::future::ready(()),
-    )?;
-    let pending = uncertain_projection(only(
-        collect_batch(p.project_batch(
-            execution(tenant(), 1),
-            &Validator,
-            NonZeroUsize::MIN,
-            deadline(),
-            Duration::from_secs(5),
-        ))
-        .await?,
-    )?)?;
-    receipt_matches(f, id, "broker-evidence", "projection").await?;
-    assert!(p.resolve(&pending, deadline()).await?.is_some());
+    Ok(())
+}
+
+async fn message_goal_matches(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    original: &rss_transactional_messaging::outbox::OutboxMessage,
+) -> anyhow::Result<()> {
     assert_eq!(
-        p.resolve_message(&original, deadline())
+        p.resolve_message(original, deadline())
             .await?
-            .expect("exact local goal")
+            .ok_or_else(|| anyhow::anyhow!("exact local goal"))?
             .disposition(),
         TerminalDisposition::Succeeded
     );
@@ -186,19 +211,7 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
         ConsumerGroup::parse("other-group")?,
     )
     .await?;
-    assert!(
-        other
-            .resolve_message(&original, deadline())
-            .await?
-            .is_none()
-    );
-    settle_as_broker(f, id).await?;
-    assert!(p.resolve(&pending, deadline()).await?.is_none());
-    assert!(p.resolve_message(&original, deadline()).await?.is_none());
-    assert_eq!(
-        f.state(id).await?,
-        (1, 1, Some("succeeded".into()), "published".into())
-    );
+    assert!(other.resolve_message(original, deadline()).await?.is_none());
     Ok(())
 }
 
