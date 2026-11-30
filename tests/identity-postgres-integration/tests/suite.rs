@@ -17,6 +17,7 @@ mod cases {
     pub mod receipts;
     pub mod roles;
     pub mod sessions;
+    pub mod shared_logins;
     pub mod transactions;
     pub mod web_credentials;
 }
@@ -75,6 +76,24 @@ async fn identity_postgres() -> anyhow::Result<()> {
     f.bootstrap().await?;
     cases::sessions::audit_settlement(&f, true).await?;
     cases::provisioning::provisioning(&f, true).await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_shared_logins() -> anyhow::Result<()> {
+    let network = testkit::bridge_network("identity-logins").await?;
+    let pg = testkit::postgres_tls(
+        testkit::NetworkAttachment {
+            network: network.name(),
+            dns_name: "identity-pg",
+        },
+        testkit::PgTlsServerIdentity::MatchingHost,
+    )
+    .await?;
+    let f = support::Fixture::new(&pg, Integrity::Plain).await?;
+    f.bootstrap().await?;
+    cases::shared_logins::run(&f).await?;
     f.close().await;
     Ok(())
 }

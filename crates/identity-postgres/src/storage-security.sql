@@ -34,6 +34,7 @@ SELECT
                    OR has_table_privilege(r.oid,t.oid,'TRUNCATE,TRIGGER'))
         OR EXISTS (SELECT FROM functions p WHERE p.proowner=r.oid)
         OR EXISTS (SELECT FROM protected_grants g WHERE g.grantee IN (0,r.oid))
+        OR has_table_privilege(r.oid,'identity_authority.tenant_state','DELETE')
         OR has_column_privilege(r.oid,'identity_authority.tenant_state','occupied','INSERT,UPDATE')
     ) AS safe_role,
     NOT EXISTS (SELECT FROM functions p CROSS JOIN ns

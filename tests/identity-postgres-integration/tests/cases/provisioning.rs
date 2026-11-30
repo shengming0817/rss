@@ -90,23 +90,19 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
         )
         .await?,
     );
-    assert!(
-        AccountProvisioner::connect(
-            f.runtime.clone(),
-            kdf.clone(),
-            f.config(),
-            crate::support::binding(
-                rss_request_context::TenantId::parse(crate::support::A).unwrap()
-            ),
-            f.key.tenant,
-            policy.clone(),
-            deadline()
-        )
-        .await
-        .is_err()
-    );
     let target = TenantId::parse(B)?;
     let actor = Arc::new(f.actor().await?);
+    let limited = AccountProvisioner::connect(
+        f.runtime.clone(),
+        kdf,
+        f.config(),
+        binding(f.key.tenant),
+        f.key.tenant,
+        policy,
+        deadline(),
+    )
+    .await?;
+    missing_write_grant(f, limited, actor.clone(), target).await?;
     let prepared = service
         .prepare_local_account(login("new-admin"), password(), deadline())
         .await?;
@@ -230,6 +226,49 @@ pub async fn provisioning(f: &Fixture, ledger: bool) -> anyhow::Result<()> {
     borrowed_failures(f, &runtime, &service, &actor, target).await?;
     assert_eq!(super::sessions::ledger_state(f).await?, before_rollback);
     runtime.close().await;
+    Ok(())
+}
+
+async fn missing_write_grant(
+    f: &Fixture,
+    limited: AccountProvisioner,
+    actor: Arc<AuthenticatedSession>,
+    target: TenantId,
+) -> anyhow::Result<()> {
+    let before = f.events().await?;
+    let account_count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM identity_authority.accounts WHERE tenant_id=$1::uuid",
+        )
+        .bind(target.to_string())
+        .fetch_one(&f.owner)
+    };
+    let accounts = account_count().await?;
+    let prepared = limited
+        .prepare_local_account(login("missing-grant"), password(), deadline())
+        .await?;
+    let outcome = f
+        .runtime
+        .local_tx_until(binding(target), deadline(), move |tx| {
+            Box::pin(async move {
+                host_authorization(tx).await?;
+                match limited.create_local_account_in(tx, actor, prepared).await {
+                    Err(ProvisioningError::Storage(error)) => Err(error),
+                    result => Ok(result.is_ok()),
+                }
+            })
+        })
+        .await;
+    assert!(outcome.fold(
+        |_| false,
+        |_| false,
+        |e| matches!(e, PgError::PermissionDenied(_)),
+        |_| false,
+        |_| false,
+        |_| false
+    ));
+    assert_eq!(account_count().await?, accounts);
+    assert_eq!(f.events().await?, before);
     Ok(())
 }
 
