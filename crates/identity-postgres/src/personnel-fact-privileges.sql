@@ -1,5 +1,7 @@
-WITH RECURSIVE accessible(oid) AS (
- SELECT current_user::regrole::oid
+WITH RECURSIVE login(oid) AS (
+ SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user
+), accessible(oid) AS (
+ SELECT oid FROM login
  UNION
  SELECT m.roleid FROM accessible a JOIN pg_catalog.pg_auth_members m ON m.member=a.oid
  WHERE m.set_option OR m.inherit_option OR m.admin_option
@@ -13,7 +15,7 @@ WITH RECURSIVE accessible(oid) AS (
  SELECT to_regprocedure('identity_authority.personnel_facts(uuid,uuid,uuid[],text,text,text[],bigint)') AS oid
 )
 SELECT coalesce(current_user=session_user
- AND EXISTS (SELECT FROM pg_catalog.pg_stat_activity a WHERE a.pid=pg_backend_pid() AND a.usesysid=current_user::regrole::oid)
+ AND EXISTS (SELECT FROM pg_catalog.pg_stat_activity a JOIN login ON login.oid=a.usesysid WHERE a.pid=pg_backend_pid())
  AND has_schema_privilege(current_user,n.oid,'USAGE')
  AND has_function_privilege(current_user,reader.oid,'EXECUTE')
  AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc p, LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl
