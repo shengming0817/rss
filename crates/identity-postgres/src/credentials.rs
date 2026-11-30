@@ -18,6 +18,23 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// Failure while verifying or re-encrypting stored provider credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialMaintenanceError {
+    /// A stored envelope references a key absent from the supplied ring.
+    #[error("credential-key-missing")]
+    MissingKey,
+    #[error(transparent)]
+    Authority(#[from] AuthorityError),
+}
+
+fn valid_key_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// File-loaded encryption keys; never inferred from persisted provider values.
 pub struct CredentialKeys {
     active: String,
@@ -48,11 +65,7 @@ impl CredentialKeys {
         let mut digests = std::collections::BTreeSet::new();
         for (id, raw) in keys {
             let raw = Zeroizing::new(raw);
-            if id.is_empty()
-                || id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            if !valid_key_id(&id)
                 || raw.iter().all(|b| *b == 0)
                 || !digests.insert({
                     use sha2::Digest;
@@ -78,9 +91,6 @@ impl CredentialKeys {
     pub fn active_key_id(&self) -> &str {
         &self.active
     }
-    pub fn has_key(&self, id: &str) -> bool {
-        self.keys.contains_key(id)
-    }
     fn reencrypt_value(
         &self,
         authority: Uuid,
@@ -88,18 +98,16 @@ impl CredentialKeys {
         provider: ProviderId,
         version: i64,
         value: serde_json::Value,
-    ) -> Result<serde_json::Value, AuthorityError> {
+    ) -> Result<serde_json::Value, CredentialMaintenanceError> {
         let sealed: Sealed =
             serde_json::from_value(value).map_err(|_| AuthorityError::Unavailable)?;
-        if !self.has_key(&sealed.key_id) {
-            return Err(AuthorityError::Unavailable);
-        }
         let plain = self.open(authority, tenant, provider, version, &sealed)?;
-        if sealed.key_id == self.active {
-            return serde_json::to_value(sealed).map_err(|_| AuthorityError::Unavailable);
-        }
-        serde_json::to_value(self.seal(authority, tenant, provider, version, &plain)?)
-            .map_err(|_| AuthorityError::Unavailable)
+        let replacement = if sealed.key_id == self.active {
+            sealed
+        } else {
+            self.seal(authority, tenant, provider, version, &plain)?
+        };
+        Ok(serde_json::to_value(replacement).map_err(|_| AuthorityError::Unavailable)?)
     }
     /// Re-encrypt all provider credentials in one tenant, authenticating even active-key values.
     /// Requires the schema owner's transaction. The host must establish its execution fence and
@@ -111,18 +119,18 @@ impl CredentialKeys {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         instance: rss_identity_core::InstanceId,
         tenant: TenantId,
-    ) -> Result<usize, AuthorityError> {
+    ) -> Result<usize, CredentialMaintenanceError> {
         let owner: bool = sqlx::query_scalar("SELECT nspowner=(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_namespace WHERE nspname='identity_authority'")
             .fetch_one(&mut **tx).await.map_err(|_| AuthorityError::Unavailable)?;
         if !owner {
-            return Err(AuthorityError::Configuration);
+            return Err(AuthorityError::Configuration.into());
         }
         if authority_id(tx)
             .await
             .map_err(|_| AuthorityError::Unavailable)?
             != instance.as_uuid()
         {
-            return Err(AuthorityError::Configuration);
+            return Err(AuthorityError::Configuration.into());
         }
         sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
             .bind(tenant.to_string())
@@ -139,7 +147,7 @@ impl CredentialKeys {
         let rows: Vec<(Uuid, i64, serde_json::Value)> = sqlx::query_as("SELECT provider_id,credential_version,sealed FROM identity_authority.provider_credentials WHERE tenant_id=$1::uuid ORDER BY provider_id LIMIT $2 FOR UPDATE")
             .bind(tenant.to_string()).bind(i64::from(MAX_PROVIDERS) + 1).fetch_all(&mut **tx).await.map_err(|_| AuthorityError::Unavailable)?;
         if rows.len() > usize::from(MAX_PROVIDERS) {
-            return Err(AuthorityError::Configuration);
+            return Err(AuthorityError::Configuration.into());
         }
         let count = rows.len();
         for (id, version, value) in rows {
@@ -209,22 +217,25 @@ impl CredentialKeys {
             ciphertext: bytes.to_vec(),
         })
     }
-    pub(crate) fn open(
+    fn open(
         &self,
         authority: Uuid,
         tenant: TenantId,
         provider: ProviderId,
         version: i64,
         value: &Sealed,
-    ) -> Result<ProviderCredentials, AuthorityError> {
-        if value.version != 1 || value.ciphertext.len() > 32768 {
-            return Err(AuthorityError::Unavailable);
+    ) -> Result<ProviderCredentials, CredentialMaintenanceError> {
+        if value.version != 1
+            || !valid_key_id(&value.key_id)
+            || !(aead::AES_256_GCM.tag_len()..=32768).contains(&value.ciphertext.len())
+        {
+            return Err(AuthorityError::Unavailable.into());
         }
         let aad = Self::aad(authority, tenant, provider, version)?;
         let key = self
             .keys
             .get(&value.key_id)
-            .ok_or(AuthorityError::Unavailable)?;
+            .ok_or(CredentialMaintenanceError::MissingKey)?;
         let mut bytes = Zeroizing::new(value.ciphertext.clone());
         let plain = key
             .open_in_place(
@@ -241,7 +252,8 @@ impl CredentialKeys {
         }
         let value: Plain =
             serde_json::from_slice(plain).map_err(|_| AuthorityError::Unavailable)?;
-        ProviderCredentials::new(value.secret, value.ca).map_err(|_| AuthorityError::Unavailable)
+        Ok(ProviderCredentials::new(value.secret, value.ca)
+            .map_err(|_| AuthorityError::Unavailable)?)
     }
 }
 impl crate::Federation {
@@ -348,7 +360,18 @@ mod tests {
         let old = keys.seal(a, t, p, 1, &plain).unwrap();
         assert!(rotated.open(a, t, p, 1, &old).is_ok());
         let removed = CredentialKeys::new("next".into(), vec![("next".into(), [2; 32])]).unwrap();
-        assert!(removed.open(a, t, p, 1, &old).is_err());
+        assert!(matches!(
+            removed.open(a, t, p, 1, &old),
+            Err(CredentialMaintenanceError::MissingKey)
+        ));
+        let mut malformed = keys.seal(a, t, p, 1, &plain).unwrap();
+        malformed.ciphertext.clear();
+        assert!(matches!(
+            removed.open(a, t, p, 1, &malformed),
+            Err(CredentialMaintenanceError::Authority(
+                AuthorityError::Unavailable
+            ))
+        ));
         let new = rotated
             .seal(a, t, p, 1, &rotated.open(a, t, p, 1, &old).unwrap())
             .unwrap();

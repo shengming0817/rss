@@ -47,6 +47,10 @@ async fn identity_postgres() -> anyhow::Result<()> {
     f.close().await;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
+    cases::federation::credential_maintenance(&f).await?;
+    f.close().await;
+    let f = support::Fixture::new(&pg, Integrity::Plain).await?;
+    f.bootstrap().await?;
     cases::federation::step_up(&f).await?;
     cases::provisioning::provisioning(&f, false).await?;
     f.close().await;
