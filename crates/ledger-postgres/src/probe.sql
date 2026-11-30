@@ -13,8 +13,8 @@ WITH reachable AS (
  UNION ALL SELECT a.grantee,a.is_grantable FROM funcs p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
 ), checks(priority,reason,valid) AS (VALUES
 (1,'role',session_user=current_user),
-(2,'schema',(SELECT obj_description(oid,'pg_namespace')='rss-ledger-postgres:2' AND has_schema_privilege(oid,'USAGE') FROM pg_namespace WHERE nspname='rss_ledger')),
-(3,'schema',(SELECT count(*)=2 AND bool_and(relname IN ('heads','entries') AND relpersistence='p' AND has_table_privilege(oid,'SELECT')) FROM relations)),
+(2,'schema',(SELECT obj_description(oid,'pg_namespace')='rss-ledger-postgres:2' AND has_schema_privilege(oid,'USAGE')=$2::boolean FROM pg_namespace WHERE nspname='rss_ledger')),
+(3,'schema',(SELECT count(*)=2 AND bool_and(relname IN ('heads','entries') AND relpersistence='p' AND has_table_privilege(oid,'SELECT')=$2::boolean) FROM relations)),
 (4,'role',NOT EXISTS(SELECT FROM reachable WHERE rolsuper OR rolbypassrls OR rolcreaterole OR rolreplication)),
 (5,'permissions',NOT EXISTS(SELECT FROM reachable r CROSS JOIN relations c WHERE c.relowner=r.oid OR has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')
  OR CASE WHEN current_setting('server_version_num')::integer >= 170000 THEN has_table_privilege(r.oid,c.oid,'MAINTAIN') ELSE false END)),

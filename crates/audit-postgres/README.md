@@ -211,3 +211,27 @@ Bind frame, including repeated source/event strings, array elements and framing.
 in-flight capacity is configured separately. When an owned transaction already retains
 enough bytes to make its next append impossible even in an otherwise idle domain, the
 append reports `WriteLimit`. Another writer's temporary occupation reports `WriteBusy`.
+
+## Source-scoped message writers
+
+Install `SCOPED_SQL` in the Audit owner's installation transaction. Construct one
+`WriterGrant` per physical login from a stable grant UUID, a `SourceIdentity` and
+an `Action`. Call its `install` method through the installation owner. Grant that
+login schema usage on `rss_audit_writer` and execution on `profile` and its
+mode-specific entry points. Plain uses `plain_append` and `plain_receipt`.
+
+For Ledger, install pgcrypto in the protected `rss_audit_crypto` schema, grant the
+Audit owner usage and execution on its bytea HMAC function, then install
+`SCOPED_LEDGER_SQL` as the Audit owner. That owner needs schema usage on
+`rss_ledger`, SELECT on Ledger entries and execution on its two append functions.
+The scoped login receives execution on `ledger_head`, `ledger_append` and
+`ledger_receipt`. Supply the original Ledger signer and a separate high-entropy
+write secret to `WriterGrant::with_ledger`. PostgreSQL holds only the per-grant
+derived write key. The host authorizes each new authenticated entry for the current
+transaction and predecessor. Back up the installation grant with the Audit data.
+
+Construct `ScopedWriter` with the grant and shared `WriteBudget`. Validate each
+physical login using `validate_in` before accepting work. Use `lock_in` before
+business locks, then `append_in` or `receipt_in` inside the original fenced
+READ COMMITTED transaction. The receipt requires the original prepared bytes,
+including recorded time. Propagate any failure to the transaction owner for rollback.

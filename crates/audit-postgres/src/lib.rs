@@ -32,3 +32,12 @@ pub use transaction::{ReadAuditTransaction, WriteAuditTransaction};
 
 /// Fresh PostgreSQL schema; execute only through the separately provisioned migration owner.
 pub const MIGRATION_SQL: &str = include_str!("../migrations/install.sql");
+
+/// Optional source-scoped writer schema installed by the Audit owner.
+pub const SCOPED_SQL: &str = include_str!("../migrations/scoped.sql");
+/// Ledger-only scoped entry points. Install with Ledger V2 and pgcrypto in rss_audit_crypto.
+pub const SCOPED_LEDGER_SQL: &str = include_str!("../migrations/scoped_ledger.sql");
+#[cfg(feature = "messaging")]
+mod scoped;
+#[cfg(feature = "messaging")]
+pub use scoped::{ScopedWriter, WriterGrant};

@@ -4102,6 +4102,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "hmac 0.12.1",
  "rss-audit-core",
  "rss-contract",
  "rss-ledger",
@@ -4111,12 +4112,15 @@ dependencies = [
  "rss-transactional-messaging",
  "rss-transactional-messaging-postgres",
  "rss-transactional-messaging-testkit",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4351,8 +4355,8 @@ dependencies = [
  "anyhow",
  "bytes",
  "hmac 0.12.1",
- "rss-request-context",
  "rand_core 0.6.4",
+ "rss-request-context",
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "tracing",

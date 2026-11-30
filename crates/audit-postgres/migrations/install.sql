@@ -11,6 +11,7 @@ CREATE TABLE rss_audit.records (
     recorded_at bigint NOT NULL CHECK (recorded_at >= 0),
     canonical bytea NOT NULL CHECK (octet_length(canonical) BETWEEN 1 AND 131072),
     ledger_sequence bigint CHECK (ledger_sequence >= 0),
+    writer_scope uuid,
     PRIMARY KEY (tenant_id, source_id, event_id),
     UNIQUE (tenant_id, position)
 );

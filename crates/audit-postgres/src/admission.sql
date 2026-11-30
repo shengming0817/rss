@@ -51,6 +51,8 @@ structure.functions,
  WHERE n.nspname='rss_audit' AND ((CASE WHEN $4::boolean THEN NOT has_function_privilege(current_user,p.oid,'EXECUTE') ELSE EXISTS(SELECT FROM reachable r WHERE has_function_privilege(r.oid,p.oid,'EXECUTE')) END)
  OR EXISTS (SELECT 1 FROM reachable r WHERE has_function_privilege(r.oid,p.oid,'EXECUTE WITH GRANT OPTION'))))
  -- Plain does not require Ledger installation or SELECT, but must not carry sink mutation authority.
+ AND NOT EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace CROSS JOIN reachable r
+ WHERE n.nspname='rss_audit_writer' AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
  AND ($4::boolean OR (
  NOT EXISTS (SELECT FROM pg_namespace n CROSS JOIN reachable r
  WHERE n.nspname='rss_ledger' AND (pg_has_role(r.oid,n.nspowner,'USAGE')
