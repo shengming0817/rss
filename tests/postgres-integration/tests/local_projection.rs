@@ -72,6 +72,20 @@ fn attempt_status(value: PgProjectionOutcome) -> anyhow::Result<Status> {
     assert!(cleanup.is_none(), "unexpected cleanup failure: {cleanup:?}");
     Ok(outcome.status())
 }
+fn fenced_cleanup(value: PgProjectionOutcome, id: &str) -> anyhow::Result<Status> {
+    let (outcome, _, cleanup) = projection_attempt(value)?.into_parts();
+    let cleanup = cleanup.ok_or_else(|| anyhow::anyhow!("stale source cleanup must be fenced"))?;
+    assert!(cleanup.as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true
+    ));
+    assert_eq!(cleanup.error().messages()[0].id.as_str(), id);
+    Ok(outcome.status())
+}
 fn committed_projection(value: PgProjectionOutcome) -> anyhow::Result<TerminalSettlement> {
     let (outcome, _, cleanup) = projection_attempt(value)?.into_parts();
     assert!(cleanup.is_none());
@@ -955,7 +969,7 @@ async fn renewal_and_expiry(f: &Fixture) -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     blocker.commit().await?;
     assert_eq!(
-        attempt_status(task.await??)?,
+        fenced_cleanup(task.await??, "atomic-expired")?,
         Status::InfrastructureTransient
     );
     assert_eq!(
