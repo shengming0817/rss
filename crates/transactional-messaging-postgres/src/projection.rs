@@ -18,8 +18,8 @@ use rss_transactional_messaging::{
     outbox::{OutboxLeaseStatus, OutboxRelayStore, OutboxScanProgress, OutboxSettlement},
     policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline, within},
     transaction::{
-        EnvelopeValidationFailure, FailureClass, IngressValidator, ReceiptIntent,
-        TerminalDisposition, TransactionOutcome, verify_ingress,
+        EnvelopeValidationFailure, IngressValidator, ReceiptIntent, TerminalDisposition,
+        TransactionOutcome, verify_ingress,
     },
 };
 use sqlx::Row;
@@ -502,8 +502,8 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         };
         let outcome = attempt.fold(
             |disposition| crate::consumer::acknowledged_commit(intent, disposition),
-            |_| TransactionOutcome::not_started(FailureClass::Infrastructure),
-            |_| TransactionOutcome::rolled_back(FailureClass::Infrastructure),
+            |error| TransactionOutcome::not_started(crate::consumer::infrastructure_class(&error)),
+            |error| TransactionOutcome::rolled_back(crate::consumer::infrastructure_class(&error)),
             |_| TransactionOutcome::rollback_failed(),
             |_| TransactionOutcome::commit_unknown(),
             |_| TransactionOutcome::fenced(),

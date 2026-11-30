@@ -50,9 +50,10 @@ impl PgArchiveRepository {
 fn error(e: PgError) -> Error {
     match e {
         PgError::Archive(value) => return value,
-        PgError::IncompatibleStorageContract(_)
-        | PgError::StorageContractProbe(_)
-        | PgError::PermissionDenied(_) => return Error::StorageContract,
+        PgError::IncompatibleStorageContract(_) | PgError::StorageContractProbe(_) => {
+            return Error::StorageContract;
+        }
+        PgError::PermissionDenied(_) => return Error::PermissionDenied,
         _ => {}
     }
     match e.kind() {
@@ -107,7 +108,7 @@ fn sql_error(error: sqlx::Error) -> PgError {
             Some("40001") => Some(Error::Conflict),
             Some("55P03") => Some(Error::Busy),
             Some("23514") => Some(Error::Evidence),
-            Some("42501" | "42P01" | "42703" | "42883") => Some(Error::StorageContract),
+            Some("42P01" | "42703" | "42883") => Some(Error::StorageContract),
             _ => None,
         },
         _ => None,

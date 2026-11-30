@@ -246,6 +246,19 @@ async fn run() -> anyhow::Result<()> {
         Timer::new().cutoff(),
     )
     .await?;
+    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.archive_claim(uuid,uuid,bigint,bytea,bigint,bigint,boolean,bigint,integer) FROM archive_worker").execute(&owner).await?;
+    let denied = repository
+        .claim(
+            crate::execution(request.request().tenant(), 1),
+            &request,
+            deadline(),
+        )
+        .await;
+    assert_eq!(
+        denied.fold(|_| None, |_| None, Some, |_| None, |_| None, |_| None),
+        Some(Error::PermissionDenied)
+    );
+    sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.archive_claim(uuid,uuid,bigint,bytea,bigint,bigint,boolean,bigint,integer) TO archive_worker").execute(&owner).await?;
     let clock = Timer::new();
     let deadlines = ExecutionDeadlines::from_budget(
         &clock,

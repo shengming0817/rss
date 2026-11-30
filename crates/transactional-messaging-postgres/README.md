@@ -71,6 +71,11 @@ The fresh schema stores message metadata in `envelope` and the payload in `paylo
 The external migrator grants `next_outbox_wakeup(uuid,text)` to relay/consumer roles; private
 `outbox_candidates(uuid,text,timestamptz,timestamptz,integer)` remains accessible only to the relay function owner.
 
+The fixed relay function owner `rss_tmsg_relay` must be NOLOGIN, NOSUPERUSER and NOBYPASSRLS at installation and startup.
+A consumer transaction denied a required grant reports `PermissionDenied` after confirmed rollback.
+Local projection leaves its leases to expire. The broker runtime reports a permanent failure to the host.
+Restore the grant before retrying the same identity. Archive operations expose storage permission denial separately from schema drift.
+
 Producers and consumers use `PgRuntime::connect(config, timer, storage)`. The host can share one
 login and runtime or configure separate logins. Producers need schema USAGE, policy/Outbox SELECT
 and EXECUTE on `check_execution()`, `prepare_outbox_partitions(jsonb)` and `append_outbox(bytea,jsonb)`.

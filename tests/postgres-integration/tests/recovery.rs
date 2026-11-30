@@ -1101,6 +1101,9 @@ async fn capture_failures(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyh
         else {
             anyhow::bail!("claim")
         };
+        if !fence {
+            sqlx::raw_sql("REVOKE INSERT ON rss_transactional_messaging.consumer_dead_letter FROM recovery_runtime").execute(owner).await?;
+        }
         let capture = PgRecoveryCapture::new(runtime.clone(), Arc::new(Key(1)), deadline()).await?;
         let status = if fence {
             PgConsumerTx::with_recovery(
@@ -1113,7 +1116,6 @@ async fn capture_failures(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyh
             .await
             .status()
         } else {
-            sqlx::raw_sql("REVOKE INSERT ON rss_transactional_messaging.consumer_dead_letter FROM recovery_runtime").execute(owner).await?;
             let status = PgConsumerTx::with_recovery(Reject, capture)
                 .execute(&claim, &message, binding.receipt_intent(), deadline())
                 .await
@@ -1126,7 +1128,7 @@ async fn capture_failures(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyh
             if fence {
                 TransactionalMessagingTransactionStatus::Fenced
             } else {
-                TransactionalMessagingTransactionStatus::InfrastructureTransient
+                TransactionalMessagingTransactionStatus::PermissionDenied
             }
         );
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.consumer_dead_letter WHERE message_id=$1").bind(id).fetch_one(owner).await?;
@@ -1138,6 +1140,17 @@ async fn capture_failures(runtime: Arc<PgRuntime>, owner: &sqlx::PgPool) -> anyh
             .fetch_one(owner)
             .await?;
         assert_eq!(count, 0);
+        if !fence {
+            let capture =
+                PgRecoveryCapture::new(runtime.clone(), Arc::new(Key(1)), deadline()).await?;
+            let retry = PgConsumerTx::with_recovery(Reject, capture)
+                .execute(&claim, &message, binding.receipt_intent(), deadline())
+                .await;
+            assert_eq!(
+                retry.status(),
+                TransactionalMessagingTransactionStatus::Committed
+            );
+        }
     }
     Ok(())
 }

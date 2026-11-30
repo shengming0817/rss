@@ -14,6 +14,8 @@ pub enum FailureClass {
     /// Provider infrastructure failed; defer recovery to redelivery rather than local handler
     /// retry.
     Infrastructure,
+    /// The deployment denied a required operation. Correct the grant before retrying.
+    PermissionDenied,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -482,6 +484,10 @@ mod consumer {
                 TransactionOutcomeState::NotStarted(FailureClass::Infrastructure)
                 | TransactionOutcomeState::RolledBack(FailureClass::Infrastructure) => {
                     TransactionalMessagingTransactionStatus::InfrastructureTransient
+                }
+                TransactionOutcomeState::NotStarted(FailureClass::PermissionDenied)
+                | TransactionOutcomeState::RolledBack(FailureClass::PermissionDenied) => {
+                    TransactionalMessagingTransactionStatus::PermissionDenied
                 }
                 TransactionOutcomeState::RollbackFailed => {
                     TransactionalMessagingTransactionStatus::RollbackFailed
