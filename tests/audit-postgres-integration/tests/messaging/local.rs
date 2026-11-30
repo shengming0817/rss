@@ -62,7 +62,7 @@ pub(super) async fn run(
     }
     let p = fixture.params();
     let runtime = Arc::new(
-        PgRuntime::connect_consumer(
+        PgRuntime::connect(
             PgConfig::new(
                 &p.host,
                 p.port,
@@ -174,9 +174,7 @@ async fn scenario(
             Duration::from_secs(5),
         )?,
         LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))?,
-        deadline()?,
-    )
-    .await?;
+    )?;
     if unknown {
         projection.inject_next_projection_fault(
             PgTransactionFault::CommitUnknownAfterAck,

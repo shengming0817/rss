@@ -44,6 +44,7 @@ impl Reconciler<rss_reconcile_postgres::PgClaim> for BorrowedBusiness<'_> {
 }
 pub async fn messages<T: Timer>(
     store: &rss_reconcile_postgres::PgMessagingStore,
+    binding: rss_transactional_messaging::fence::ExecutionBinding,
     claim: &rss_reconcile_postgres::PgClaim,
     c: &Control<'_, T>,
     outbox: rss_transactional_messaging_postgres::PgOutboxWriter,
@@ -53,7 +54,7 @@ pub async fn messages<T: Timer>(
     rss_transactional_messaging_postgres::PgError,
 > {
     use rss_transactional_messaging::outbox::OutboxWriter;
-    store.protect(claim, c, (), move |_, tx| {
+    store.protect(binding, claim, c, (), move |_, tx| {
         Box::pin(async move { (async move {
             tx.prepare_outbox_partitions(&message.partition().cloned().into_iter().collect::<Vec<_>>()).await?;
             outbox.append(tx, message).await?;

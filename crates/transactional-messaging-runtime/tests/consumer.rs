@@ -1271,6 +1271,14 @@ async fn consume_once_fault_matrix_is_bounded_and_never_acks_uncertain_outcomes(
             vec![SettlementKind::Requeue],
         ),
         (
+            (|_| TransactionOutcome::rolled_back(FailureClass::PermissionDenied)) as OutcomeFactory,
+            false,
+            1,
+            TransactionalMessagingTransactionStatus::PermissionDenied,
+            1,
+            vec![],
+        ),
+        (
             infrastructure_outcome as OutcomeFactory,
             false,
             1,
@@ -1366,7 +1374,12 @@ async fn consume_once_fault_matrix_is_bounded_and_never_acks_uncertain_outcomes(
             .expect("second backoff");
             timer.advance(Duration::from_secs(2));
         }
-        task.await.expect("consumer task").expect("matrix outcome");
+        let outcome = task.await.expect("consumer task");
+        assert_eq!(
+            outcome.err().map(|err| err.kind()),
+            (expected_status == TransactionalMessagingTransactionStatus::PermissionDenied)
+                .then_some(MessagingErrorKind::Permanent)
+        );
         assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         assert_eq!(abandoned.load(Ordering::SeqCst), expected_abandon);
         assert_eq!(*actions.lock().expect("actions"), expected_actions);

@@ -1,14 +1,10 @@
-//! Multiple declared logins retain separate runtime ownership on the same component schema.
+//! Independent logins retain separate runtime ownership on the same component schema.
 use super::*;
 use rss_device_command_postgres::CommandClock;
 use rss_transactional_messaging_postgres::PgTransactionFault;
-mod security;
-
-const PAIR: &[&str] = &["device_runtime", "device_peer"];
-const THREE: &[&str] = &["device_runtime", "device_peer", "Device Third"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explicit_callers_keep_closed_admission_and_atomic_transactions() -> anyhow::Result<()> {
+async fn independently_provisioned_logins_keep_atomic_transactions() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(180), async {
         let network = testkit::bridge_network("command-callers").await?;
         let postgres = testkit::postgres_tls(
@@ -25,34 +21,19 @@ async fn explicit_callers_keep_closed_admission_and_atomic_transactions() -> any
             .execute(&original.owner)
             .await?;
         grant_runtime(&original.owner, "device_peer").await?;
-        let first = paired(original.config.clone(), &original.owner, PAIR).await?;
-        let second = paired(config(&postgres, "device_peer")?, &original.owner, PAIR).await?;
-        for fixture in [&first, &second] {
-            assert!(
-                admit(
-                    fixture,
-                    CallerRoles::new(&["device_peer", "device_runtime"])?
-                )
-                .await?
-            );
-        }
-        security::declarations(&first).await?;
-        security::catalog(&first).await?;
-        atomic(&first, "first-caller", PAIR).await?;
-        atomic(&second, "second-caller", PAIR).await?;
+        let first = paired(original.config.clone(), &original.owner).await?;
+        let second = paired(config(&postgres, "device_peer")?, &original.owner).await?;
+        atomic(&first, "first-caller").await?;
+        atomic(&second, "second-caller").await?;
         foreign(&first, &second).await?;
         foreign(&second, &first).await?;
-        // A third exact catalog name extends the declaration without adding an API/profile.
         sqlx::raw_sql("CREATE ROLE \"Device Third\" LOGIN PASSWORD 'fixture-only' NOBYPASSRLS")
             .execute(&original.owner)
             .await?;
         grant_runtime(&original.owner, "Device Third").await?;
-        assert!(!admit(&first, CallerRoles::new(PAIR)?).await?);
-        for fixture in [&first, &second] {
-            assert!(admit(fixture, CallerRoles::new(THREE)?).await?);
-        }
-        let third = paired(config(&postgres, "Device Third")?, &original.owner, THREE).await?;
-        atomic(&third, "third-caller", THREE).await?;
+        atomic(&first, "after-grant").await?;
+        let third = paired(config(&postgres, "Device Third")?, &original.owner).await?;
+        atomic(&third, "third-caller").await?;
         for fixture in [&first, &second, &third] {
             fixture.runtime.close().await;
         }
@@ -74,14 +55,9 @@ fn config(fixture: &testkit::PgTlsFixture, role: &str) -> anyhow::Result<PgConfi
         PgPrivateCa::from_pem(fixture.ca_pem().as_bytes().to_vec())?,
     ))
 }
-async fn paired(config: PgConfig, owner: &PgPool, names: &[&str]) -> anyhow::Result<Fixture> {
-    let (runtime, store, outbox) = stores_for(
-        config.clone(),
-        CommandClock::Postgres,
-        CallerRoles::new(names)?,
-        BatchLimit::new(2)?,
-    )
-    .await?;
+async fn paired(config: PgConfig, owner: &PgPool) -> anyhow::Result<Fixture> {
+    let (runtime, store, outbox) =
+        stores_for(config.clone(), CommandClock::Postgres, BatchLimit::new(2)?).await?;
     Ok(Fixture {
         runtime,
         store,
@@ -90,75 +66,11 @@ async fn paired(config: PgConfig, owner: &PgPool, names: &[&str]) -> anyhow::Res
         config,
     })
 }
-async fn admit(f: &Fixture, callers: CallerRoles) -> anyhow::Result<bool> {
-    let outbox = f.outbox.clone();
-    let attempt = f
-        .runtime
-        .local_tx(
-            crate::execution(scope(TENANT)?.tenant(), 1),
-            budget()?,
-            move |tx| {
-                Box::pin(async move {
-                    PgStore::new(
-                        tx,
-                        outbox.writer().clone(),
-                        CommandClock::Postgres,
-                        &callers,
-                        BatchLimit::default(),
-                    )
-                    .await
-                })
-            },
-        )
-        .await;
-    // A deadline/connection failure cannot masquerade as a successful security rejection.
-    attempt.fold(
-        |_| Ok(true),
-        rejection,
-        rejection,
-        |e| Err(e.into()),
-        |e| Err(e.into()),
-        |e| Err(e.into()),
-    )
-}
-fn rejection(error: PgError) -> anyhow::Result<bool> {
-    anyhow::ensure!(
-        matches!(
-            &error,
-            PgError::Operation {
-                kind: rss_transactional_messaging::error::MessagingErrorKind::Invariant,
-                ..
-            }
-        ),
-        "admission must reject through the component contract: {error:?}"
-    );
-    Ok(false)
-}
 async fn snapshot(f: &Fixture) -> anyhow::Result<String> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_array((SELECT jsonb_agg(to_jsonb(c) ORDER BY tenant_id,command_id) FROM rss_device_command.commands c),(SELECT jsonb_agg(to_jsonb(a) ORDER BY tenant_id,device_id) FROM rss_device_command.authorities a),(SELECT jsonb_agg(to_jsonb(o) ORDER BY tenant_id,message_id) FROM rss_transactional_messaging.outbox o))::text")
         .fetch_one(&f.owner).await?)
 }
-async fn reject_change(f: &Fixture, change: &str, restore: &str) -> anyhow::Result<()> {
-    let before = snapshot(f).await?;
-    // The test matrix owns these SQL statements; none originate in runtime input.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(change))
-        .execute(&f.owner)
-        .await?;
-    let result = admit(f, CallerRoles::new(PAIR)?).await;
-    let unchanged = snapshot(f).await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(restore))
-        .execute(&f.owner)
-        .await?;
-    anyhow::ensure!(!result?, "unexpectedly admitted test mutation: {change}");
-    assert_eq!(
-        unchanged?, before,
-        "rejected admission changed durable state"
-    );
-    assert!(admit(f, CallerRoles::new(PAIR)?).await?);
-    Ok(())
-}
-
-async fn atomic(f: &Fixture, name: &str, roles: &[&str]) -> anyhow::Result<()> {
+async fn atomic(f: &Fixture, name: &str) -> anyhow::Result<()> {
     let s = scope(TENANT)?;
     let c = Coordinate::new(1, 1)?;
     f.initialize(s, c).await?;
@@ -167,7 +79,7 @@ async fn atomic(f: &Fixture, name: &str, roles: &[&str]) -> anyhow::Result<()> {
     let unknown = format!("{name}-unknown");
     commit_unknown(f, &unknown, s, c).await?;
     // A fresh, paired store reloads and exactly replays the original durable identity.
-    let reopened = paired(f.config.clone(), &f.owner, roles).await?;
+    let reopened = paired(f.config.clone(), &f.owner).await?;
     let stored = reopened
         .load(&unknown, s)
         .await?
@@ -234,7 +146,6 @@ async fn assert_single(f: &Fixture, name: &str) -> anyhow::Result<()> {
 async fn foreign(owner: &Fixture, other: &Fixture) -> anyhow::Result<()> {
     let before = snapshot(owner).await?;
     let s = scope(TENANT)?;
-    let callers = CallerRoles::new(PAIR)?;
     let outbox = owner.outbox.clone();
     let constructor = other
         .runtime
@@ -244,7 +155,6 @@ async fn foreign(owner: &Fixture, other: &Fixture) -> anyhow::Result<()> {
                     tx,
                     outbox.writer().clone(),
                     CommandClock::Postgres,
-                    &callers,
                     BatchLimit::default(),
                 )
                 .await

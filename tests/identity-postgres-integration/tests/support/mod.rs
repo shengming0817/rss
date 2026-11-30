@@ -363,7 +363,7 @@ async fn connect(
     role: &str,
 ) -> anyhow::Result<Arc<PgRuntime>> {
     Ok(Arc::new(
-        PgRuntime::connect_producer(
+        PgRuntime::connect(
             PgConfig::new(
                 &provider.host,
                 provider.port,

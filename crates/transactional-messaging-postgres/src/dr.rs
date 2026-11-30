@@ -14,7 +14,7 @@ pub struct PgDrStore {
     runtime: PgRuntime,
 }
 impl PgDrStore {
-    /// Validate a dedicated DR operator on one fixed storage target and lineage.
+    /// Validate the DR storage contract for one fixed target and lineage.
     pub async fn connect<C: ExecutionTimer + 'static>(
         config: PgConfig,
         timer: C,

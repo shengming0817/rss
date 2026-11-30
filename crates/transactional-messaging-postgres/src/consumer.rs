@@ -21,6 +21,9 @@ pub enum PgConsumerEffectFailure {
     /// Infrastructure failure is not a local handler retry.
     #[error("consumer infrastructure failure")]
     Infrastructure(#[source] RedactedSource),
+    /// The database denied an operation under the deployment grants.
+    #[error("consumer database permission denied")]
+    PermissionDenied(#[source] RedactedSource),
 }
 impl PgConsumerEffectFailure {
     /// Preserve a handler-transient diagnostic without exposing its display text.
@@ -29,13 +32,33 @@ impl PgConsumerEffectFailure {
     }
     /// Preserve an infrastructure diagnostic without exposing its display text.
     pub fn infrastructure<E: std::error::Error + Send + Sync + 'static>(source: E) -> Self {
-        Self::Infrastructure(RedactedSource::new(source))
+        if infrastructure_class(&source) == FailureClass::PermissionDenied {
+            Self::PermissionDenied(RedactedSource::new(source))
+        } else {
+            Self::Infrastructure(RedactedSource::new(source))
+        }
     }
     fn class(&self) -> FailureClass {
         match self {
             Self::HandlerTransient(_) => FailureClass::Transient,
             Self::Infrastructure(_) => FailureClass::Infrastructure,
+            Self::PermissionDenied(_) => FailureClass::PermissionDenied,
         }
+    }
+}
+
+// Classify known provider errors while their type and SQLSTATE are still available.
+pub(crate) fn infrastructure_class(source: &(dyn std::error::Error + 'static)) -> FailureClass {
+    if matches!(
+        source.downcast_ref::<crate::PgError>(),
+        Some(crate::PgError::PermissionDenied(_))
+    ) || source.downcast_ref::<sqlx::Error>().is_some_and(|e| {
+        e.as_database_error()
+            .is_some_and(|db| db.code().as_deref() == Some("42501"))
+    }) {
+        FailureClass::PermissionDenied
+    } else {
+        FailureClass::Infrastructure
     }
 }
 
@@ -114,7 +137,10 @@ impl<P: AsRef<[u8]> + Sync, H: PgConsumerEffect<P>, M: ConsumerRecoveryMode<P>> 
         use rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus as Status;
         if matches!(
             outcome.status(),
-            Status::HandlerTransient | Status::InfrastructureTransient | Status::RejectedPermanent
+            Status::HandlerTransient
+                | Status::InfrastructureTransient
+                | Status::RejectedPermanent
+                | Status::PermissionDenied
         ) && let Some(slot) = slot
         {
             claim.return_slot(slot);
@@ -165,12 +191,12 @@ pub(crate) async fn execute_transaction<
     .await
     {
         Ok(value) => value,
-        _ => return TransactionOutcome::not_started(FailureClass::Infrastructure),
+        Err(error) => return TransactionOutcome::not_started(infrastructure_class(&error)),
     };
     let mut transaction =
         match stage(timer, cutoff, LocalTxDeadlineStage::Begin, lease.begin()).await {
             Ok(value) => value,
-            _ => return TransactionOutcome::not_started(FailureClass::Infrastructure),
+            Err(error) => return TransactionOutcome::not_started(infrastructure_class(&error)),
         };
     let mut tx = PgTransaction::new(transaction.connection(), claim.binding, cutoff, runtime);
     let body = within(timer, cutoff, |_| async {

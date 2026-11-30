@@ -930,7 +930,22 @@ where
             .await?;
             Ok(ProcessingDisposition::Committed(disposition))
         }
-        FoldedOutcome::NotStarted(_class) | FoldedOutcome::RolledBack(_class) => {
+        FoldedOutcome::NotStarted(FailureClass::PermissionDenied)
+        | FoldedOutcome::RolledBack(FailureClass::PermissionDenied) => {
+            let error = MessagingError::new(
+                MessagingErrorKind::Permanent,
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            );
+            Err(abandon_after_error(
+                state.settlement,
+                state.deadlines.settlement(),
+                execution.timer,
+                execution.emitter,
+                error,
+            )
+            .await)
+        }
+        FoldedOutcome::NotStarted(_) | FoldedOutcome::RolledBack(_) => {
             release_or_abandon(inbox, execution, state).await?;
             Ok(ProcessingDisposition::Deferred)
         }

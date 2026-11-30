@@ -1,4 +1,4 @@
-mod callers;
+mod deployment_logins;
 mod examples;
 use rss_examples::device_command::compose;
 use rss_request_context::{Clock, Deadline, ExecutionTimer};
@@ -8,7 +8,7 @@ mod fence_fixture;
 mod measure;
 mod scenarios;
 use rss_device_command::*;
-use rss_device_command_postgres::{CallerRoles, PgStore};
+use rss_device_command_postgres::PgStore;
 use rss_request_context::TenantId;
 use rss_transactional_messaging::{message::*, outbox::*, policy::*, transaction::LocalTxAttempt};
 use rss_transactional_messaging_postgres::{
@@ -134,18 +134,11 @@ async fn stores(
     config: PgConfig,
     clock: rss_device_command_postgres::CommandClock,
 ) -> anyhow::Result<(Arc<PgRuntime>, Arc<PgStore>, Arc<PgOutboxStore<()>>)> {
-    stores_for(
-        config,
-        clock,
-        CallerRoles::new(&["device_runtime"])?,
-        BatchLimit::new(2)?,
-    )
-    .await
+    stores_for(config, clock, BatchLimit::new(2)?).await
 }
 async fn stores_for(
     config: PgConfig,
     clock: rss_device_command_postgres::CommandClock,
-    callers: CallerRoles,
     supersede_batch_size: BatchLimit,
 ) -> anyhow::Result<(Arc<PgRuntime>, Arc<PgStore>, Arc<PgOutboxStore<()>>)> {
     let runtime =
@@ -168,14 +161,8 @@ async fn stores_for(
                 budget()?,
                 move |tx| {
                     Box::pin(async move {
-                        PgStore::new(
-                            tx,
-                            selected.writer().clone(),
-                            clock,
-                            &callers,
-                            supersede_batch_size,
-                        )
-                        .await
+                        PgStore::new(tx, selected.writer().clone(), clock, supersede_batch_size)
+                            .await
                     })
                 },
             )
@@ -235,7 +222,6 @@ async fn setup_with_page_size(
     let (runtime, store, outbox) = stores_for(
         config.clone(),
         rss_device_command_postgres::CommandClock::Postgres,
-        CallerRoles::new(&["device_runtime"])?,
         limit,
     )
     .await?;

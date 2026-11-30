@@ -15,7 +15,6 @@ use tokio::sync::Notify;
 mod consumer_failures;
 pub(super) mod consumer_window;
 mod relay;
-mod roles;
 
 async fn count(owner: &sqlx::PgPool, id: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM public.business_effects WHERE id=$1")
@@ -291,27 +290,13 @@ async fn cancellation(config: &PgConfig, owner: &sqlx::PgPool) -> anyhow::Result
     Ok(())
 }
 
-#[allow(clippy::cognitive_complexity)]
-// reason: fixture-owned permission mutations must remain adjacent to their rejection and restoration.
+#[allow(clippy::cognitive_complexity)] // reason: keep fixture schema mutations beside their rejection and restoration.
 pub(super) async fn run(
     runtime: Arc<PgRuntime>,
     owner: &sqlx::PgPool,
     raw_runtime: &sqlx::PgPool,
     config: PgConfig,
 ) -> anyhow::Result<()> {
-    sqlx::raw_sql("CREATE ROLE tmsg_bypass NOLOGIN BYPASSRLS; CREATE ROLE tmsg_bridge NOLOGIN; GRANT tmsg_bypass TO tmsg_bridge; GRANT tmsg_bridge TO tmsg_runtime").execute(owner).await?;
-    let accepted = PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
-        .await
-        .is_ok();
-    sqlx::raw_sql(
-        "REVOKE tmsg_bridge FROM tmsg_runtime; DROP ROLE tmsg_bridge; DROP ROLE tmsg_bypass",
-    )
-    .execute(owner)
-    .await?;
-    assert!(
-        !accepted,
-        "indirect SET ROLE into BYPASSRLS must fail connect"
-    );
     relay::seed(
         runtime.clone(),
         "ttl-bound",
@@ -364,7 +349,6 @@ pub(super) async fn run(
     // SQL safety: The definition comes from pg_get_constraintdef in this fixture-owned schema.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("ALTER TABLE rss_transactional_messaging.inbox DROP CONSTRAINT inbox_receipt_shape, ADD CONSTRAINT inbox_receipt_shape {original}"))).execute(owner).await?;
     assert!(!accepted, "same-name weakened constraint must fail connect");
-    roles::run(owner, &config).await?;
     storage_mutations(owner, &config).await?;
     eprintln!("pg-suite phase=consumer_failures");
     consumer_failures::run(runtime.clone(), owner, &config).await?;
@@ -385,16 +369,6 @@ pub(super) async fn run(
         !accepted,
         "extra permissive tenant policy must fail connect"
     );
-    sqlx::raw_sql("GRANT UPDATE ON rss_transactional_messaging.outbox TO tmsg_runtime")
-        .execute(owner)
-        .await?;
-    let accepted = PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
-        .await
-        .is_ok();
-    sqlx::raw_sql("REVOKE UPDATE ON rss_transactional_messaging.outbox FROM tmsg_runtime")
-        .execute(owner)
-        .await?;
-    assert!(!accepted, "excess Outbox privilege must fail connect");
     sqlx::raw_sql("ALTER POLICY inbox_tenant ON rss_transactional_messaging.inbox USING (true) WITH CHECK (true)").execute(owner).await?;
     let accepted = PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
         .await
@@ -406,50 +380,6 @@ pub(super) async fn run(
     concurrency(runtime.clone(), owner).await?;
     eprintln!("pg-suite phase=cancellation");
     cancellation(&config, owner).await?;
-    for (signature, role) in [
-        (
-            "rss_transactional_messaging.next_outbox_wakeup(uuid,text)",
-            "PUBLIC",
-        ),
-        (
-            "rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)",
-            "tmsg_runtime",
-        ),
-    ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "GRANT EXECUTE ON FUNCTION {signature} TO {role}"
-        )))
-        .execute(owner)
-        .await?;
-        let rejected =
-            PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage()).await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "REVOKE EXECUTE ON FUNCTION {signature} FROM {role}"
-        )))
-        .execute(owner)
-        .await?;
-        assert!(
-            rejected.is_err(),
-            "scheduling capability exposure must reject admission"
-        );
-    }
-    sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint) TO PUBLIC").execute(owner).await?;
-    assert!(
-        PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err(),
-        "PUBLIC definer entry must fail connect"
-    );
-    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint) FROM PUBLIC; GRANT rss_tmsg_relay TO tmsg_runtime").execute(owner).await?;
-    assert!(
-        PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err(),
-        "runtime must not inherit relay identity"
-    );
-    sqlx::raw_sql("REVOKE rss_tmsg_relay FROM tmsg_runtime")
-        .execute(owner)
-        .await?;
     Ok(())
 }
 

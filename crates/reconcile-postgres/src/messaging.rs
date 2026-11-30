@@ -2,7 +2,6 @@
 //! ref: sqlx v0.9.0 sqlx-core/src/transaction.rs (borrowed connection, sole settlement owner).
 use crate::{
     PgClaim, ProtectedStep,
-    probe::Identity,
     store::{Key, complete_step, lock, schedule, validate_resources},
 };
 use futures::future::BoxFuture;
@@ -31,12 +30,11 @@ fn convert(error: Error) -> PgError {
 }
 
 /// Reconcile composition admitted on one actual messaging runtime.
-/// Stop and drain consumers before schema/ACL changes, then construct a new handle.
+/// Stop and drain consumers before schema changes, then construct a new handle.
 /// This handle borrows the runtime; its owner retains shutdown and transaction settlement.
 #[derive(Clone)]
 pub struct PgMessagingStore {
     runtime: Arc<PgRuntime>,
-    identity: Identity,
 }
 impl PgMessagingStore {
     /// Validate the complete reconcile contract using one explicit execution scope.
@@ -46,7 +44,7 @@ impl PgMessagingStore {
         binding: ExecutionBinding,
         deadline: OperationDeadline,
     ) -> Result<Self, PgError> {
-        let identity = runtime
+        runtime
             .local_tx(binding, deadline, |tx| {
                 Box::pin(async move {
                     tx.with_connection(|conn| {
@@ -58,18 +56,14 @@ impl PgMessagingStore {
             })
             .await
             .fold(Ok, Err, Err, Err, Err, Err)?;
-        Ok(Self { runtime, identity })
+        Ok(Self { runtime })
     }
-    async fn check(&self, tx: &mut PgTransaction<'_>, tenant: TenantId) -> Result<(), PgError> {
+    fn check(&self, tx: &PgTransaction<'_>, tenant: TenantId) -> Result<(), PgError> {
         self.runtime.validate_transaction(tx)?;
         if tx.tenant_id() != tenant {
             return Err(convert(Error::new(ErrorKind::Fenced)));
         }
-        tx.with_connection_context(&mut &self.identity, |identity, conn| {
-            Box::pin(async move { Ok(identity.validate(conn).await) })
-        })
-        .await?
-        .map_err(convert)
+        Ok(())
     }
     /// Protect SQL/messages in the bound runtime's transaction; preserve the owner's outcome.
     pub async fn protect<T: Timer, R: Send, C: Send, F>(
@@ -147,7 +141,7 @@ impl PgMessagingStore {
             ) -> BoxFuture<'c, Result<ProtectedStep<R>, PgError>>
             + Send,
     {
-        self.check(tx, key.target.scope().tenant()).await?;
+        self.check(tx, key.target.scope().tenant())?;
         if !component_lock(tx, key).await? {
             // A false execution check leaves the owner transaction usable. No callback ran.
             // One positive millisecond yields the old binding; resource admission owns fairness.
@@ -226,7 +220,7 @@ impl PgMessagingStore {
             ) -> BoxFuture<'c, Result<R, PgError>>
             + Send,
     {
-        self.check(tx, target.scope().tenant()).await?;
+        self.check(tx, target.scope().tenant())?;
         validate_resources(target, resources).map_err(convert)?;
         let target = target.clone();
         let resources = resources.clone();
@@ -244,7 +238,7 @@ impl PgMessagingStore {
         target: &Target,
         resources: &ResourceSet,
     ) -> Result<(), PgError> {
-        self.check(tx, target.scope().tenant()).await?;
+        self.check(tx, target.scope().tenant())?;
         validate_resources(target, resources).map_err(convert)?;
         let target = target.clone();
         let resources = resources.clone();

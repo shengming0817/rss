@@ -1,5 +1,5 @@
 //! Common execution admission, held by PostgreSQL through commit/rollback.
-use crate::{PgError, PgRuntime, transaction::Profile};
+use crate::{PgError, PgRuntime};
 use rss_request_context::Deadline;
 use rss_transactional_messaging::{fence::ExecutionBinding, policy::within};
 use sqlx::PgConnection;
@@ -26,20 +26,9 @@ pub(crate) async fn setup(
     }
     Ok(())
 }
-pub(crate) async fn probe(
-    runtime: &PgRuntime,
-    profile: Profile,
-    cutoff: Deadline,
-) -> Result<(), PgError> {
-    let operator = false;
-    #[cfg(feature = "recovery")]
-    let operator = operator || profile == Profile::Dr;
-    #[cfg(not(feature = "recovery"))]
-    let _ = profile;
+pub(crate) async fn probe(runtime: &PgRuntime, cutoff: Deadline) -> Result<(), PgError> {
     let valid = within(&runtime.timer, cutoff, |_| async {
         sqlx::query_scalar::<_, bool>(include_str!("fence_probe.sql"))
-            .bind(operator)
-            .bind(profile == Profile::BodyMaintenance)
             .fetch_one(&runtime.pool)
             .await
     })

@@ -294,6 +294,7 @@ const fn status_label(status: TransactionalMessagingTransactionStatus) -> &'stat
         TransactionalMessagingTransactionStatus::Committed => "committed",
         TransactionalMessagingTransactionStatus::HandlerTransient => "handler-transient",
         TransactionalMessagingTransactionStatus::RejectedPermanent => "rejected-permanent",
+        TransactionalMessagingTransactionStatus::PermissionDenied => "permission-denied",
         TransactionalMessagingTransactionStatus::InfrastructureTransient => {
             "infrastructure-transient"
         }

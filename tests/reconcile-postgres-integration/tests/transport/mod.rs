@@ -7,6 +7,7 @@ pub async fn run(
     options: PgConnectOptions,
     c: &Control<'_, Clock>,
 ) -> anyhow::Result<()> {
+    retargeted_pool(options.clone(), c).await?;
     commit_cut(owner, options.clone(), c).await?;
     rollback_cut(owner, options.clone(), c).await?;
     for cancelled in [true, false] {
@@ -25,6 +26,54 @@ async fn isolated(
         .await?;
     let store = PgStore::new(pool.clone(), c).await?;
     Ok((store, pool))
+}
+async fn retargeted_pool(options: PgConnectOptions, c: &Control<'_, Clock>) -> anyhow::Result<()> {
+    let other = Database::new(c).await?;
+    assert_eq!(options.get_database(), other.options.get_database());
+    reject_retarget(options, other.options.clone(), c).await?;
+
+    let admin_options = other
+        .owner
+        .connect_options()
+        .as_ref()
+        .clone()
+        .database("postgres");
+    other.owner.close().await;
+    other.pool.close().await;
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(admin_options)
+        .await?;
+    sqlx::query("CREATE DATABASE reconcile_copy TEMPLATE rss_test")
+        .execute(&admin)
+        .await?;
+    let copy = other.options.clone().database("reconcile_copy");
+    reject_retarget(other.options.clone(), copy, c).await?;
+    admin.close().await;
+    Ok(())
+}
+
+async fn reject_retarget(
+    original: PgConnectOptions,
+    target: PgConnectOptions,
+    c: &Control<'_, Clock>,
+) -> anyhow::Result<()> {
+    let (store, pool) = isolated(original, c).await?;
+    let checkout = pool.acquire().await?;
+    pool.set_connect_options(target);
+    checkout.close().await?;
+    let scope = Scope::new(TenantId::parse(TENANT)?, "retargeted-pool")?;
+    let mut entered = false;
+    let attempt = store
+        .local_tx(&scope, c, |_| {
+            entered = true;
+            Box::pin(async { Ok(()) })
+        })
+        .await;
+    assert!(matches!(attempt, Err(e) if e.kind() == ErrorKind::StorageContract));
+    assert!(!entered);
+    assert_eq!(store.close(c).await, CloseOutcome::Drained);
+    Ok(())
 }
 async fn staged(tx: &mut PgTransaction<'_>, id: &'static str) -> Result<i32, PgOperationError> {
     effect(tx, id.to_owned()).await?;

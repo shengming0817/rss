@@ -110,8 +110,8 @@ impl Database {
                     .password(&params.password),
             )
             .await?;
-        sqlx::raw_sql("CREATE ROLE reconcile_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE reconcile_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO reconcile_owner;").execute(&owner).await?;
-        let options = base.username("reconcile_runtime").password("fixture-only");
+        sqlx::raw_sql("CREATE ROLE reconcile_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE reconcile_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; CREATE ROLE reconcile_worker LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT reconcile_runtime TO reconcile_worker; ALTER ROLE reconcile_worker SET role = reconcile_runtime; GRANT CREATE ON DATABASE rss_test TO reconcile_owner;").execute(&owner).await?;
+        let options = base.username("reconcile_worker").password("fixture-only");
         let pool = PgPoolOptions::new()
             .max_connections(6)
             .acquire_timeout(Duration::from_secs(2))
@@ -150,7 +150,6 @@ async fn reconcile_postgres_suite() -> anyhow::Result<()> {
         let absent: Option<String> = sqlx::query_scalar("SELECT to_regnamespace('rss_transactional_messaging')::text")
             .fetch_one(&db.owner).await?;
         assert!(absent.is_none());
-        assert!(matches!(PgStore::new(db.owner.clone(), &control).await, Err(e) if e.kind() == ErrorKind::StorageContract));
         let store = PgStore::new(db.pool.clone(), &control).await?;
         scenarios::run(&store, &db.pool, &db.owner, &control).await?;
         process::run(&store, &db.owner, &db.fixture, &control).await?;

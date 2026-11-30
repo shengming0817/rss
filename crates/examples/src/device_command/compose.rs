@@ -3,7 +3,7 @@ use rss_device_command::{
     BatchLimit, Command, CommandId, CommandSpec, Coordinate, Delivery, DeviceReport, Outcome,
     Scope, Store,
 };
-use rss_device_command_postgres::{CallerRoles, PgStore};
+use rss_device_command_postgres::PgStore;
 use rss_transactional_messaging::{
     fence::ExecutionBinding,
     policy::OperationDeadline,
@@ -22,7 +22,6 @@ pub async fn bootstrap(
     scope: Scope,
     coordinate: Coordinate,
     deadline: OperationDeadline,
-    callers: CallerRoles,
 ) -> LocalTxAttempt<(), PgError> {
     runtime
         .local_tx(binding, deadline, move |tx| {
@@ -31,7 +30,6 @@ pub async fn bootstrap(
                     tx,
                     outbox,
                     rss_device_command_postgres::CommandClock::Postgres,
-                    &callers,
                     BatchLimit::default(),
                 )
                 .await?;
@@ -48,7 +46,6 @@ pub async fn enqueue(
     spec: CommandSpec,
     delivery: Delivery,
     deadline: OperationDeadline,
-    callers: CallerRoles,
 ) -> LocalTxAttempt<Command, PgError> {
     runtime
         .local_tx(binding, deadline, move |tx| {
@@ -57,7 +54,6 @@ pub async fn enqueue(
                     tx,
                     outbox,
                     rss_device_command_postgres::CommandClock::Postgres,
-                    &callers,
                     BatchLimit::default(),
                 )
                 .await?;

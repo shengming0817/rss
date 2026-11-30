@@ -4,16 +4,11 @@ use rss_device_command::Error;
 use rss_transactional_messaging_postgres::{PgError, PgTransaction};
 use sqlx::{PgConnection, Row};
 
-pub(crate) async fn validate(
-    tx: &mut PgTransaction<'_>,
-    callers: &crate::CallerRoles,
-) -> Result<(), PgError> {
-    let callers = callers.clone();
+pub(crate) async fn validate(tx: &mut PgTransaction<'_>) -> Result<(), PgError> {
     let failure = tx
         .with_connection(move |conn| {
             Box::pin(async move {
                 let failure: Option<String> = sqlx::query_scalar(include_str!("probe.sql"))
-                    .bind(callers.names())
                     .fetch_optional(&mut *conn)
                     .await?;
                 if failure.is_some() {
@@ -27,9 +22,6 @@ pub(crate) async fn validate(
         let reason = match raw.as_str() {
             "revision" => "revision",
             "relations" => "relations",
-            "runtime_role" => "runtime_role",
-            "caller_roles" => "caller_roles",
-            "runtime_acl" => "runtime_acl",
             "rls_policy" => "rls_policy",
             "functions" => "functions",
             _ => "unknown",

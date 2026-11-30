@@ -61,16 +61,6 @@ pub(crate) async fn diagnostic_classes(f: &Fixture) -> anyhow::Result<()> {
             "revision",
         ),
         (
-            "GRANT device_owner TO device_runtime",
-            "REVOKE device_owner FROM device_runtime",
-            "runtime_role",
-        ),
-        (
-            "GRANT UPDATE ON rss_device_command.commands TO device_runtime",
-            "REVOKE UPDATE ON rss_device_command.commands FROM device_runtime",
-            "runtime_acl",
-        ),
-        (
             "ALTER POLICY tenant_scope ON rss_device_command.commands USING(true)",
             "ALTER POLICY tenant_scope ON rss_device_command.commands USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)",
             "rls_policy",
@@ -229,7 +219,6 @@ async fn runtime_boundaries(f: &Fixture, s: Scope) -> anyhow::Result<()> {
         rss_device_command_postgres::CommandClock::Postgres,
     )
     .await?;
-    let callers = CallerRoles::new(&["device_runtime"])?;
     let foreign = committed(
         f.runtime
             .local_tx(crate::execution(s.tenant(), 1), budget()?, move |tx| {
@@ -238,7 +227,6 @@ async fn runtime_boundaries(f: &Fixture, s: Scope) -> anyhow::Result<()> {
                         tx,
                         other_outbox.writer().clone(),
                         rss_device_command_postgres::CommandClock::Postgres,
-                        &callers,
                         BatchLimit::default(),
                     )
                     .await
@@ -285,7 +273,6 @@ async fn domain_recovery(f: &Fixture, s: Scope, c: Coordinate) -> anyhow::Result
             Duration::from_secs(5),
         )?,
     )?);
-    let callers = CallerRoles::new(&["device_runtime"])?;
     let selected = alternate.clone();
     let other = committed(
         f.runtime
@@ -295,7 +282,6 @@ async fn domain_recovery(f: &Fixture, s: Scope, c: Coordinate) -> anyhow::Result
                         tx,
                         selected.writer().clone(),
                         rss_device_command_postgres::CommandClock::Postgres,
-                        &callers,
                         BatchLimit::default(),
                     )
                     .await

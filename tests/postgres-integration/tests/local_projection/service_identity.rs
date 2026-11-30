@@ -20,7 +20,7 @@ pub(super) async fn multiple_domains(f: &Fixture) -> anyhow::Result<()> {
     ];
     let mut projections = Vec::new();
     for (id, domain, group) in routes {
-        f.append(id, domain).await?;
+        Fixture::append_on(&f.worker, id, domain).await?;
         projections.push(
             Fixture::projection_for(
                 f.worker.clone(),
@@ -35,6 +35,7 @@ pub(super) async fn multiple_domains(f: &Fixture) -> anyhow::Result<()> {
             .await?,
         );
     }
+    settlement_denied(f, &projections[0], routes[0].0).await?;
     // Both handles coexist and use exactly the same runtime, with distinct receipt groups.
     for (p, (id, domain, group)) in projections.iter().zip(routes) {
         let batch = collect_batch(p.project_batch(
@@ -67,6 +68,34 @@ pub(super) async fn multiple_domains(f: &Fixture) -> anyhow::Result<()> {
             .bind(id).fetch_one(&f.owner).await?;
         assert_eq!(effects, (1, 1));
     }
+    Ok(())
+}
+
+async fn settlement_denied(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    id: &str,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) FROM projection_worker").execute(&f.owner).await?;
+    let batch = collect_batch(p.project_batch(
+        execution(tenant(), 1),
+        &Validator,
+        NonZeroUsize::MIN,
+        deadline(),
+        Duration::from_secs(5),
+    ))
+    .await?;
+    let (outcome, _) = projection_attempt(only(batch)?)?.into_parts();
+    assert_eq!(
+        outcome.fold(|_| None, |_| None, Some, || None, || None, || None),
+        Some(FailureClass::PermissionDenied)
+    );
+    let state: (i64,i64,bool,String) = sqlx::query_as("SELECT (SELECT count(*) FROM public.effect_a WHERE id=$1),(SELECT count(*) FROM public.effect_b WHERE id=$1),i.disposition IS NULL,o.status FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.message_id=$1").bind(id).fetch_one(&f.owner).await?;
+    assert_eq!(state, (0, 0, true, "publishing".to_owned()));
+    sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO projection_worker").execute(&f.owner).await?;
+    // Advance the two durable leases to expiry so the normal projection retries this identity.
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
     Ok(())
 }
 

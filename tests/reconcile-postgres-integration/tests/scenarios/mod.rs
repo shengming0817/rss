@@ -289,15 +289,15 @@ async fn uncertain_cleanup(
     Ok(())
 }
 async fn admission(pool: &PgPool, owner: &PgPool, c: &Control<'_, Clock>) -> anyhow::Result<()> {
+    let restore: String = sqlx::query_scalar("SELECT format('COMMENT ON SCHEMA rss_reconcile IS %L', obj_description('rss_reconcile'::regnamespace,'pg_namespace'))").fetch_one(owner).await?;
     sqlx::raw_sql("COMMENT ON SCHEMA rss_reconcile IS 'rss-reconcile-postgres:999'")
         .execute(owner)
         .await?;
     assert!(
         matches!(PgStore::new(pool.clone(),c).await,Err(e) if e.kind()==ErrorKind::StorageContract)
     );
-    sqlx::raw_sql("COMMENT ON SCHEMA rss_reconcile IS 'rss-reconcile-postgres:1'; GRANT UPDATE ON rss_reconcile.targets TO reconcile_runtime;").execute(owner).await?;
-    assert!(PgStore::new(pool.clone(), c).await.is_err());
-    sqlx::raw_sql("REVOKE UPDATE ON rss_reconcile.targets FROM reconcile_runtime")
+    // PostgreSQL quoted the owner-controlled schema comment with %L.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(restore))
         .execute(owner)
         .await?;
     Ok(())
@@ -385,10 +385,6 @@ async fn policy_admission(
 
 async fn readmission(pool: &PgPool, owner: &PgPool, c: &Control<'_, Clock>) -> anyhow::Result<()> {
     for (change, restore) in [
-        (
-            "GRANT UPDATE ON rss_reconcile.targets TO reconcile_runtime",
-            "REVOKE UPDATE ON rss_reconcile.targets FROM reconcile_runtime",
-        ),
         (
             "ALTER POLICY tenant_scope ON rss_reconcile.targets USING(true) WITH CHECK(true)",
             "ALTER POLICY tenant_scope ON rss_reconcile.targets USING(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid) WITH CHECK(tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid)",

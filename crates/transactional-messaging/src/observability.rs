@@ -65,6 +65,8 @@ pub enum TransactionalMessagingTransactionStatus {
     HandlerTransient,
     /// Infrastructure failure requires broker redelivery.
     InfrastructureTransient,
+    /// A required operation lacked deployment permission before effects or after confirmed rollback.
+    PermissionDenied,
     /// A transaction failed permanently before starting or after rollback; no broker Reject is implied.
     RejectedPermanent,
     /// Commit acknowledgement was ambiguous.
@@ -83,6 +85,7 @@ impl TransactionalMessagingTransactionStatus {
             Self::Committed => "committed",
             Self::HandlerTransient => "handler_transient",
             Self::InfrastructureTransient => "infrastructure_transient",
+            Self::PermissionDenied => "permission_denied",
             Self::RejectedPermanent => "rejected_permanent",
             Self::CommitUnknown => "commit_unknown",
             Self::RollbackFailed => "rollback_failed",

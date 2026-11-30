@@ -3,7 +3,6 @@ use crate::PgError;
 
 /// Grant the component's relay and Inbox permissions, never producer function access.
 /// Call inside the host's installation transaction after installing `MIGRATION_SQL`.
-/// Existing excess privileges are not silently revoked: `connect_consumer` rejects them.
 pub async fn grant_consumer(
     connection: &mut sqlx::PgConnection,
     role: &str,

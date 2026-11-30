@@ -43,7 +43,10 @@ pub enum Error {
     /// Provider configuration or input must change before retry.
     #[error("archive provider permanently rejected operation")]
     Permanent,
-    /// Schema or effective permissions violate the storage contract.
+    /// The storage provider denied an operation required by the deployment.
+    #[error("archive storage permission denied")]
+    PermissionDenied,
+    /// Provider configuration or schema violates the storage contract.
     #[error("archive storage contract mismatch")]
     StorageContract,
     /// Budget exhausted; no rollback is implied.

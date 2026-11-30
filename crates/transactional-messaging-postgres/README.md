@@ -13,8 +13,9 @@ Every operation consumes one injected monotonic deadline. Unacknowledged transac
 quarantines the connection. PostgreSQL time, not the application clock, decides durable lease
 ownership and same-ID delivery expiry. No legacy schema is read, migrated or adopted.
 
-Consumer-capable runtimes share one pool across workers and reserve one connection for
-Inbox and local-projection renewal. Constructing an Inbox requires at least two connections.
+For a pool with N > 1 connections, ordinary work has N−1 slots. One connection is reserved for
+Inbox and local-projection renewal, including when the host only uses the pool to produce.
+A single-connection pool supports ordinary transactions. Constructing an Inbox requires at least two connections.
 Direct callers use `reserve_claim`, await `acquire`, and pass the single-use permit to `claim`
 on the same runtime. Dropping a pending wait withdraws it from the ordinary-capacity queue.
 A transferred permit holds its slot until consumed or dropped, including after its original
@@ -53,7 +54,7 @@ The next first claim freezes its window using database time. Renewal, redrive an
 stored absolute deadline. Each new retry is scheduled at or before that deadline; an existing retry keeps its scheduled time. An archive whose proof
 falls short after a policy increase returns a retention error and keeps its HOT capsule.
 
-The runtime login must not own the schema/tables, be superuser, have BYPASSRLS, or belong to the
+A shared producer and consumer login must not own the schema/tables, be superuser, have BYPASSRLS, or belong to the
 relay role. Grant it schema USAGE; policy SELECT; Inbox SELECT/INSERT/UPDATE/DELETE; Outbox
 SELECT; and EXECUTE on `check_execution`, the three relay functions, `next_outbox_wakeup(uuid,text)`, `prepare_outbox_partitions(jsonb)`
 and `append_outbox(bytea,jsonb)`. Give it no Outbox INSERT, allocator access or sequence privilege. Grant no schema
@@ -70,39 +71,19 @@ The fresh schema stores message metadata in `envelope` and the payload in `paylo
 The external migrator grants `next_outbox_wakeup(uuid,text)` to relay/consumer roles; private
 `outbox_candidates(uuid,text,timestamptz,timestamptz,integer)` remains accessible only to the relay function owner.
 
-A producer that only commits business state and appends/reads Outbox uses
-`PgRuntime::connect_producer(config, timer, storage)`. Grant schema USAGE, policy/Outbox SELECT,
-`check_execution()`, `prepare_outbox_partitions(jsonb)` and `append_outbox(bytea,jsonb)` EXECUTE, but no Inbox privileges and no
-`claim_outbox`, `next_outbox_wakeup`, `outbox_lease` or `settle_outbox` EXECUTE. Admission rejects those extra
-capabilities, including inherited grants; PostgreSQL also denies relay calls at execution.
+The fixed relay function owner `rss_tmsg_relay` must be NOLOGIN, NOSUPERUSER and NOBYPASSRLS at installation and startup.
+A consumer transaction denied a required grant reports `PermissionDenied` after confirmed rollback.
+Local projection leaves its leases to expire. The broker runtime reports a permanent failure to the host.
+Restore the grant before retrying the same identity. Archive operations expose storage permission denial separately from schema drift.
+
+Producers and consumers use `PgRuntime::connect(config, timer, storage)`. The host can share one
+login and runtime or configure separate logins. Producers need schema USAGE, policy/Outbox SELECT
+and EXECUTE on `check_execution()`, `prepare_outbox_partitions(jsonb)` and `append_outbox(bytea,jsonb)`.
 Construct `PgOutboxWriter::new(runtime.clone(), domain)` from that shared runtime, and call
 `OutboxWriter::append` inside its `local_tx` alongside business SQL. The writer needs no publisher,
 receipt type or delivery budget and exposes no claim/lease/settle or underlying runtime accessor.
 Its private runtime provenance rejects transactions from another runtime, even on the same database.
 The handle limits the Rust API; actual SQL authority remains governed by PostgreSQL ACLs.
-
-The full runtime constructor retains its existing consumer/relay requirements. Both profiles
-verify the same schema/definer/RLS/fencing contract using the PostgreSQL catalogs; lack of
-Inbox access does not hide schema drift behind information_schema visibility filtering.
-
-The relay definer is a closed component identity: it must not receive any parent role membership,
-including grants with INHERIT/SET disabled or an ADMIN option. A direct membership is the first edge
-of every indirect permission path, so rejecting those edges closes inherited, SET ROLE and role-grant
-authority without a global catalog scan. `INHERIT` or `NOINHERIT` alone is accepted when no membership
-exists. Role attributes such as CREATEDB/CREATEROLE are distinct from inherited object privileges;
-SET ROLE reachability is separate again. Runtime-to-relay membership remains independently forbidden.
-
-Runtime, Producer, Recovery, DR and Archive all check this one relay posture after the shared fencing probe,
-before any profile-specific early return. Extra relay attributes/memberships are rejected through
-the existing closed storage-contract categories. The relay check reports `RelayRole`; the preceding
-shared fencing probe reports `Functions` for relay SUPERUSER or runtime-to-relay membership.
-The external operator must correct the role before reconnecting. This is connection admission, not continuous role-drift monitoring; existing runtimes must be stopped/replaced by their
-owner when external role provisioning changes. No library operation executes production ALTER ROLE,
-REVOKE or migrations, and no permissive compatibility mode is provided.
-
-Role semantics reference: [PostgreSQL 16 acl.c](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/utils/adt/acl.c)
-(`pg_has_role` and membership traversal). The PG TLS suite exercises attribute drift and direct/indirect
-MEMBER/USAGE/SET capability combinations, then reconnects after restoring each fixture.
 
 Construct `PgRuntime::connect(config, timer, storage)` with the same monotonic `ExecutionTimer` used by the
 consumer/relay. `PgInboxStore` takes a core `LeaseRenewalPolicy`; `PgOutboxStore<R>` takes a
@@ -112,12 +93,9 @@ no separate runtime TTL or renewal setting to mismatch. Use `local_tx` to bind r
 failure; only the adapter creates commit evidence. TLS always uses VerifyFull with explicit CA;
 plaintext and transport fault seams are opt-in integration test features, not production modes.
 
-Readiness failures expose `PgStorageContractFailure` closed categories (policy, roles, columns,
-constraints/defaults, ACL, RLS or definer functions), without object names or credentials. The
-external migrator/operator corrects that category and reconnects. Authentication and missing
-database errors are permanent configuration failures; permission denial during the catalog probe
-is a storage-contract failure, while runtime permission denial remains a non-retryable operation
-error. Transaction stages log only the phase, classification and redacted source.
+Schema diagnostics identify policy, columns, constraints, defaults, RLS or function definitions.
+Authentication, missing database and permission errors are permanent configuration failures.
+Transaction stages log the phase, classification and redacted source.
 
 ## Partition allocation and SQL callers (#2422)
 
@@ -177,8 +155,7 @@ locks until outer transaction settlement.
 Only fresh installation is supported. `MIGRATION_SQL` contains each current object once;
 there is no historical upgrade chain, data backfill or old-schema runtime. The external owner
 installs into a new component schema, provisions roles, then admits the runtime.
-Schema admission checks allocator structure, collation, RLS, constraints, function signatures and
-least privileges. Existing runtimes must be replaced when provisioning changes.
+Schema admission checks allocator structure, collation, RLS, constraints and function definitions.
 
 ## Resource ownership and shutdown
 
@@ -310,7 +287,7 @@ Source: `baseline/pre-community-core-20260902`.
 | Source | Disposition and reason |
 | --- | --- |
 | `cotx/settlement.rs` | Keep borrowed connection lease and ACK-only reuse; use core `LocalTxAttempt`, remove duplicate outcome enums and product metrics. |
-| `pool.rs` | Retain pool lifecycle, TLS verification and bounded acquisition; replace product probes with own-schema/effective-permission checks. |
+| `pool.rs` | Retain pool lifecycle, TLS verification and bounded acquisition; replace product probes with component schema checks. |
 | `inbox.rs`, `cotx/eventing.rs` | Adapt claim/reclaim, lease CAS and receipt to core identities and fingerprint. |
 | `outbox.rs`, `outbox/settlement.rs`, migrations 0057/0060/0064/0066 | Retain atomic claim, frozen retry window, partition head gate and closed settlement; dedicated schema and core digest replace product metadata. |
 | `consumer_tx.rs` | Retain private commit proof and atomic effect/receipt; remove Audit/Settings handlers in favor of trusted static effect. |
@@ -336,8 +313,7 @@ An existing terminal Inbox receipt with no saved payload is not retroactively re
 Create the opaque operator store with `PgRecoveryStore::connect(config, timer, storage, protector)` after
 provisioning its privileges. Each query, mutation and receipt read supplies its own explicit
 `ExecutionBinding`, alongside the authorized request. The store privately owns the same PG pool/transaction implementation;
-it has no runtime, pool, raw SQL, Deref or generic transaction accessor. Ordinary `PgRuntime::connect`
-continues to reject operator UPDATE rights. Provision the operator using the single
+it has no runtime, pool, raw SQL, Deref or generic transaction accessor. Provision the operator using the single
 [maintenance grant contract below](#consumer-archive-schema-and-roles); ordinary consumer
 roles do not receive these privileges automatically. Every operation consumes library-bound
 product authorization. RLS remains forced; runtime/maintenance logins must not own tables, bypass
@@ -377,11 +353,10 @@ Recovery probes require nullable HOT capsule content. Grant the recovery operato
 UPDATE(recovery_version) on `consumer_dead_letter`, including through inherited roles.
 The complete additional maintenance grants are UPDATE(status,recovery_version,lease_token,lease_until,retry_after)
 on `outbox` and SELECT/INSERT on `recovery_operations`, together with base read/execute permissions.
-Table-wide Outbox UPDATE, ordering-field UPDATE, INSERT and sequence privileges are rejected.
 
-`PgArchiveRepository` uses a separate, private pool and an archive-only role. The external migrator
+`PgArchiveRepository` uses a separate, private pool. The external migrator
 owns tables/functions and executes installation. Give the workload role schema USAGE and SELECT on
-`consumer_dead_letter`, `archive_jobs`, `archive_objects`; grant EXECUTE only on `archive_claim`,
+`consumer_dead_letter`, `archive_jobs`, `archive_objects`; grant EXECUTE on `check_execution()`, `archive_claim`,
 `archive_prepare`, `archive_record`, `archive_purge`, `archive_missing`, `archive_fault` with their
 migration-defined signatures. Do not grant `archive_fence`, schema CREATE, table writes, role-owner
 membership, SUPERUSER or BYPASSRLS. Function ownership must remain with the trusted component
@@ -401,9 +376,8 @@ removed upon receipt commit or superseding an expired generation. Object coordin
 rows, Inbox/Outbox and recovery operation receipts remain. The product owns lifecycle expiry; the
 library has no S3 deletion port and never removes recovery idempotency evidence during reconciliation.
 
-The archive startup probe checks exact column types/nullability, constraints, defaults, RLS policies,
-indexes and effective role privileges. The entire component namespace effective EXECUTE set must
-match the archive allowlist; direct, inherited, PUBLIC and overloaded grants are checked. Drift returns `StorageContract`. Receipt readback prioritizes
+The archive startup probe checks column types/nullability, constraints, defaults, RLS policies,
+indexes and function definitions. Receipt readback prioritizes
 persisted integrity faults over earlier verified/purged progress. Expired generation scans persist
 `last_checked` within the claim transaction to rotate their bounded batch fairly.
 
@@ -444,11 +418,10 @@ GRANT EXECUTE ON FUNCTION
 TO application_runtime;
 ```
 
-A separate DR operator role gets schema USAGE and EXECUTE on `check_execution()`,
+A login used for DR needs schema USAGE and EXECUTE on `check_execution()`,
 `apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)` and `read_dr(uuid,bytea)`. Give it no direct table writes,
 relay ownership or inherited privileged roles. `PgDrStore::connect(config, timer, storage)` verifies
-this contract; ordinary runtime profiles reject DR application authority. Migration owners administer
-lineage/epoch provisioning; application roles cannot write the control tables.
+the storage structure. Migration owners administer lineage and epoch provisioning.
 
 For recovery, construct and product-authorize a bounded `recovery::dr::Plan` (1–1024 exact members) with target,
 lineage, expected tenant epoch, operation identity and both restore-evidence digests. Application
@@ -520,7 +493,7 @@ without AMQP or messaging-runtime dependencies and separately compiles a relay-o
 
 Provision EXECUTE on `append_outbox(bytea,jsonb)`; no runtime role may execute the private
 frame reader/decoder. Startup rejects unverified append entrypoints, missing decoder functions,
-changed ownership/search paths or leaked decoder EXECUTE.
+or changed ownership/search paths.
 
 
 ### Same-database local projection
@@ -551,9 +524,8 @@ manufactured. Other databases and independently supplied claims are not accepted
 
 The external migrator calls `grant_consumer(connection, role)` for the service login and
 additionally grants protected dead-letter capture plus the effect's narrowly required tables/functions.
-Connect with `PgRuntime::connect_consumer`, construct captures sharing that runtime, then await
-`PgLocalProjection::new` for each domain/group/effect. Producer permissions, including SET-accessible
-grants, are rejected. One login and pool can serve multiple local projections and ordinary broker relay.
+Connect with `PgRuntime::connect`, construct captures sharing that runtime, then call
+`PgLocalProjection::new` for each domain/group/effect. The same runtime can also append messages.
 For each tenant/domain, the host selects one delivery path: ordinary broker relay or local projection
 with one logical consumer group. Each source has a single lease and terminal state; different groups
 or broker/local paths compete for it rather than receiving independent copies. Workers of the same
@@ -586,12 +558,9 @@ periodic recovery scans. No worker is spawned by this adapter. Dead letters rema
 
 ### Broker relay/consumer grants
 
-Use `PgRuntime::connect_consumer` for a worker that relays existing Outbox rows and settles Inbox
-but must not author messages. The migration owner calls `grant_consumer(connection, role)` to
-install only this profile's permissions; it does not create roles or revoke unrelated grants.
-Startup requires producer function EXECUTE to be absent from the worker and all SET-accessible
-roles. Existing full `connect` remains for hosts that also produce, while `connect_producer`
-requires neither Inbox nor relay rights. All profiles preserve storage/tenant execution fencing.
+For relay and Inbox operations, the migration owner calls `grant_consumer(connection, role)`
+in the installation transaction. Producer grants can be assigned independently to the same login
+or to another login. Both use `PgRuntime::connect`.
 
 `PgOutboxStore::has_dead_letters` provides a bounded, domain/tenant-scoped read of unresolved
 isolation evidence. It does not resolve records or choose host admission policy.
@@ -631,10 +600,8 @@ reports an exact remaining stream size so the host can immediately release surpl
 
 `PgPublishedBodyMaintenance` owns a separate private pool. The host explicitly authorizes
 the tenant and retention policy, chooses the original-deadline cutoff and schedules sweeps.
-Grant its dedicated login schema USAGE and EXECUTE on `check_execution()` and
-`reclaim_published_bodies(bigint,bigint,integer,bigint)` only (the installation's public scope
-helpers remain available). Ordinary runtime, producer, consumer and recovery profiles
-reject this capability. Do not grant table writes or role-owner membership.
+Grant the maintenance login schema USAGE and EXECUTE on `check_execution()` and
+`reclaim_published_bodies(bigint,bigint,integer,bigint)`.
 
 Call `reclaim(binding, PublishedBodyRetention::new(before_us, after_seq, limit, verify_bytes)?, deadline)`
 with 1–1024 candidates and a positive logical payload byte budget (up to i64::MAX).

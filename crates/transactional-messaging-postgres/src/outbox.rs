@@ -18,8 +18,7 @@ use tokio::sync::Mutex;
 
 /// Tenant-scoped Outbox admission using the caller's existing transaction.
 ///
-/// This handle has no delivery methods or publisher receipt/budget parameters. For least-privilege
-/// database admission, construct its shared runtime with [`PgRuntime::connect_producer`].
+/// Construct the shared runtime with [`PgRuntime::connect`].
 #[derive(Clone)]
 pub struct PgOutboxWriter {
     runtime: Arc<PgRuntime>,

@@ -521,91 +521,50 @@ async fn transaction_only_permissions(
     sqlx::raw_sql("REVOKE ALL ON rss_transactional_messaging.inbox FROM tmsg_runtime")
         .execute(owner)
         .await?;
-    let runtime = Arc::new(
-        PgRuntime::connect_producer(config.clone(), Timer::new(), fence_fixture::storage()).await?,
-    );
+    let runtime =
+        Arc::new(PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage()).await?);
     lifecycle::business_outbox_atomicity(runtime.clone(), owner).await?;
     producer_relay_denied(runtime.clone()).await?;
     writer::run(runtime.clone(), config.clone(), owner).await?;
     writer::examples(fixture).await?;
     sqlx::raw_sql("DELETE FROM rss_transactional_messaging.outbox WHERE message_id IN ('transaction-only','atomic-commit'); DELETE FROM public.business_effects WHERE id IN ('transaction-only','atomic-commit')").execute(owner).await?;
     runtime.close().await;
-    producer_admission_rejections(owner, config).await
-}
-
-async fn producer_admission_rejections(
-    owner: &sqlx::PgPool,
-    config: PgConfig,
-) -> anyhow::Result<()> {
-    assert!(
-        PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
-
-    sqlx::raw_sql("GRANT SELECT ON rss_transactional_messaging.inbox TO tmsg_runtime")
-        .execute(owner)
-        .await?;
-    assert!(
-        PgRuntime::connect_producer(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql("REVOKE SELECT ON rss_transactional_messaging.inbox FROM tmsg_runtime")
-        .execute(owner)
-        .await?;
-
-    sqlx::raw_sql("CREATE ROLE tmsg_wakeup_only NOLOGIN; GRANT USAGE ON SCHEMA rss_transactional_messaging TO tmsg_wakeup_only; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.next_outbox_wakeup(uuid,text) TO tmsg_wakeup_only; GRANT tmsg_wakeup_only TO tmsg_runtime WITH INHERIT FALSE, SET TRUE").execute(owner).await?;
-    let wakeup_role =
-        PgRuntime::connect_producer(config.clone(), Timer::new(), fence_fixture::storage()).await;
-    sqlx::raw_sql("REVOKE tmsg_wakeup_only FROM tmsg_runtime; REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.next_outbox_wakeup(uuid,text) FROM tmsg_wakeup_only; REVOKE USAGE ON SCHEMA rss_transactional_messaging FROM tmsg_wakeup_only; DROP ROLE tmsg_wakeup_only").execute(owner).await?;
-    assert!(
-        wakeup_role.is_err(),
-        "producer must reject SET-accessible wakeup capability"
-    );
-
-    sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),rss_transactional_messaging.next_outbox_wakeup(uuid,text),rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO tmsg_runtime").execute(owner).await?;
-    assert!(
-        PgRuntime::connect_producer(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
-    sqlx::raw_sql(
-        "GRANT SELECT,INSERT,UPDATE,DELETE ON rss_transactional_messaging.inbox TO tmsg_runtime",
-    )
-    .execute(owner)
-    .await?;
     Ok(())
 }
 
 async fn producer_relay_denied(runtime: Arc<PgRuntime>) -> anyhow::Result<()> {
-    let tenant = message("transaction-only").metadata().tenant_id();
     for statement in [
         "SELECT rss_transactional_messaging.claim_outbox(NULL,NULL,NULL,NULL,NULL)",
         "SELECT rss_transactional_messaging.next_outbox_wakeup(NULL,NULL)",
         "SELECT rss_transactional_messaging.outbox_lease(NULL,NULL,NULL,NULL,NULL,NULL)",
         "SELECT rss_transactional_messaging.settle_outbox(NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
     ] {
-        let failure = runtime
-            .local_tx(crate::execution(tenant, 1), deadline(), move |tx| {
-                Box::pin(async move {
-                    tx.with_connection(move |connection| {
-                        Box::pin(async move {
-                            sqlx::query(statement).execute(connection).await?;
-                            Ok(())
-                        })
-                    })
-                    .await
-                })
-            })
-            .await
-            .fold(Ok, Err, Err, Err, Err, Err)
-            .expect_err("producer cannot execute relay functions");
-        assert!(matches!(
-            failure,
-            rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
-        ));
+        execute_denied(&runtime, statement).await?;
     }
+    Ok(())
+}
+
+async fn execute_denied(runtime: &PgRuntime, statement: &'static str) -> anyhow::Result<()> {
+    let tenant = fixture_tenant();
+    let failure = runtime
+        .local_tx(crate::execution(tenant, 1), deadline(), move |tx| {
+            Box::pin(async move {
+                tx.with_connection(move |connection| {
+                    Box::pin(async move {
+                        sqlx::query(statement).execute(connection).await?;
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        })
+        .await
+        .fold(Ok, Err, Err, Err, Err, Err)
+        .expect_err("operation requires the deployment grant");
+    assert!(matches!(
+        failure,
+        rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
+    ));
     Ok(())
 }
 
@@ -614,22 +573,10 @@ async fn consumer_only_permissions(owner: &sqlx::PgPool, config: PgConfig) -> an
     let mut connection = owner.acquire().await?;
     rss_transactional_messaging_postgres::grant_consumer(&mut connection, "tmsg_runtime").await?;
     drop(connection);
-    let consumer = Arc::new(
-        PgRuntime::connect_consumer(config.clone(), Timer::new(), fence_fixture::storage()).await?,
-    );
-    assert!(
-        PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
+    let consumer =
+        Arc::new(PgRuntime::connect(config.clone(), Timer::new(), fence_fixture::storage()).await?);
     consumer_writer_denied(consumer.clone()).await?;
-    sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO tmsg_runtime").execute(owner).await?;
-    assert!(
-        PgRuntime::connect_consumer(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
-    consumer_set_role_denied(owner, config.clone()).await?;
+    consumer_set_role(owner, config).await?;
     consumer.close().await;
     Ok(())
 }
@@ -657,21 +604,24 @@ async fn consumer_writer_denied(consumer: Arc<PgRuntime>) -> anyhow::Result<()> 
     assert!(attempt.fold(
         |_| false,
         |_| false,
-        |_| true,
+        |err| err.kind() == rss_transactional_messaging::error::MessagingErrorKind::Permanent,
         |_| false,
         |_| false,
         |_| false
     ));
-    Ok(())
+    execute_denied(
+        &consumer,
+        "SELECT rss_transactional_messaging.append_outbox(NULL::bytea,NULL::jsonb)",
+    )
+    .await
 }
 
-async fn consumer_set_role_denied(owner: &sqlx::PgPool, config: PgConfig) -> anyhow::Result<()> {
+async fn consumer_set_role(owner: &sqlx::PgPool, config: PgConfig) -> anyhow::Result<()> {
     sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) FROM tmsg_runtime; CREATE ROLE tmsg_writer_only NOLOGIN; GRANT USAGE ON SCHEMA rss_transactional_messaging TO tmsg_writer_only; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.append_outbox(bytea,jsonb) TO tmsg_writer_only; GRANT tmsg_writer_only TO tmsg_runtime WITH INHERIT FALSE, SET TRUE").execute(owner).await?;
-    assert!(
-        PgRuntime::connect_consumer(config.clone(), Timer::new(), fence_fixture::storage())
-            .await
-            .is_err()
-    );
+    let worker =
+        Arc::new(PgRuntime::connect(config, Timer::new(), fence_fixture::storage()).await?);
+    consumer_writer_denied(worker.clone()).await?;
+    worker.close().await;
     sqlx::raw_sql("REVOKE tmsg_writer_only FROM tmsg_runtime; REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.append_outbox(bytea,jsonb) FROM tmsg_writer_only; REVOKE USAGE ON SCHEMA rss_transactional_messaging FROM tmsg_writer_only; DROP ROLE tmsg_writer_only; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO tmsg_runtime").execute(owner).await?;
     Ok(())
 }

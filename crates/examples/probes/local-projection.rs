@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let binding = binding(&input)?;
     let runtime =
-        Arc::new(PgRuntime::connect_consumer(config(&input)?, Timer, binding.storage()).await?);
+        Arc::new(PgRuntime::connect(config(&input)?, Timer, binding.storage()).await?);
     let ttl = Duration::from_secs(8);
     let budget = DeliveryBudget::new(ttl, ttl / 8, ttl / 8, ttl / 8)?;
     let projection = async |domain: &str, group: &str| {
@@ -84,9 +84,7 @@ async fn main() -> anyhow::Result<()> {
                 Effect,
                 budget,
                 LeaseRenewalPolicy::from_ttl(ttl)?,
-                deadline()?,
-            )
-            .await?,
+            )?,
         )
     };
     let orders = projection("orders", "projection").await?;

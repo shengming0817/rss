@@ -1,4 +1,3 @@
--- Missing schema fails closed. Ordinary execution cannot modify generations or apply recovery.
 SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  AND to_regclass('rss_transactional_messaging.tenant_epoch') IS NOT NULL
  AND to_regclass('rss_transactional_messaging.dr_members') IS NOT NULL
@@ -6,30 +5,16 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
   ('outbox_lease','uuid,bigint,uuid,bigint,bigint,uuid'),('settle_outbox','uuid,bigint,uuid,bigint,text,uuid,text')
  ) f(name,arguments) LEFT JOIN pg_proc p ON p.pronamespace='rss_transactional_messaging'::regnamespace AND p.proname=f.name
  WHERE p.oid IS NULL OR p.oid IS DISTINCT FROM to_regprocedure('rss_transactional_messaging.'||f.name||'('||f.arguments||')'))
- AND has_function_privilege(current_user,'rss_transactional_messaging.check_execution()','EXECUTE')
- AND has_table_privilege('rss_tmsg_relay','rss_transactional_messaging.storage_lineage','SELECT')
- AND has_column_privilege('rss_tmsg_relay','rss_transactional_messaging.storage_lineage','singleton','UPDATE')
- AND NOT has_table_privilege('rss_tmsg_relay','rss_transactional_messaging.storage_lineage','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
- AND NOT has_any_column_privilege('rss_tmsg_relay','rss_transactional_messaging.storage_lineage','INSERT,REFERENCES')
- AND NOT has_column_privilege('rss_tmsg_relay','rss_transactional_messaging.storage_lineage','target','UPDATE')
- AND NOT has_column_privilege('rss_tmsg_relay','rss_transactional_messaging.storage_lineage','lineage','UPDATE')
- AND NOT has_table_privilege(current_user,'rss_transactional_messaging.storage_lineage','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
- AND NOT has_table_privilege(current_user,'rss_transactional_messaging.tenant_epoch','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
- AND NOT has_table_privilege(current_user,'rss_transactional_messaging.dr_plans','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
- AND NOT has_table_privilege(current_user,'rss_transactional_messaging.dr_members','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
- AND ($1 OR (NOT has_function_privilege(current_user,'rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)','EXECUTE') AND NOT has_function_privilege(current_user,'rss_transactional_messaging.read_dr(uuid,bytea)','EXECUTE')))
+ AND EXISTS(SELECT FROM pg_roles WHERE rolname='rss_tmsg_relay' AND NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls)
+ AND to_regprocedure('rss_transactional_messaging.check_execution()') IS NOT NULL
+ AND to_regprocedure('rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)') IS NOT NULL
+ AND to_regprocedure('rss_transactional_messaging.read_dr(uuid,bytea)') IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM (VALUES ('inbox'),('outbox'),('consumer_dead_letter'),('recovery_operations'),('archive_jobs'),('archive_objects'),('dr_members')) r(name)
  LEFT JOIN pg_trigger t ON t.tgrelid=to_regclass('rss_transactional_messaging.'||r.name) AND t.tgname='execution_fence'
  WHERE t.oid IS NULL OR t.tgenabled<>'O' OR t.tgfoid<>'rss_transactional_messaging.guard_execution()'::regprocedure OR t.tgtype<>31 OR t.tgattr<>''::int2vector OR t.tgisinternal OR t.tgconstraint<>0 OR t.tgqual IS NOT NULL)
  AND NOT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
  WHERE n.nspname='rss_transactional_messaging' AND p.proname IN ('check_execution','guard_execution','apply_dr','read_dr','guard_dr_consumer')
- AND (NOT p.prosecdef OR p.proowner<>'rss_tmsg_relay'::regrole OR NOT('search_path=pg_catalog, rss_transactional_messaging, pg_temp'=ANY(p.proconfig))
- OR EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')))
-
- AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole) AND (pg_has_role(current_user,r.oid,'USAGE') OR pg_has_role(current_user,r.oid,'SET')))
- AND NOT pg_has_role(current_user,'rss_tmsg_relay','MEMBER')
- AND NOT has_schema_privilege(current_user,'rss_transactional_messaging','CREATE')
- AND (NOT $1 OR (has_function_privilege(current_user,'rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)','EXECUTE') AND has_function_privilege(current_user,'rss_transactional_messaging.read_dr(uuid,bytea)','EXECUTE')))
+ AND (NOT p.prosecdef OR p.proowner<>'rss_tmsg_relay'::regrole OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']))
  AND NOT EXISTS(SELECT 1 FROM (VALUES
  ('storage_lineage','singleton','boolean'),('storage_lineage','target','bytea'),('storage_lineage','lineage','bytea'),
  ('tenant_epoch','tenant_id','uuid'),('tenant_epoch','epoch','bigint'),
@@ -64,26 +49,12 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  OR (SELECT count(*) FROM pg_policy x WHERE x.polrelid=c.oid)<>1
  OR pg_get_expr(p.polqual,c.oid) IS DISTINCT FROM $p$(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)$p$
  OR pg_get_expr(p.polwithcheck,c.oid) IS DISTINCT FROM $p$(tenant_id = (NULLIF(current_setting('rss.tenant_id'::text, true), ''::text))::uuid)$p$)
-
- AND NOT EXISTS(SELECT 1 FROM (VALUES ('storage_lineage'),('tenant_epoch'),('dr_plans'),('dr_members')) t(name)
- WHERE has_any_column_privilege(current_user,'rss_transactional_messaging.'||t.name,'INSERT,UPDATE,REFERENCES'))
  AND NOT EXISTS(SELECT 1 FROM (VALUES
  ('inbox','dr_consumer','rss_transactional_messaging.guard_dr_consumer()',21,''),
  ('archive_jobs','archive_generation','rss_transactional_messaging.guard_archive_generation()',19,''),
  ('archive_objects','archive_generation','rss_transactional_messaging.guard_archive_generation()',19,'verified')
  ) e(relation,name,function,type,column_name) LEFT JOIN pg_trigger t ON t.tgrelid=to_regclass('rss_transactional_messaging.'||e.relation) AND t.tgname=e.name
  WHERE t.oid IS NULL OR t.tgenabled<>'O' OR t.tgfoid<>to_regprocedure(e.function) OR t.tgtype<>e.type OR t.tgisinternal OR t.tgconstraint<>0 OR t.tgqual IS NOT NULL OR t.tgattr IS DISTINCT FROM CASE WHEN e.column_name='' THEN ''::int2vector ELSE (SELECT a.attnum::text::int2vector FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attname=e.column_name AND NOT a.attisdropped) END)
-
- AND (NOT $1 OR NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
- WHERE n.nspname='rss_transactional_messaging' AND c.relkind IN ('r','p')
- AND (has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES'))))
- AND (NOT $1 OR NOT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
- WHERE n.nspname='rss_transactional_messaging' AND has_function_privilege(current_user,p.oid,'EXECUTE')
- AND p.oid NOT IN ('rss_transactional_messaging.check_execution()'::regprocedure,'rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint)'::regprocedure,'rss_transactional_messaging.read_dr(uuid,bytea)'::regprocedure,'rss_transactional_messaging.outbox_policy_present()'::regprocedure)))
-
  AND NOT EXISTS(SELECT 1 FROM (VALUES ('dr_plans','target_operation','uuid'),('dr_plans','target_digest','bytea'),('dr_plans','evidence','jsonb'),('dr_members','projected_group','text'),('dr_members','block_reason','text')) e(relation,column_name,type_name)
  LEFT JOIN pg_attribute a ON a.attrelid=to_regclass('rss_transactional_messaging.'||e.relation) AND a.attname=e.column_name AND NOT a.attisdropped
  WHERE a.attnum IS NULL OR format_type(a.atttypid,a.atttypmod)<>e.type_name OR a.attnotnull)
-
- AND ($2 OR NOT EXISTS(SELECT FROM pg_roles r WHERE (pg_has_role(current_user,r.oid,'SET') OR pg_has_role(current_user,r.oid,'USAGE'))
-  AND has_function_privilege(r.oid,'rss_transactional_messaging.reclaim_published_bodies(bigint,bigint,integer,bigint)','EXECUTE')))
