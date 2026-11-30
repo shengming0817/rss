@@ -98,10 +98,18 @@ async fn takeover(f: &Fixture, p: &PgLocalProjection<Effect, Key>) -> anyhow::Re
             Duration::from_secs(5),
         )
         .await?;
-    assert_eq!(
-        attempt_status(only(stale.collect().await)?)?,
-        Status::InfrastructureTransient
-    );
+    let (outcome, _, cleanup) = projection_attempt(only(stale.collect().await)?)?.into_parts();
+    assert_eq!(outcome.status(), Status::InfrastructureTransient);
+    let cleanup = cleanup.ok_or_else(|| anyhow::anyhow!("stale source cleanup must be fenced"))?;
+    assert!(cleanup.as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true
+    ));
+    assert_eq!(cleanup.error().messages()[0].id.as_str(), "lease-takeover");
     assert_eq!(
         f.state("lease-takeover").await?,
         (0, 0, None, "publishing".into())

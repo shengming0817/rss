@@ -86,6 +86,10 @@ async fn wait_for_attempt(owner: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Keep fault injection, lock release and original settlement readback in one bounded scenario."
+)]
 async fn scenario(
     runtime: &PgRuntime,
     store: &PgOutboxStore<()>,
@@ -209,6 +213,10 @@ async fn assert_result(
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Keep each unknown claim outcome beside its durable state and original identity assertions."
+)]
 async fn claim_outcomes(
     runtime: Arc<PgRuntime>,
     raw: &PgPool,

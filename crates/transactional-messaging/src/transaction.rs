@@ -275,35 +275,30 @@ impl<T, E> LocalTxAttempt<T, E> {
             },
         }
     }
-    #[must_use]
     /// Record acknowledged commit and retain its provider result; this performs no commit itself.
     pub fn committed(value: T) -> Self {
         Self {
             state: LocalTxAttemptState::Committed(value),
         }
     }
-    #[must_use]
     /// Record failure before the transactional operation began.
     pub fn not_started(error: E) -> Self {
         Self {
             state: LocalTxAttemptState::NotStarted(error),
         }
     }
-    #[must_use]
     /// Record failure with acknowledged rollback of the transaction.
     pub fn rolled_back(error: E) -> Self {
         Self {
             state: LocalTxAttemptState::RolledBack(error),
         }
     }
-    #[must_use]
     /// Record unconfirmed rollback; the provider must isolate the unresolved attempt.
     pub fn rollback_failed(error: E) -> Self {
         Self {
             state: LocalTxAttemptState::RollbackFailed(error),
         }
     }
-    #[must_use]
     /// Record uncertain commit; the provider must not report rollback or retry as if no effect
     /// occurred.
     pub fn commit_unknown(error: E) -> Self {
@@ -311,7 +306,6 @@ impl<T, E> LocalTxAttempt<T, E> {
             state: LocalTxAttemptState::CommitUnknown(error),
         }
     }
-    #[must_use]
     /// Record loss of fencing authority, preventing further effects by this attempt.
     pub fn fenced(error: E) -> Self {
         Self {

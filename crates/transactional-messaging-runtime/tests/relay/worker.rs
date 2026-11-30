@@ -7,6 +7,12 @@ use tokio_util::sync::CancellationToken;
 
 type Memory = MemoryOutboxStore<Vec<u8>>;
 type PublishGate = (String, oneshot::Sender<()>);
+type WorkerResult = Result<
+    (),
+    rss_transactional_messaging_runtime::relay::RelayFailures<
+        <Memory as OutboxRelayStore<Vec<u8>>>::Recovery,
+    >,
+>;
 
 struct GatePublisher(mpsc::UnboundedSender<PublishGate>);
 
@@ -327,14 +333,7 @@ struct Run {
     stop: CancellationToken,
     timer: Arc<AdvancingTimer>,
     published: mpsc::UnboundedReceiver<PublishGate>,
-    worker: tokio::task::JoinHandle<
-        Result<
-            (),
-            rss_transactional_messaging_runtime::relay::RelayFailures<
-                <Memory as OutboxRelayStore<Vec<u8>>>::Recovery,
-            >,
-        >,
-    >,
+    worker: tokio::task::JoinHandle<WorkerResult>,
 }
 
 impl Run {
@@ -669,22 +668,17 @@ async fn fatal_settlement_during_claim_keeps_its_error_and_drains_the_reply() {
                 .await
                 .expect_err("retain settlement error");
             assert_eq!(error.failures()[0].kind(), kind);
-            let rss_transactional_messaging_runtime::relay::RelayFailureKind::Transaction(failure) =
-                error.failures()[0].outcome()
-            else {
-                panic!("missing transaction outcome")
-            };
-            assert_eq!(
-                failure.as_attempt().fold(
+            assert!(matches!(
+                error.failures()[0].outcome(),
+                RelayFailureKind::Transaction(failure) if failure.as_attempt().fold(
                     |_| "committed",
                     |_| "not_started",
                     |_| "rolled_back",
                     |_| "rollback_failed",
                     |_| "commit_unknown",
                     |_| "fenced"
-                ),
-                expected
-            );
+                ) == expected
+            ));
             assert_eq!(store.calls.load(Ordering::SeqCst), 2);
             assert_eq!(
                 error.failures()[0].evidence().messages()[0].id.as_str(),
@@ -696,19 +690,16 @@ async fn fatal_settlement_during_claim_keeps_its_error_and_drains_the_reply() {
                     error.failures()[1].evidence().messages()[0].id.as_str(),
                     "second"
                 );
-                let rss_transactional_messaging_runtime::relay::RelayFailureKind::Transaction(
-                    failure,
-                ) = error.failures()[1].outcome()
-                else {
-                    panic!("lost drained transaction")
-                };
-                assert!(failure.as_attempt().fold(
-                    |_| false,
-                    |_| false,
-                    |_| false,
-                    |_| true,
-                    |_| true,
-                    |_| false
+                assert!(matches!(
+                    error.failures()[1].outcome(),
+                    RelayFailureKind::Transaction(failure) if failure.as_attempt().fold(
+                        |_| false,
+                        |_| false,
+                        |_| false,
+                        |_| true,
+                        |_| true,
+                        |_| false
+                    )
                 ));
                 assert!(store.memory.settlements().is_empty());
             } else {

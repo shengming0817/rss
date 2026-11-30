@@ -36,7 +36,7 @@ use rss_transactional_messaging::transport::{
     Publisher,
 };
 use rss_transactional_messaging_runtime::relay::{
-    RelayConfig, RelayWaitPolicy, RelayWorker, relay_once,
+    RelayConfig, RelayFailureKind, RelayWaitPolicy, RelayWorker, relay_once,
 };
 use rss_transactional_messaging_testkit::memory::{
     FakeClock, MemoryPublisher as ScriptedPublisher,
@@ -552,18 +552,16 @@ async fn relay_drains_partial_failures_and_preserves_later_commit_unknown() {
 
     assert_eq!(error.failures()[0].kind(), MessagingErrorKind::Invariant);
     assert_eq!(error.failures().len(), 2);
-    let rss_transactional_messaging_runtime::relay::RelayFailureKind::Transaction(second) =
-        error.failures()[1].outcome()
-    else {
-        panic!("missing second transaction result");
-    };
-    assert!(second.as_attempt().fold(
-        |_| false,
-        |_| false,
-        |_| false,
-        |_| false,
-        |_| true,
-        |_| false
+    assert!(matches!(
+        error.failures()[1].outcome(),
+        RelayFailureKind::Transaction(second) if second.as_attempt().fold(
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| true,
+            |_| false
+        )
     ));
     let events = events.lock().expect("events");
     for index in 0..3 {
@@ -1405,25 +1403,26 @@ async fn managed_relay_preserves_all_typed_terminal_failures() {
         .expect("completion channel")
         .expect_err("typed errors");
     assert_eq!(failure.failures().len(), 2);
-    for (i, failure) in failure.failures().iter().enumerate() {
+    // The worker reports completion order; identify each result by its original message.
+    let mut failures = failure.failures().iter().collect::<Vec<_>>();
+    failures.sort_by_key(|failure| failure.evidence().messages()[0].id.as_str());
+    for (i, failure) in failures.iter().enumerate() {
         assert_eq!(
             failure.evidence().messages()[0].id.as_str(),
             format!("message-{i}")
         );
         assert!(failure.recovery().is_some());
     }
-    let rss_transactional_messaging_runtime::relay::RelayFailureKind::Transaction(second) =
-        failure.failures()[1].outcome()
-    else {
-        panic!("second certainty lost")
-    };
-    assert!(second.as_attempt().fold(
-        |_| false,
-        |_| false,
-        |_| false,
-        |_| false,
-        |_| true,
-        |_| false
+    assert!(matches!(
+        failures[1].outcome(),
+        RelayFailureKind::Transaction(second) if second.as_attempt().fold(
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| true,
+            |_| false
+        )
     ));
     status.wait_stopped().await;
     let _receipt = stack.shutdown().join().await.expect("drained failed task");

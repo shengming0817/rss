@@ -66,9 +66,10 @@ fn projection_attempt(value: PgProjectionOutcome) -> anyhow::Result<PgProjection
         _ => anyhow::bail!("expected consumer transaction attempt"),
     }
 }
+#[track_caller]
 fn attempt_status(value: PgProjectionOutcome) -> anyhow::Result<Status> {
     let (outcome, _, cleanup) = projection_attempt(value)?.into_parts();
-    assert!(cleanup.is_none());
+    assert!(cleanup.is_none(), "unexpected cleanup failure: {cleanup:?}");
     Ok(outcome.status())
 }
 fn committed_projection(value: PgProjectionOutcome) -> anyhow::Result<TerminalSettlement> {
