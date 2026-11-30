@@ -307,6 +307,24 @@ async fn scenario(
             .fetch_one(admin)
             .await?;
     assert_eq!(actual, i64::from(!reject));
+    check_replay(store, admin, control, &request, with_ledger, !reject).await?;
+    if unknown {
+        assert!(matches!(
+            claim_inbox(inbox, &binding).await?,
+            IdempotencyDisposition::Terminal(_)
+        ));
+    }
+    Ok(())
+}
+async fn check_replay(
+    store: &PgAudit,
+    admin: &PgPool,
+    control: &Control<'_, TestClock>,
+    request: &PreparedAuditV1,
+    with_ledger: bool,
+    committed_before_retry: bool,
+) -> anyhow::Result<()> {
+    let id = request.identity().event_id().as_str();
     let original: Option<(i64, Option<i64>, Vec<u8>)> = sqlx::query_as(
         "SELECT position, ledger_sequence, canonical FROM rss_audit.records
          WHERE tenant_id=$1::uuid AND source_id='message' AND event_id=$2",
@@ -315,7 +333,7 @@ async fn scenario(
     .bind(id)
     .fetch_optional(admin)
     .await?;
-    assert_eq!(original.is_some(), !reject);
+    assert_eq!(original.is_some(), committed_before_retry);
     let links: Vec<i64> = sqlx::query_scalar(
         "SELECT seq FROM rss_ledger.entries
          WHERE tenant_id=$1::uuid AND chain_id='rss.audit.v1' AND record_id=$2",
@@ -324,9 +342,12 @@ async fn scenario(
     .bind(format!("v1:message:{id}"))
     .fetch_all(admin)
     .await?;
-    assert_eq!(links.len(), usize::from(with_ledger && !reject));
-    let retry = committed(store.append(&request, control).await)?;
-    assert_eq!(retry.inserted(), reject);
+    assert_eq!(
+        links.len(),
+        usize::from(with_ledger && committed_before_retry)
+    );
+    let retry = committed(store.append(request, control).await)?;
+    assert_eq!(retry.inserted(), !committed_before_retry);
     if let Some((position, sequence, bytes)) = original {
         assert_eq!(retry.record().position(), u64::try_from(position)?);
         assert_eq!(
@@ -337,14 +358,9 @@ async fn scenario(
         assert_eq!(retry.record().prepared().canonical_bytes(), bytes);
         assert_eq!(bytes, request.canonical_bytes());
     }
-    if unknown {
-        assert!(matches!(
-            claim_inbox(inbox, &binding).await?,
-            IdempotencyDisposition::Terminal(_)
-        ));
-    }
     Ok(())
 }
+
 fn expected_status(
     reject: bool,
     unknown: bool,
