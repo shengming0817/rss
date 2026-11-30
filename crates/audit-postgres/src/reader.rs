@@ -1,16 +1,14 @@
-//! Read capability over a separately admitted, non-append credential.
+//! Read capability over a host-supplied pool.
 use crate::{
     Committed, Control, Cursor, Error, Integrity, Page, PgAudit, ReadAuditTransaction, ReadLimit,
     TransactionError,
 };
 use futures::future::BoxFuture;
 use rss_request_context::{ExecutionTimer, TenantId};
-use rss_transactional_messaging::transaction::{LocalTxAttempt, LocalTxDeadlineStage};
-use sqlx::{PgConnection, PgPool};
+use rss_transactional_messaging::transaction::LocalTxAttempt;
+use sqlx::PgPool;
 
-/// Read-only Audit capability. Its actual role and every reachable SET-role must lack
-/// Audit/Ledger append authority. No append method or writer handle can be obtained from it.
-/// The host owns the supplied pool and re-admission after controlled credential/schema changes.
+/// Read-only Audit operations over the host pool, enforced by PostgreSQL read-only transactions.
 #[derive(Clone)]
 pub struct PgAuditReader {
     inner: PgAudit,
@@ -25,19 +23,6 @@ impl PgAuditReader {
         Ok(Self {
             inner: PgAudit::connect(pool, integrity, control, None).await?,
         })
-    }
-    /// Validate another actual borrowed connection as the same strictly read-only capability.
-    pub async fn validate_connection<T: ExecutionTimer>(
-        &self,
-        connection: &mut PgConnection,
-        control: &Control<'_, T>,
-    ) -> Result<(), Error> {
-        control
-            .run(
-                LocalTxDeadlineStage::Setup,
-                crate::runtime::validate_storage(connection, &self.inner.integrity, control, false),
-            )
-            .await
     }
     /// Read an ordinary bounded page without claiming Ledger authentication.
     pub async fn read_page<T: ExecutionTimer>(

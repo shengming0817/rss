@@ -3,10 +3,6 @@
 pub enum AdmissionViolation {
     /// Schema revision, relation identity or durability differs.
     Schema,
-    /// Runtime or definer role violates the contract.
-    Role,
-    /// Object access or delegation privileges violate the contract.
-    Permissions,
     /// Row-level isolation differs.
     Rls,
     /// Function signature, body or execution configuration differs.
@@ -40,7 +36,7 @@ pub enum Error {
     /// Stable record identity was reused with different bytes.
     #[error("ledger record identity conflict")]
     Conflict,
-    /// Live schema or role contract is unsafe or stored state is inconsistent.
+    /// Live schema contract is unsafe or stored state is inconsistent.
     #[error("incompatible ledger storage contract")]
     StorageContract,
     /// The complete window and predecessor exceed the caller's encoded byte budget.

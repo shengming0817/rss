@@ -8,21 +8,13 @@ use rss_observation::{
 use rss_request_context::Deadline;
 use sqlx::{PgPool, Row};
 
-/// Dedicated tenant-scoped maintenance credential; admission, settlement and close
+/// Tenant-scoped maintenance handle; admission, settlement and close
 /// use the same deadline/clock engine as the reception store.
 pub struct PgMaintenance<C>(PgStore<C>);
 impl<C: Clock> PgMaintenance<C> {
-    /// Adopt a dedicated maintenance pool after checking its privileges and schema.
+    /// Adopt a dedicated maintenance pool after checking the storage schema.
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
-        PgStore::admit(
-            pool,
-            clock,
-            deadline,
-            None,
-            crate::probe::Profile::Maintenance,
-        )
-        .await
-        .map(Self)
+        PgStore::new(pool, clock, deadline).await.map(Self)
     }
     /// Close admission and await outstanding operations under this deadline.
     pub async fn close(&self, deadline: Deadline) -> Result<(), Error> {

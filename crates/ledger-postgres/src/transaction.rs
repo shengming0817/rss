@@ -30,7 +30,7 @@ pub struct PgLedger {
     fault: Arc<std::sync::atomic::AtomicU8>,
 }
 impl PgLedger {
-    /// Validate the ledger schema/runtime role within the caller's budget; execute no migration.
+    /// Validate the Ledger storage contract within the caller's budget; execute no migration.
     pub async fn new<T: ExecutionTimer>(
         pool: PgPool,
         auth: Authenticator,

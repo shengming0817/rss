@@ -6,10 +6,6 @@ use rss_transactional_messaging::transaction::LocalTxDeadlineStage;
 pub enum AdmissionViolation {
     /// Missing or changed durable schema.
     Schema,
-    /// Unsafe runtime or owner role.
-    Role,
-    /// Excessive, missing or delegated access.
-    Permissions,
     /// Row-level isolation differs from the contract.
     Rls,
     /// Definer function differs from the migration.
@@ -30,7 +26,7 @@ pub enum StorageFailure {
 /// Operation failure. Settlement remains a separate canonical `LocalTxAttempt`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Installation/startup schema or role validation failed.
+    /// Installation/startup structure validation failed.
     #[error("audit admission violation: {0:?}")]
     Admission(AdmissionViolation),
     /// Caller supplied an invalid cursor or bound.

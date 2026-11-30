@@ -19,20 +19,11 @@ pub struct PgStore<C> {
     fault: Mutex<Option<Fault>>,
 }
 impl<C: Clock> PgStore<C> {
-    /// Adopt a dedicated pool after validating the PostgreSQL storage and effective-permission contract.
+    /// Adopt a dedicated pool after validating the PostgreSQL storage contract.
     /// The host configures TLS and credentials and supplies a clock sharing the Deadline domain.
     /// Admission is bounded, executes no migrations and quarantines unconfirmed probe transactions.
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
-        Self::admit(pool, clock, deadline, None, probe::Profile::Reception).await
-    }
-    /// Admit a lifecycle worker that needs reception and explicit stream retirement.
-    /// Missing EXECUTE on retire is reported as Unauthorized during startup.
-    pub async fn new_with_retirement(
-        pool: PgPool,
-        clock: C,
-        deadline: Deadline,
-    ) -> Result<Self, Error> {
-        Self::admit(pool, clock, deadline, None, probe::Profile::Retirement).await
+        Self::admit(pool, clock, deadline, None).await
     }
     /// Integration-only admission fault; only RollbackPending is valid for this boundary.
     #[cfg(feature = "integration")]
@@ -45,21 +36,13 @@ impl<C: Clock> PgStore<C> {
         if !matches!(&fault, Fault::RollbackPending(_)) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Self::admit(
-            pool,
-            clock,
-            deadline,
-            Some(fault),
-            probe::Profile::Reception,
-        )
-        .await
+        Self::admit(pool, clock, deadline, Some(fault)).await
     }
-    pub(crate) async fn admit(
+    async fn admit(
         pool: PgPool,
         clock: C,
         deadline: Deadline,
         _fault: Option<Fault>,
-        profile: probe::Profile,
     ) -> Result<Self, Error> {
         let progress = Progress::new();
         within(&clock, deadline, &progress, async {
@@ -75,7 +58,7 @@ impl<C: Clock> PgStore<C> {
                     .execute(&mut *tx)
                     .await
                     .map_err(sql_error)?;
-                probe::validate(&mut tx, profile).await
+                probe::validate(&mut tx).await
             }
             .await;
             progress.set(Stage::Rollback);
