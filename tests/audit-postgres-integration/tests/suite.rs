@@ -314,9 +314,12 @@ async fn basic_pages(plain: &PgAudit, control: &Control<'_, TestClock>) -> anyho
 
 async fn storage_classification(pool: &PgPool) -> anyhow::Result<()> {
     use rss_audit_postgres::StorageFailure;
-    for sql in [
-        "SELECT private_missing_function_marker()",
-        "SELECT * FROM pg_authid",
+    for (sql, expected) in [
+        (
+            "SELECT private_missing_function_marker()",
+            StorageFailure::Permanent,
+        ),
+        ("SELECT * FROM pg_authid", StorageFailure::PermissionDenied),
     ] {
         let original = sqlx::query(sql)
             .execute(pool)
@@ -327,9 +330,8 @@ async fn storage_classification(pool: &PgPool) -> anyhow::Result<()> {
         assert!(matches!(
             error,
             Error::Storage {
-                kind: StorageFailure::Permanent,
-                ..
-            }
+                kind, ..
+            } if kind == expected
         ));
         assert!(!format!("{error:?}").contains("private_missing_function_marker"));
         let messaging = rss_transactional_messaging_postgres::PgError::from(error);

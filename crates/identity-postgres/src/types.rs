@@ -77,6 +77,8 @@ pub enum AuthorityError {
     },
     #[error("password computation capacity exhausted")]
     Busy,
+    #[error("database permission denied")]
+    PermissionDenied,
     #[error("authority unavailable")]
     Unavailable,
     #[error("incompatible Identity storage: {0}")]
@@ -100,17 +102,30 @@ pub enum StorageMismatch {
     #[error("unsupported authentication schema version")]
     SchemaVersion,
     #[error(
-        "database role does not match the operation; use the matching runtime or maintenance configuration"
+        "database role can administer or delegate protected Identity resources, or the personnel connection is not authenticated as this role"
     )]
-    Role,
+    UnsafeRole,
     #[error(
-        "database privileges differ from the required profile; ask the deployment owner to check grants"
+        "controlled Identity function owner or privileges differ from the installation contract"
     )]
-    Privileges,
+    FunctionSecurity,
     #[error(
         "schema constraints or tenant policies differ from the required contract; ask the deployment owner to check the schema"
     )]
     SchemaContract,
+}
+
+impl AuthorityError {
+    pub(crate) fn from_sql(error: sqlx::Error) -> Self {
+        if matches!(
+            rss_transactional_messaging_postgres::PgError::from(error),
+            rss_transactional_messaging_postgres::PgError::PermissionDenied(_)
+        ) {
+            Self::PermissionDenied
+        } else {
+            Self::Unavailable
+        }
+    }
 }
 
 impl From<PasswordError> for AuthorityError {
@@ -163,6 +178,8 @@ impl Budget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StorageFailure {
+    #[error("database permission denied")]
+    PermissionDenied,
     #[error("temporarily unavailable")]
     Transient,
     #[error("invalid operation")]
@@ -175,6 +192,16 @@ pub enum StorageFailure {
     Invariant,
     #[error("deadline elapsed")]
     DeadlineElapsed,
+}
+impl From<rss_transactional_messaging_postgres::PgError> for StorageFailure {
+    fn from(error: rss_transactional_messaging_postgres::PgError) -> Self {
+        match error {
+            rss_transactional_messaging_postgres::PgError::PermissionDenied(_) => {
+                Self::PermissionDenied
+            }
+            other => other.kind().into(),
+        }
+    }
 }
 impl From<rss_transactional_messaging::error::MessagingErrorKind> for StorageFailure {
     fn from(k: rss_transactional_messaging::error::MessagingErrorKind) -> Self {

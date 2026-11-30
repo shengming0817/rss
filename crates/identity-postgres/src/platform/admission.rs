@@ -16,7 +16,7 @@ pub struct PlatformSubjectVersion {
 pub enum PlatformSubjectAdmissionError {
     #[error("platform subject admission rejected")]
     Rejected,
-    #[error(transparent)]
+    #[error("platform subject admission storage failure: {0}")]
     Storage(#[from] rss_transactional_messaging_postgres::PgError),
 }
 impl From<sqlx::Error> for PlatformSubjectAdmissionError {

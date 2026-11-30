@@ -116,24 +116,20 @@ impl AccountProvisioner {
         let checks = self.authority.session_checks.clone();
         tx.with_tenant_connection(source, move |c| {
             Box::pin(async move {
-                Ok(async {
-                    if authority_id(c).await? != instance.as_uuid() {
-                        return Err(ProvisioningError::Rejected);
-                    }
-                    let loaded =
-                        crate::session_storage::recheck_collection(&checks, c, &actor).await?;
-                    crate::management::authorize(
-                        policy.as_ref(),
-                        instance,
-                        &loaded,
-                        ManagementOperation::ProvisionAccount(target),
-                        None,
-                        c,
-                    )
-                    .await?;
-                    Ok::<_, ProvisioningError>(())
+                if authority_id(c).await? != instance.as_uuid() {
+                    return Ok(Err(ProvisioningError::Rejected));
                 }
-                .await)
+                let loaded = crate::session_storage::recheck_collection(&checks, c, &actor).await?;
+                Ok(crate::management::authorize(
+                    policy.as_ref(),
+                    instance,
+                    &loaded,
+                    ManagementOperation::ProvisionAccount(target),
+                    None,
+                    c,
+                )
+                .await
+                .map_err(ProvisioningError::from))
             })
         })
         .await?

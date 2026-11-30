@@ -19,7 +19,9 @@ pub enum AdmissionViolation {
 pub enum StorageFailure {
     /// Connection interruption, resource contention or cancellation may recover.
     Transient,
-    /// Permissions, schema, invalid queries or closed resources require intervention.
+    /// The operation requires a deployment grant.
+    PermissionDenied,
+    /// Schema, invalid queries or closed resources require intervention.
     Permanent,
 }
 
@@ -218,6 +220,7 @@ impl From<sqlx::Error> for Error {
 // ref: PostgreSQL errcodes-appendix.html; postgres.c ProcessInterrupts timeout codes.
 fn database_failure(code: &str) -> StorageFailure {
     match code {
+        "42501" => StorageFailure::PermissionDenied,
         "08000" | "08001" | "08003" | "08006" | "08007" | "40001" | "40P01" | "53200" | "53300"
         | "55P03" | "57014" | "57P01" | "57P02" | "57P03" | "25P03" | "25P04" | "57P05" => {
             StorageFailure::Transient
@@ -276,7 +279,8 @@ mod storage_tests {
     }
     #[test]
     fn sqlstates_preserve_retryability_without_diagnostics() {
-        for code in ["42501", "42P01", "42883", "22012", "XX000"] {
+        assert_eq!(database_failure("42501"), StorageFailure::PermissionDenied);
+        for code in ["42P01", "42883", "22012", "XX000"] {
             assert_eq!(database_failure(code), StorageFailure::Permanent);
         }
         for code in [

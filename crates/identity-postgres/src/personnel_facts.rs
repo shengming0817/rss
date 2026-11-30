@@ -109,7 +109,7 @@ pub async fn read_personnel_facts_on(
             .bind(max_age)
             .fetch_all(c)
             .await
-            .map_err(|_| AuthorityError::Unavailable)?;
+            .map_err(AuthorityError::from_sql)?;
     let first = rows.first().ok_or(AuthorityError::Rejected)?;
     let decode = |_: sqlx::Error| AuthorityError::Unavailable;
     let mut page = PersonnelFactPage {
