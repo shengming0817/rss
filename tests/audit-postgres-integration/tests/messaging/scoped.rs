@@ -5,6 +5,10 @@ use sqlx::Row;
 const PLAIN_ID: &str = "5fc241ff-2587-4477-8e63-55151231a431";
 const LEDGER_ID: &str = "3a774830-84f9-42d3-93e0-61ceec745107";
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Exercise the same committed and rolled-back business transactions under both physical credentials."
+)]
 pub(super) async fn run(
     admin: &PgPool,
     fixture: &testkit::PgTlsFixture,
@@ -219,6 +223,10 @@ async fn stage(
         .fold(Ok, Err, Err, Err, Err, Err)?)
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Check the denied SQL operations on one physical login and verify its mode-specific denial."
+)]
 async fn raw_boundary(
     fixture: &testkit::PgTlsFixture,
     role: &str,
@@ -247,7 +255,11 @@ async fn raw_boundary(
         "SELECT rss_audit.append_batch(NULL,NULL,NULL,NULL,NULL,NULL)",
         "SELECT rss_ledger.prepare_append(NULL,NULL,NULL,NULL)",
     ] {
-        let err = sqlx::query(query).execute(&pool).await.unwrap_err();
+        let err = sqlx::query(query)
+            .execute(&pool)
+            .await
+            .err()
+            .context("expected scoped SQL rejection")?;
         assert_eq!(
             err.as_database_error().and_then(|d| d.code()).as_deref(),
             Some("42501")
@@ -276,7 +288,8 @@ async fn raw_boundary(
             .bind(&[0_u8; 32][..])
             .execute(&mut *tx)
             .await
-            .unwrap_err();
+            .err()
+            .context("expected scoped SQL rejection")?;
         assert_eq!(
             denied.as_database_error().and_then(|e| e.code()).as_deref(),
             Some("PA001")
@@ -289,7 +302,8 @@ async fn raw_boundary(
                 .bind(r.canonical_bytes())
                 .execute(&mut *tx)
                 .await
-                .unwrap_err();
+                .err()
+                .context("expected scoped SQL rejection")?;
         assert_eq!(
             denied.as_database_error().and_then(|e| e.code()).as_deref(),
             Some("PA001")

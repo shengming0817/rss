@@ -333,10 +333,10 @@ async fn mixed_corruption(
     let second = auth.append(&malformed, Some(&first))?;
     let mut tx = admin.begin().await?;
     for entry in [&first, &second] {
-        sqlx::query("UPDATE rss_ledger.entries SET record_id=$3, payload=$4, previous_tag=$5, tag=$6 WHERE tenant_id=$1::uuid AND seq=$2")
+        sqlx::query("UPDATE rss_ledger.entries SET record_id=$3, payload=$4, previous_tag=$5, tag=$6, salt=$7 WHERE tenant_id=$1::uuid AND seq=$2")
             .bind(tenant.to_string()).bind(i64::try_from(entry.sequence().get())?)
             .bind(entry.record_id().as_str()).bind(entry.payload()).bind(entry.previous_tag().as_bytes().as_slice())
-            .bind(entry.tag().as_bytes().as_slice()).execute(&mut *tx).await?;
+            .bind(entry.tag().as_bytes().as_slice()).bind(entry.salt().as_slice()).execute(&mut *tx).await?;
     }
     sqlx::query("UPDATE rss_ledger.heads SET tag=$2 WHERE tenant_id=$1::uuid")
         .bind(tenant.to_string())
