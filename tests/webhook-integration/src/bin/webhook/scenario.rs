@@ -21,10 +21,15 @@ use std::{
 /// Fixture input is provided over stdin, never command-line arguments or logs.
 #[derive(serde::Deserialize)]
 pub struct Input {
-    #[serde(flatten)]
-    pub pg: crate::pg::Input,
-    pub endpoint: Endpoint,
-    pub id: String,
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    password: String,
+    pg_ca: String,
+    tenant: String,
+    endpoint: Endpoint,
+    id: String,
 }
 #[derive(Clone, serde::Deserialize)]
 pub struct Endpoint {
@@ -140,7 +145,7 @@ pub fn message(tenant: TenantId, id: &str) -> anyhow::Result<PendingMessage<Vec<
         b"{ \"eventId\": \"business-1\" }\n".to_vec(),
     )?)
 }
-pub async fn runtime(input: &crate::pg::Input) -> anyhow::Result<Arc<PgRuntime>> {
+pub async fn runtime(input: &Input) -> anyhow::Result<Arc<PgRuntime>> {
     Ok(Arc::new(
         PgRuntime::connect(
             PgConfig::new(
@@ -160,16 +165,16 @@ pub async fn runtime(input: &crate::pg::Input) -> anyhow::Result<Arc<PgRuntime>>
 pub async fn run(input: Input) -> anyhow::Result<()> {
     let binding = ExecutionBinding::new(
         StorageIdentity::new([1; 16], [2; 16])?,
-        TenantId::parse(&input.pg.tenant)?,
+        TenantId::parse(&input.tenant)?,
         Epoch::new(1)?,
     );
-    let runtime = runtime(&input.pg).await?;
+    let runtime = runtime(&input).await?;
     let store = Arc::new(PgOutboxStore::<WebhookPublishReceipt>::new(
         runtime.clone(),
         MessagingDomain::parse("webhook-example")?,
         budget()?,
     )?);
-    let pending = message(TenantId::parse(&input.pg.tenant)?, &input.id)?;
+    let pending = message(TenantId::parse(&input.tenant)?, &input.id)?;
     let writer = store.clone();
     runtime
         .local_tx(
