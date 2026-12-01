@@ -585,6 +585,21 @@ async fn evidence_corruption(
         .bind(scope.encode()?)
         .execute(admin)
         .await?;
+    sqlx::query("UPDATE rss_observation.batches SET decision=jsonb_set(decision::jsonb,'{outcome}',to_jsonb('stale'::text))::text WHERE scope=$1 AND batch_id='s1'")
+        .bind(scope.encode()?).execute(admin).await?;
+    assert_eq!(
+        store
+            .lookup(&read_grant(scope)?, input.batch().id(), deadline())
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Invariant)
+    );
+    sqlx::query("UPDATE rss_observation.batches SET decision=$1 WHERE scope=$2 AND batch_id='s1'")
+        .bind(receipt.decision.encode()?)
+        .bind(scope.encode()?)
+        .execute(admin)
+        .await?;
     Ok(())
 }
 

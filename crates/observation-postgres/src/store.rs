@@ -430,8 +430,8 @@ impl<C: Clock> ObservationStore for PgStore<C> {
             self.take_fault(),
             move |connection, _| {
                 Box::pin(async move {
-                    let row: Option<(Vec<u8>, i64, Option<String>)> = sqlx::query_as(
-                        "SELECT fingerprint, received_at, decision FROM rss_observation.batches WHERE tenant_id=$1::uuid AND scope=$2 AND batch_id=$3",
+                    let row: Option<(Vec<u8>, i64, Option<String>, bool)> = sqlx::query_as(
+                        "SELECT fingerprint, received_at, decision, applicable FROM rss_observation.batches WHERE tenant_id=$1::uuid AND scope=$2 AND batch_id=$3",
                     )
                     .bind(scope.tenant().to_string())
                     .bind(scope.encode()?)
@@ -439,7 +439,7 @@ impl<C: Clock> ObservationStore for PgStore<C> {
                     .fetch_optional(connection)
                     .await
                     .map_err(sql_error)?;
-                    let Some((fingerprint, received_at, decision)) = row else {
+                    let Some((fingerprint, received_at, decision, applicable)) = row else {
                         return Ok(LookupOutcome::NotFound);
                     };
                     let fingerprint = fingerprint.try_into().map_err(|_| ErrorKind::Invariant)?;
@@ -447,6 +447,9 @@ impl<C: Clock> ObservationStore for PgStore<C> {
                         Some(wire) => {
                             let time = u64::try_from(received_at).map_err(|_| ErrorKind::Invariant)?;
                             let receipt = durable(rss_observation::Receipt::from_committed(fingerprint, time, &wire))?;
+                            if receipt.decision.outcome().is_applicable() != applicable {
+                                return Err(ErrorKind::Invariant.into());
+                            }
                             Ok(LookupOutcome::Found(Box::new(receipt)))
                         }
                         None => Ok(LookupOutcome::Expired(fingerprint)),
