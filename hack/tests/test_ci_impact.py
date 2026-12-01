@@ -811,6 +811,34 @@ pub use cases::shared::Original;
         _, driver, inputs = select(("M", webhook), ("M", "crates/testkit/src/containers/postgres.rs"))
         self.assertEqual((driver, inputs), ("all()", ()))
 
+    def test_timeseries_provider_scopes_follow_private_and_shared_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        pg = "crates/timeseries-postgres/src/"
+        ch = "crates/timeseries-clickhouse/src/"
+
+        def selected(*changes):
+            with patch.object(impact, "changed_paths", return_value=changes):
+                _, _, _, expression, _ = impact.select(RSS_ROOT, "HEAD", "HEAD")
+            return expression
+
+        write = selected(("M", pg + "prepare.rs"))
+        self.assertIn("package(=timeseries-postgres-integration) and test(", write)
+        self.assertIn("timescale::native_unknown_", write)
+        self.assertNotIn("aggregation::", write)
+        self.assertNotIn("timeseries-clickhouse-integration", write)
+        native = selected(("M", pg + "maintain/native.rs"))
+        self.assertIn("examples::timescale_", native)
+        self.assertNotIn("writing::", native)
+
+        moved = selected(("D", ch + "page.rs"), ("A", ch + "write/publication.rs"))
+        self.assertIn("package(=timeseries-clickhouse-integration) and test(", moved)
+        for prefix in ("crash::", "regressions::(pages", "transport::", "lifecycle::"):
+            self.assertIn(prefix, moved)
+        shared = selected(("M", ch + "page.rs"), ("M", ch + "control.rs"))
+        self.assertEqual(shared, "all()")
+
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")
         _, added = self.repo.select(head=head)
