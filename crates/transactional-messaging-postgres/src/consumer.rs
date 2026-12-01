@@ -218,11 +218,15 @@ pub(crate) async fn execute_transaction<
                 .settle_local_in(&mut tx, source, disposition, claim.identity.group())
                 .await
                 .map_err(PgConsumerEffectFailure::infrastructure)?;
-            if disposition == TerminalDisposition::Succeeded {
-                effect
-                    .after_local_publish(&mut tx, message)
-                    .await
-                    .map_err(PgConsumerEffectFailure::infrastructure)?;
+            if disposition == TerminalDisposition::Succeeded
+                && let Err(error) = effect.after_local_publish(&mut tx, message).await
+            {
+                if error.kind()
+                    == rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost
+                {
+                    return Ok(None);
+                }
+                return Err(PgConsumerEffectFailure::infrastructure(error));
             }
         }
         Ok(disposition)

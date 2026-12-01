@@ -1254,7 +1254,7 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     let p = Fixture::projection_for(
         f.worker.clone(),
         after_publish::EffectWithPublication {
-            fail: false.into(),
+            fail: Arc::default(),
             dr: true,
         },
         domain()?,

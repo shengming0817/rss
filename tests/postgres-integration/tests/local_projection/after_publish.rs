@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct EffectWithPublication {
     pub(super) dr: bool,
-    pub(super) fail: std::sync::atomic::AtomicBool,
+    pub(super) fail: Arc<std::sync::Mutex<Option<PgError>>>,
 }
 impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
     async fn apply(
@@ -55,8 +55,8 @@ impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
             })
         })
         .await?;
-        if self.fail.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            return Err(sqlx::Error::Protocol("dependent update failed".into()).into());
+        if let Some(error) = self.fail.lock().unwrap().take() {
+            return Err(error);
         }
         Ok(())
     }
@@ -65,10 +65,19 @@ impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
 pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
     let id = "dependent-update";
     f.append(id, "dependent").await?;
+    let fenced = || {
+        rss_transactional_messaging::error::MessagingError::new(
+            rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost,
+            std::io::Error::other("dependent owner fenced"),
+        )
+        .into()
+    };
+    let transient = || sqlx::Error::Protocol("dependent update failed".into()).into();
+    let fail = Arc::new(std::sync::Mutex::new(Some(fenced())));
     let p = Fixture::projection_for(
         f.worker.clone(),
         EffectWithPublication {
-            fail: true.into(),
+            fail: fail.clone(),
             dr: false,
         },
         MessagingDomain::parse("dependent")?,
@@ -87,6 +96,11 @@ pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
             .await?,
         )
     };
+    assert_eq!(attempt_status(poll().await?)?, Status::Fenced);
+    assert_eq!(f.state(id).await?, (0, 0, None, "publishing".into()));
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
+    *fail.lock().unwrap() = Some(transient());
     assert_eq!(
         attempt_status(poll().await?)?,
         Status::InfrastructureTransient
@@ -116,6 +130,24 @@ pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
         .execute(&f.owner)
         .await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',retry_after=clock_timestamp() WHERE message_id=$1")
+        .bind(id).execute(&f.owner).await?;
+    *fail.lock().unwrap() = Some(fenced());
+    assert_eq!(attempt_status(poll().await?)?, Status::Fenced);
+    assert_eq!(
+        f.state(id).await?,
+        (1, 0, Some("succeeded".into()), "publishing".into())
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
+    *fail.lock().unwrap() = Some(transient());
+    assert_eq!(
+        attempt_status(poll().await?)?,
+        Status::InfrastructureTransient
+    );
+    assert_eq!(
+        f.state(id).await?,
+        (1, 0, Some("succeeded".into()), "pending".into())
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=clock_timestamp() WHERE message_id=$1")
         .bind(id).execute(&f.owner).await?;
     assert_eq!(
         committed_projection(poll().await?)?.disposition(),
