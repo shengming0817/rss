@@ -1500,6 +1500,11 @@ async fn outbox_partition_head_scale_profile() -> anyhow::Result<()> {
     Box::pin(run(false, None, scale::profile_populations)).await
 }
 
+#[tokio::test]
+async fn outbox_partition_head_scale_sparse_due() -> anyhow::Result<()> {
+    Box::pin(run(false, None, scale::sparse_due)).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbox_partition_head_scale_long_prefix() -> anyhow::Result<()> {
     Box::pin(run(false, None, async |f| {

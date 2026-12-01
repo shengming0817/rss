@@ -117,8 +117,6 @@ def selection():
     requested = os.environ.get('CI_FILTER', 'all()')
     if requested != 'all()':
         d = {'full': True, 'packages': [], 'reasons': ['explicit-filter'], 'filter': requested, 'pg_inputs': []}
-    elif full:
-        d = {'full': True, 'packages': [], 'reasons': ['explicit-full'], 'filter': 'all()', 'pg_inputs': []}
     else:
         try:
             d = json.loads(run(['python3', 'hack/ci-impact.py', '--base', os.environ.get('CI_BASE', 'origin/develop'), '--head', os.environ.get('CI_HEAD', 'HEAD')], capture=True))
@@ -135,7 +133,13 @@ def selection():
             d = {'full': True, 'packages': [], 'reasons': ['invalid-selection'], 'filter': 'all()', 'pg_inputs': []}
         if d['full']:
             print('ci: workspace fallback: ' + ', '.join(d['reasons']), file=sys.stderr)
-    return d | {'coverage': d['full'] and d['filter'] == 'all()', 'deep': full, 'sha': run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip(),
+        scale = d['full'] or 'outbox-scale' in d['reasons']
+        if full:
+            d = d | {'full': True, 'packages': [], 'reasons': sorted(set(d['reasons']) | {'explicit-full'}),
+                     'filter': 'all()', 'pg_inputs': []}
+        if not scale:
+            d['filter'] = 'default()' if d['filter'] == 'all()' else f'({d["filter"]}) and default()'
+    return d | {'coverage': d['full'] and requested == 'all()', 'deep': full, 'sha': run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip(),
                 'base': os.environ.get('CI_BASE', 'origin/develop')}
 
 
@@ -164,7 +168,7 @@ def metadata_args(extracted):
 
 
 def inventory(arguments, expression='all()'):
-    data = json.loads(run(['cargo', 'nextest', 'list', *arguments, '-E', expression, '--message-format', 'json'], capture=True))
+    data = json.loads(run(['cargo', 'nextest', 'list', '--ignore-default-filter', *arguments, '-E', expression, '--message-format', 'json'], capture=True))
     return sorted([f'{binary}\t{name}' for binary, suite in data['rust-suites'].items()
                    for name, test in suite.get('testcases', {}).items()
                    if test['filter-match']['status'] == 'matches' and not test['ignored']])
@@ -322,7 +326,7 @@ def run_group(group, bundle, manifest, manifest_digest):
     try:
         if chosen['tests']:
             phase = 'test-run'
-            command = ['cargo', 'nextest', 'run', '--archive-file', str(bundle / 'tests.tar.zst'), '--workspace-remap', str(ROOT), '-E', chosen['filter'], '--no-fail-fast', '--no-tests', 'fail']
+            command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file', str(bundle / 'tests.tar.zst'), '--workspace-remap', str(ROOT), '-E', chosen['filter'], '--no-fail-fast', '--no-tests', 'fail']
             if group != 'unit':
                 command += ['--test-threads', '1']
             if group in integration_groups():

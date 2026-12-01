@@ -458,6 +458,21 @@ WEBHOOK = "rss-transactional-messaging-webhook"
 MESSAGE_PG = "rss-transactional-messaging-postgres"
 
 
+OUTBOX_SCALE_INPUTS = {
+    "crates/transactional-messaging-postgres/migrations/install.sql",
+    "crates/transactional-messaging-postgres/src/outbox.rs",
+    "crates/transactional-messaging-postgres/src/outbox_admission.rs",
+    "crates/transactional-messaging-postgres/src/outbox_storage_probe.sql",
+    "crates/transactional-messaging-postgres/src/projection.rs",
+    "crates/transactional-messaging-postgres/src/transaction.rs",
+    "crates/transactional-messaging/src/outbox.rs",
+    "crates/transactional-messaging-runtime/src/relay.rs",
+    "tests/postgres-integration/tests/local_projection.rs",
+    "tests/postgres-integration/tests/local_projection/scale.rs",
+    "tests/postgres-integration/tests/local_projection/claim_progress.rs",
+}
+
+
 def adapter_input(path: str) -> str | None:
     parent, _, name = path.rpartition("/")
     if parent == "crates/transactional-messaging-webhook/src" and name in {
@@ -559,7 +574,13 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
         packages = package_closure(after | surviving, reverse).intersection(reverse)
         expression, inputs = ("all()", ()) if cargo_changed else provider_filter(
             current, packages, package_closure(whole, reverse), adapters, pg_inputs)
-        return False, packages, {"package-change"}, expression, inputs
+        reasons = {"package-change"}
+        if any(path in OUTBOX_SCALE_INPUTS or path.startswith((
+            "crates/transactional-messaging-postgres/src/outbox/",
+            "crates/transactional-messaging-runtime/src/relay/",
+        )) for _, path in changes):
+            reasons.add("outbox-scale")
+        return False, packages, reasons, expression, inputs
 
 
 def main() -> None:

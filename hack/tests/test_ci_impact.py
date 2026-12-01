@@ -784,10 +784,11 @@ pub use cases::shared::Original;
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(impact)
-        def select(*changes):
+        def select(*changes, scale=False):
             with patch.object(impact, "changed_paths", return_value=changes):
-                full, packages, _, expression, inputs = impact.select(RSS_ROOT, "HEAD", "HEAD")
+                full, packages, reasons, expression, inputs = impact.select(RSS_ROOT, "HEAD", "HEAD")
             self.assertFalse(full)
+            self.assertEqual("outbox-scale" in reasons, scale)
             return packages, expression, inputs
 
         packages, expression, inputs = select(("M", path))
@@ -801,12 +802,13 @@ pub use cases::shared::Original;
         schema = "crates/transactional-messaging-postgres/migrations/install.sql"
         _, webhook_only, _ = select(("M", webhook))
         self.assertEqual(webhook_only, "not package(/-integration$/) or package(=webhook-integration)")
-        _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path))
+        select(("M", "crates/transactional-messaging-postgres/src/outbox.rs"), scale=True)
+        _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path), scale=True)
         self.assertFalse(inputs)
         for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "ledger-postgres", "identity-postgres"):
             self.assertIn(f"package(={provider}-integration)", postgres.split(" or "))
         self.assertNotIn("timeseries-clickhouse", postgres)
-        _, moved, _ = select(("D", transaction), ("A", webhook))
+        _, moved, _ = select(("D", transaction), ("A", webhook), scale=True)
         self.assertEqual(moved, postgres)
         _, driver, inputs = select(("M", webhook), ("M", "crates/testkit/src/containers/postgres.rs"))
         self.assertEqual((driver, inputs), ("all()", ()))

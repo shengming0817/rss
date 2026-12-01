@@ -113,6 +113,77 @@ pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One due head among future retries. Top-level function buffers include the SQL
+/// executed inside the SECURITY DEFINER functions, including both wakeup probes.
+pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
+    const CLAIM: &str = "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
+    const WAKE: &str = "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
+    install_explain(f).await?;
+    let mut baseline = [0; 2];
+    for (start, population) in [(0, 100), (100, 10_000)] {
+        append(f, "sparse", start, population - start, population).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp()+interval '1 day' WHERE message_id<>'sparse-0' AND retry_after<=statement_timestamp()")
+            .execute(&f.owner).await?;
+        let plan = explain(f, &format!("1 due / {population} active")).await?;
+        assert_eq!(plan["Actual Rows"].as_u64(), Some(1));
+
+        let mut tx = f.raw_worker.begin().await?;
+        let (due, next): (bool, Option<i64>) = sqlx::query_as(WAKE)
+            .bind(tenant().to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        assert!(due && next.is_some_and(|us| us > 0));
+        let claimed: Vec<String> = sqlx::query_scalar(CLAIM)
+            .bind(tenant().to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+        assert_eq!(claimed, ["sparse-0"]);
+        tx.rollback().await?;
+
+        for (index, (name, sql)) in [("claim", CLAIM), ("wakeup", WAKE)].into_iter().enumerate() {
+            let mut blocks = Vec::new();
+            for attempt in 0..4 {
+                let mut tx = f.raw_worker.begin().await?;
+                let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"
+                )))
+                .bind(tenant().to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.rollback().await?;
+                let root = &plan[0]["Plan"];
+                let buffers = |field: &str| {
+                    root[field]
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("missing {field} in {root}"))
+                };
+                let visited = buffers("Shared Hit Blocks")? + buffers("Shared Read Blocks")?;
+                assert_eq!(root["Actual Rows"].as_u64(), Some(1));
+                assert!(visited > 0);
+                if attempt > 0 {
+                    println!(
+                        "sparse-due operation={name} population={population} shared_blocks={visited} elapsed_ms={}",
+                        plan[0]["Execution Time"]
+                    );
+                    blocks.push(visited);
+                }
+            }
+            blocks.sort_unstable();
+            if start == 0 {
+                baseline[index] = blocks[1];
+            } else {
+                assert!(
+                    blocks[1] <= baseline[index] * 8 + 128,
+                    "{name} work grew with future heads: {} -> {}",
+                    baseline[index],
+                    blocks[1]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // A fixed read-only query runs with the same service login and effective relay role as claim.
 // No generic SQL execution or broader table grants are exposed to the consumer fixture.
 pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
