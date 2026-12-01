@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct EffectWithPublication {
     pub(super) dr: bool,
-    pub(super) fail: Arc<std::sync::Mutex<Option<PgError>>>,
+    pub(super) fail: Arc<tokio::sync::Mutex<Option<PgError>>>,
 }
 impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
     async fn apply(
@@ -55,64 +55,74 @@ impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
             })
         })
         .await?;
-        if let Some(error) = self.fail.lock().unwrap().take() {
+        if let Some(error) = self.fail.lock().await.take() {
             return Err(error);
         }
         Ok(())
     }
 }
 
-pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
-    let id = "dependent-update";
-    f.append(id, "dependent").await?;
-    let fenced = || {
+const ID: &str = "dependent-update";
+type Projection = PgLocalProjection<EffectWithPublication, Key>;
+
+async fn poll(p: &Projection) -> Result<PgProjectionOutcome, PgError> {
+    only(
+        collect_batch(p.project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        ))
+        .await?,
+    )
+}
+
+async fn check_rollbacks(
+    f: &Fixture,
+    p: &Projection,
+    fail: &tokio::sync::Mutex<Option<PgError>>,
+    existing: bool,
+) -> anyhow::Result<()> {
+    let first_effect = i64::from(existing);
+    let inbox = existing.then(|| String::from("succeeded"));
+    *fail.lock().await = Some(
         rss_transactional_messaging::error::MessagingError::new(
             rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost,
             std::io::Error::other("dependent owner fenced"),
         )
-        .into()
-    };
-    let transient = || sqlx::Error::Protocol("dependent update failed".into()).into();
-    let fail = Arc::new(std::sync::Mutex::new(Some(fenced())));
-    let p = Fixture::projection_for(
-        f.worker.clone(),
-        EffectWithPublication {
-            fail: fail.clone(),
-            dr: false,
-        },
-        MessagingDomain::parse("dependent")?,
-        group()?,
-    )
-    .await?;
-    let poll = async || {
-        only(
-            collect_batch(p.project_batch(
-                crate::execution(tenant(), 1),
-                &Validator,
-                NonZeroUsize::MIN,
-                deadline(),
-                Duration::from_secs(5),
-            ))
-            .await?,
-        )
-    };
-    assert_eq!(attempt_status(poll().await?)?, Status::Fenced);
-    assert_eq!(f.state(id).await?, (0, 0, None, "publishing".into()));
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
-    sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
-    *fail.lock().unwrap() = Some(transient());
+        .into(),
+    );
+    assert_eq!(attempt_status(poll(p).await?)?, Status::Fenced);
     assert_eq!(
-        attempt_status(poll().await?)?,
+        f.state(ID).await?,
+        (first_effect, 0, inbox.clone(), "publishing".into())
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1")
+        .bind(ID).execute(&f.owner).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp() WHERE message_id=$1 AND disposition IS NULL")
+        .bind(ID).execute(&f.owner).await?;
+
+    *fail.lock().await = Some(sqlx::Error::Protocol("dependent update failed".into()).into());
+    assert_eq!(
+        attempt_status(poll(p).await?)?,
         Status::InfrastructureTransient
     );
-    assert_eq!(f.state(id).await?, (0, 0, None, "pending".into()));
+    assert_eq!(
+        f.state(ID).await?,
+        (first_effect, 0, inbox, "pending".into())
+    );
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=clock_timestamp() WHERE message_id=$1")
-        .bind(id).execute(&f.owner).await?;
+        .bind(ID).execute(&f.owner).await?;
+    Ok(())
+}
+
+async fn unknown_commit(f: &Fixture, p: &Projection) -> anyhow::Result<()> {
     p.inject_next_projection_fault(
         PgTransactionFault::CommitUnknownAfterAck,
         std::future::ready(()),
     )?;
-    let recovery = uncertain_projection(poll().await?)?;
+    let recovery = uncertain_projection(poll(p).await?)?;
     assert_eq!(
         p.resolve(&recovery, deadline())
             .await?
@@ -120,41 +130,42 @@ pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
         Some(TerminalDisposition::Succeeded)
     );
     assert_eq!(
-        f.state(id).await?,
+        f.state(ID).await?,
         (1, 1, Some("succeeded".into()), "published".into())
     );
-    // A prior Inbox success can predate local publication. Recreate that state and
-    // require the publication step to run without repeating the original effect.
+    Ok(())
+}
+
+pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
+    f.append(ID, "dependent").await?;
+    let fail = Arc::default();
+    let p = Fixture::projection_for(
+        f.worker.clone(),
+        EffectWithPublication {
+            fail: Arc::clone(&fail),
+            dr: false,
+        },
+        MessagingDomain::parse("dependent")?,
+        group()?,
+    )
+    .await?;
+    check_rollbacks(f, &p, &fail, false).await?;
+    unknown_commit(f, &p).await?;
+
+    // An existing successful Inbox may predate local source settlement.
     sqlx::query("DELETE FROM public.effect_b WHERE id=$1")
-        .bind(id)
+        .bind(ID)
         .execute(&f.owner)
         .await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',retry_after=clock_timestamp() WHERE message_id=$1")
-        .bind(id).execute(&f.owner).await?;
-    *fail.lock().unwrap() = Some(fenced());
-    assert_eq!(attempt_status(poll().await?)?, Status::Fenced);
+        .bind(ID).execute(&f.owner).await?;
+    check_rollbacks(f, &p, &fail, true).await?;
     assert_eq!(
-        f.state(id).await?,
-        (1, 0, Some("succeeded".into()), "publishing".into())
-    );
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id=$1").bind(id).execute(&f.owner).await?;
-    *fail.lock().unwrap() = Some(transient());
-    assert_eq!(
-        attempt_status(poll().await?)?,
-        Status::InfrastructureTransient
-    );
-    assert_eq!(
-        f.state(id).await?,
-        (1, 0, Some("succeeded".into()), "pending".into())
-    );
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=clock_timestamp() WHERE message_id=$1")
-        .bind(id).execute(&f.owner).await?;
-    assert_eq!(
-        committed_projection(poll().await?)?.disposition(),
+        committed_projection(poll(&p).await?)?.disposition(),
         TerminalDisposition::Succeeded
     );
     assert_eq!(
-        f.state(id).await?,
+        f.state(ID).await?,
         (1, 1, Some("succeeded".into()), "published".into())
     );
     Ok(())
