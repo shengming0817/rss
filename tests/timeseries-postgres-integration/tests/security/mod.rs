@@ -235,10 +235,7 @@ async fn cancelled_writer_and_exhausted_pool_recover_by_original_identity() -> a
     f.register(&d).await?;
     let b = batch("cancel", vec![sample(&d, "cancel", 1, 1)?])?;
     let request = Authorized::<Batch>::verify(&authority(TENANT)?, b.clone())?;
-    let mut occupied = Vec::new();
-    for _ in 0..f.pool.options().get_max_connections() {
-        occupied.push(f.pool.acquire().await?);
-    }
+    let occupied = f.occupy_runtime_pool().await?;
     assert_eq!(
         f.store
             .write(
@@ -330,10 +327,7 @@ async fn waiting_for_the_pool_spends_the_transaction_watchdog() -> anyhow::Resul
         &authority(TENANT)?,
         batch("wait", vec![sample(&d, "a", 1, 1)?])?,
     )?;
-    let mut occupied = Vec::new();
-    for _ in 0..f.pool.options().get_max_connections() {
-        occupied.push(f.pool.acquire().await?);
-    }
+    let mut occupied = f.occupy_runtime_pool().await?;
     let mut lock = f.admin.begin().await?;
     sqlx::query("SELECT 1 FROM rss_timeseries.namespaces FOR UPDATE")
         .execute(&mut *lock)

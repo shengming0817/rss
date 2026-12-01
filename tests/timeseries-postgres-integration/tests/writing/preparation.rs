@@ -185,10 +185,7 @@ async fn saturate_and_drain(
     let full = f.store.available_preparation();
     let cutoff = deadline()?;
     let queued = single_write(d, "queued")?;
-    let mut occupied = Vec::new();
-    for _ in 0..f.pool.options().get_max_connections() {
-        occupied.push(f.pool.acquire().await?);
-    }
+    let occupied = f.occupy_runtime_pool().await?;
     let mut active = Box::pin(f.store.write(&queued, cutoff));
     let mut waiting = Box::pin(f.store.write(&queued, cutoff));
     pending(active.as_mut()).await?;

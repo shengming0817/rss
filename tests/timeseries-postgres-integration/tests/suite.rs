@@ -293,6 +293,15 @@ impl Fixture {
         assert_eq!(replay.replay_until(), stored.replay_until());
         Ok(())
     }
+    async fn occupy_runtime_pool(
+        &self,
+    ) -> anyhow::Result<Vec<sqlx::pool::PoolConnection<sqlx::Postgres>>> {
+        let mut occupied = Vec::new();
+        for _ in 0..self.pool.options().get_max_connections() {
+            occupied.push(self.pool.acquire().await?);
+        }
+        Ok(occupied)
+    }
     async fn count(&self) -> anyhow::Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT count(*) FROM rss_timeseries.samples")
