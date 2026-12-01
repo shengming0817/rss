@@ -203,3 +203,60 @@ impl<W: Write> Write for Count<W> {
         self.writer.flush()
     }
 }
+
+/// Attribute a recorded wait to slots, bytes, queue order, and wakeup, respectively.
+pub fn wait_parts(samples: &[CapacitySample], wait: &PreparationWait) -> [Duration; 4] {
+    let mut parts = [Duration::ZERO; 4];
+    let first = samples
+        .partition_point(|s| s.at <= wait.queued)
+        .saturating_sub(1);
+    let mut from = wait.queued;
+    for (i, s) in samples[first..].iter().enumerate() {
+        if from >= wait.granted {
+            break;
+        }
+        let until = samples
+            .get(first + i + 1)
+            .map_or(wait.granted, |s| s.at.min(wait.granted));
+        let reason = if s.slots == 0 {
+            0
+        } else if s.bytes < wait.weight {
+            1
+        } else {
+            2
+        };
+        parts[reason] += until - from;
+        from = until;
+    }
+    parts[3] = wait.resumed - wait.granted;
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wait_attribution_splits_resource_changes_and_wakeup() {
+        let start = observed_now();
+        let at = |n| start + Duration::from_millis(n);
+        let samples =
+            [(0, 0, 0), (2, 1, 1), (5, 1, 4), (9, 0, 0)].map(|(n, slots, bytes)| CapacitySample {
+                at: at(n),
+                slots,
+                bytes,
+                queued: 1,
+                granted: 0,
+            });
+        let w = PreparationWait {
+            class: Some("small"),
+            weight: 3,
+            queued: start,
+            granted: at(9),
+            resumed: at(14),
+        };
+        assert_eq!(
+            wait_parts(&samples, &w),
+            [2, 3, 4, 5].map(Duration::from_millis)
+        );
+    }
+}

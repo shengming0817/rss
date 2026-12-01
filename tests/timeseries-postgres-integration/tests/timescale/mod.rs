@@ -46,7 +46,12 @@ async fn single_slot(name: &str, profile: StorageProfile) -> anyhow::Result<Fixt
 
 async fn check_write_admission(f: &Fixture, d: &Definition, b: &Batch) -> anyhow::Result<()> {
     // Encoding yields before a transaction for this multi-chunk batch.
-    let holder = batch("holder", (0..64).map(|i| sample(d, &format!("held-{i}"), i, 1)).collect::<anyhow::Result<_>>()?)?;
+    let holder = batch(
+        "holder",
+        (0..64)
+            .map(|i| sample(d, &format!("held-{i}"), i, 1))
+            .collect::<anyhow::Result<_>>()?,
+    )?;
     let mut held = Box::pin(f.write(&holder));
     tokio::select! { biased;
         r = &mut held => anyhow::bail!("holder completed during preparation: {r:?}"),

@@ -1228,14 +1228,6 @@ async fn hold_last_ignores_pruned_history_outside_its_contribution_window() -> a
         serde_json::to_value(raw.buckets)?,
         serde_json::to_value(cached.buckets)?
     );
-    // A predecessor exactly at the hold horizon may affect a transition at the
-    // window start, but contributes no zero-length segment.
-    confirmed(
-        f.write(&batch("boundary", vec![point("boundary", 90)?])?)
-            .await?,
-    )?;
-    f.store.aggregate(&q, None, deadline()?).await?;
-    recompute(&f, "boundary-cache", &q).await?;
     Ok(())
 }
 

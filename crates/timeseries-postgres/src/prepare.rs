@@ -396,6 +396,36 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_head_grants_successor_and_dropping_unread_grant_returns_its_charge()
+    -> anyhow::Result<()> {
+        let capacity = capacity(2);
+        let active = capacity
+            .acquire_weight(8)
+            .now_or_never()
+            .ok_or(Error::Invariant)??;
+        let mut head = Box::pin(capacity.acquire_weight(9));
+        assert!(pending(head.as_mut()));
+        drop(
+            capacity
+                .acquire_weight(2)
+                .now_or_never()
+                .ok_or(Error::Invariant)??,
+        );
+        let mut next = Box::pin(capacity.acquire_weight(2));
+        assert!(pending(next.as_mut()));
+        drop(head);
+        {
+            let state = capacity.lock();
+            assert_eq!((state.slots, state.bytes, state.waiting.len()), (0, 0, 0));
+        }
+        drop(next);
+        drop(active);
+        let state = capacity.lock();
+        assert_eq!((state.slots, state.bytes, state.waiting.len()), (2, 10, 0));
+        Ok(())
+    }
+
+    #[test]
     fn close_drains_unpolled_waiters_and_preserves_only_granted_capacity() -> anyhow::Result<()> {
         let capacity = capacity(2);
         let active = capacity

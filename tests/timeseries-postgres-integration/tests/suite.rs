@@ -271,7 +271,8 @@ impl Fixture {
     }
     async fn check_original_replay(&self, b: &Batch) -> anyhow::Result<()> {
         let q = Authorized::<ReceiptQuery>::verify(
-            &authority(&b.stream().scope().tenant().to_string())?, receipt_query(b)?,
+            &authority(&b.stream().scope().tenant().to_string())?,
+            receipt_query(b)?,
         )?;
         let Lookup::Found(stored) = self.store.receipt(&q, deadline()?).await? else {
             anyhow::bail!("original receipt missing");
@@ -283,7 +284,10 @@ impl Fixture {
             assert_eq!(receipt.identity().stream, *b.stream());
             assert_eq!(receipt.identity().batch_id, *b.id());
             assert_eq!(receipt.identity().digest, b.digest()?);
-            assert_eq!((receipt.new_samples() as usize, receipt.replayed_samples()), (b.samples().len(), 0));
+            assert_eq!(
+                (receipt.new_samples() as usize, receipt.replayed_samples()),
+                (b.samples().len(), 0)
+            );
         }
         assert_eq!(replay.received_at(), stored.received_at());
         assert_eq!(replay.replay_until(), stored.replay_until());

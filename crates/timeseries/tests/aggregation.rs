@@ -239,3 +239,24 @@ fn predecessor_cut_before_or_at_bucket_start_does_not_create_an_empty_interval()
     }
     Ok(())
 }
+
+#[test]
+fn hold_expiring_at_window_start_only_contributes_a_transition() -> anyhow::Result<()> {
+    let s = spec(Metric::Bool, CoveragePolicy::HoldLast(n(10)?))?;
+    let mut fold = SummaryBuilder::new(s.clone(), w(100, 110)?)?;
+    for (at, value) in [(90, true), (100, false)] {
+        fold.push(
+            sample(&s, at, Reading::Valid(Value::Bool(value)), None)?,
+            10,
+        )?;
+    }
+    let summary = fold.finish(10)?;
+    let timeline = summary.project(AggregateOp::Timeline)?;
+    assert!(
+        matches!(timeline.value, AggregateValue::StateSegments(v) if v.len() == 1 && v[0].window == w(100, 110)?)
+    );
+    assert!(
+        matches!(summary.project(AggregateOp::Transitions)?.value, AggregateValue::Transitions(v) if v.len() == 1 && v[0].at == t(100)?)
+    );
+    Ok(())
+}
