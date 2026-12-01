@@ -707,12 +707,29 @@ LANGUAGE sql STABLE AS $f$
   WHERE status='pending' AND (p_after IS NULL OR retry_after>p_after)
    AND (p_through IS NULL OR retry_after<=p_through) ORDER BY retry_after LIMIT p_take)
  UNION ALL
- (SELECT seq,NULL::uuid,greatest(retry_after,lease_until) FROM ordinary
-  WHERE status='publishing' AND claim_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint
-   AND claim_lineage=decode(current_setting('rss.storage_lineage',true),'hex')
-   AND (p_after IS NULL OR greatest(retry_after,lease_until)>p_after)
-   AND (p_through IS NULL OR greatest(retry_after,lease_until)<=p_through)
-  ORDER BY greatest(retry_after,lease_until) LIMIT p_take)
+ -- Keep lease-time ordering and its limit inside each expression-index branch.
+ (SELECT src.seq,NULL::uuid,greatest(src.retry_after,src.lease_until)
+  FROM rss_transactional_messaging.outbox src CROSS JOIN binding b
+  WHERE NOT b.original_only AND src.tenant_id=p_tenant AND src.domain=p_domain
+   AND (src.partition_head OR src.partition_key IS NULL) AND src.status='publishing'
+   AND (src.claim_epoch,src.claim_lineage)=(b.epoch,b.lineage)
+   AND (p_after IS NULL OR greatest(src.retry_after,src.lease_until)>p_after)
+   AND (p_through IS NULL OR greatest(src.retry_after,src.lease_until)<=p_through)
+   AND (SELECT true FROM current_dr d WHERE d.outbox_seq=src.seq
+    OR (d.partition_key=src.partition_key AND d.partition_seq<src.partition_seq) LIMIT 1) IS NULL
+  ORDER BY greatest(src.retry_after,src.lease_until) LIMIT p_take)
+ UNION ALL
+ (SELECT src.seq,NULL::uuid,greatest(src.retry_after,src.lease_until)
+  FROM rss_transactional_messaging.outbox src CROSS JOIN binding b
+  WHERE b.original_only AND src.tenant_id=p_tenant AND src.domain=p_domain
+   AND (src.partition_head OR src.partition_key IS NULL) AND src.status='publishing'
+   AND (src.source_epoch,src.source_target,src.source_lineage)=(b.epoch,b.target,b.lineage)
+   AND (src.claim_epoch,src.claim_lineage)=(b.epoch,b.lineage)
+   AND (p_after IS NULL OR greatest(src.retry_after,src.lease_until)>p_after)
+   AND (p_through IS NULL OR greatest(src.retry_after,src.lease_until)<=p_through)
+   AND (SELECT true FROM current_dr d WHERE d.outbox_seq=src.seq
+    OR (d.partition_key=src.partition_key AND d.partition_seq<src.partition_seq) LIMIT 1) IS NULL
+  ORDER BY greatest(src.retry_after,src.lease_until) LIMIT p_take)
  UNION ALL
  (SELECT stale.seq,NULL::uuid,stale.retry_after FROM generations g CROSS JOIN LATERAL (
    SELECT seq,retry_after FROM ordinary WHERE status='publishing' AND claim_epoch=g.epoch
@@ -776,12 +793,23 @@ LANGUAGE sql STABLE AS $f$
     AND (retry_after,seq)>(p_at,p_seq)
     AND retry_after<=p_through ORDER BY retry_after,seq LIMIT p_take)
   UNION ALL
-  (SELECT seq,NULL::uuid,greatest(retry_after,lease_until),1,true,partition_key,partition_seq
-   FROM bound_heads WHERE status='publishing'
-    AND claim_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint
-    AND claim_lineage=decode(current_setting('rss.storage_lineage',true),'hex')
-    AND (greatest(retry_after,lease_until),seq)>(p_at,CASE WHEN p_lane<1 AND p_seq>0 THEN p_seq-1 ELSE p_seq END)
-    AND greatest(retry_after,lease_until)<=p_through ORDER BY greatest(retry_after,lease_until),seq LIMIT p_take)
+ -- The active lease lane must seek the expression index before merging scope branches.
+  (SELECT src.seq,NULL::uuid,greatest(src.retry_after,src.lease_until),1,true,src.partition_key,src.partition_seq
+   FROM rss_transactional_messaging.outbox src CROSS JOIN binding b
+   WHERE NOT b.original_only AND src.tenant_id=p_tenant AND src.domain=p_domain
+    AND (src.partition_head OR src.partition_key IS NULL) AND src.status='publishing'
+    AND (src.claim_epoch,src.claim_lineage)=(b.epoch,b.lineage)
+    AND (greatest(src.retry_after,src.lease_until),src.seq)>(p_at,CASE WHEN p_lane<1 AND p_seq>0 THEN p_seq-1 ELSE p_seq END)
+    AND greatest(src.retry_after,src.lease_until)<=p_through ORDER BY greatest(src.retry_after,src.lease_until),src.seq LIMIT p_take)
+  UNION ALL
+  (SELECT src.seq,NULL::uuid,greatest(src.retry_after,src.lease_until),1,true,src.partition_key,src.partition_seq
+   FROM rss_transactional_messaging.outbox src CROSS JOIN binding b
+   WHERE b.original_only AND src.tenant_id=p_tenant AND src.domain=p_domain
+    AND (src.partition_head OR src.partition_key IS NULL) AND src.status='publishing'
+    AND (src.source_epoch,src.source_target,src.source_lineage)=(b.epoch,b.target,b.lineage)
+    AND (src.claim_epoch,src.claim_lineage)=(b.epoch,b.lineage)
+    AND (greatest(src.retry_after,src.lease_until),src.seq)>(p_at,CASE WHEN p_lane<1 AND p_seq>0 THEN p_seq-1 ELSE p_seq END)
+    AND greatest(src.retry_after,src.lease_until)<=p_through ORDER BY greatest(src.retry_after,src.lease_until),src.seq LIMIT p_take)
   UNION ALL
   (SELECT seq,NULL::uuid,retry_after,2,
     (claim_epoch,claim_lineage) IS DISTINCT FROM (nullif(current_setting('rss.execution_epoch',true),'')::bigint,decode(current_setting('rss.storage_lineage',true),'hex')),partition_key,partition_seq
