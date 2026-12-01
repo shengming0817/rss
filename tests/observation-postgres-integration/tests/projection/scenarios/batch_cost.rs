@@ -111,7 +111,7 @@ async fn observation_batch_sql_cost() -> anyhow::Result<()> {
             (all.last().map(|e| e.as_ref().position()), EVENTS)
         );
         assert_eq!(
-            values(&f, mode, "cost").await?,
+            values(&f, TENANT, mode, "cost").await?,
             vec![("key".into(), vec![24])]
         );
         let mut receipts: Vec<(String,Vec<u8>)> = sqlx::query_as("SELECT event_id,fingerprint FROM rss_projection.receipts WHERE generation=$1 AND event_id NOT LIKE 'history-%'").bind(mode).fetch_all(&f.admin).await?;

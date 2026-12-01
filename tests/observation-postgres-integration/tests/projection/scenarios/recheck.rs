@@ -139,7 +139,7 @@ async fn reclaim_after_first_effect_rolls_back_all_eight() -> anyhow::Result<()>
             ReceiptStatus::Pending(checkpoint)
         );
     }
-    assert!(values(&f, "mid-page", "cost").await?.is_empty());
+    assert!(values(&f, TENANT, "mid-page", "cost").await?.is_empty());
     assert_eq!(
         source.bounds(&control).await?.expired_through,
         Some(Position::new(8)?)
@@ -188,7 +188,7 @@ async fn changed_receipt_uses_current_row_and_retries_atomically() -> anyhow::Re
         .context("changed transition")?;
     assert_restore_error(&e, rss_projection::ErrorKind::Rejected, Position::new(2)?)?;
     assert_eq!(exec.checkpoint(&control).await?.position, None);
-    assert!(values(&f, "changed-receipt", "inside").await?.is_empty());
+    assert!(values(&f, TENANT, "changed-receipt", "inside").await?.is_empty());
     sqlx::query("UPDATE rss_observation.batches SET decision=$1 WHERE log_position=2")
         .bind(saved)
         .execute(&f.admin)
@@ -291,7 +291,7 @@ async fn exact_reference_is_checked_against_current_identity_and_tenant() -> any
 #[tokio::test]
 async fn bounded_prefix_releases_records_and_resumes_at_exact_position() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
-    read_cost::seed_page(&f, "mixed").await?;
+    read_cost::seed_page(&f, TENANT, "mixed").await?;
     let clock = ProjectionClock(rss_observation::Clock::now(&Clock));
     let cancel = tokio_util::sync::CancellationToken::new();
     let control = Control::new(&clock, Duration::from_secs(90), &cancel);
