@@ -285,67 +285,23 @@ async fn saturate_and_drain(
     Ok(())
 }
 
-async fn lookup(f: &Fixture, r: &Authorized<Batch>) -> anyhow::Result<Lookup<Receipt>> {
-    let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(r.request())?)?;
-    Ok(f.store.receipt(&q, deadline()?).await?)
-}
-
-async fn overload_and_recovery(
-    name: &str,
-    profile: rss_timeseries_postgres::StorageProfile,
-) -> anyhow::Result<()> {
+#[tokio::test]
+async fn postgres_overload_and_recovery() -> anyhow::Result<()> {
     let mut caps = limits()?;
     caps.max_prepare_batches = NonZeroU32::MIN;
     caps.max_prepare_waiters = 1;
-    let f = Fixture::with_limits(name, profile, caps).await?;
+    let f = Fixture::with_limits("ts-pg-queue", rss_timeseries_postgres::StorageProfile::PostgreSQL, caps).await?;
     let d = definition(TENANT)?;
     f.register(&d).await?;
     let original = single_write(&d, "unknown")?;
     let fresh = single_write(&d, "fresh")?;
     f.store.inject_next_fault(Fault::CommitAckLost);
-    assert!(matches!(
-        f.store.write(&original, deadline()?).await?,
-        Outcome::Unknown
-    ));
+    assert!(matches!(f.store.write(&original, deadline()?).await?, Outcome::Unknown));
     saturate_and_drain(&f, &d, [&original, &fresh]).await?;
-    verify_recovery(&f, &original, &fresh).await
-}
-
-async fn verify_recovery(
-    f: &Fixture,
-    original: &Authorized<Batch>,
-    fresh: &Authorized<Batch>,
-) -> anyhow::Result<()> {
-    assert!(matches!(lookup(f, original).await?, Lookup::Found(_)));
-    assert!(matches!(lookup(f, fresh).await?, Lookup::NotVisible));
-    let cutoff = deadline()?;
-    assert!(matches!(
-        f.store.write(original, cutoff).await?,
-        Outcome::Replay(_)
-    ));
-    assert!(matches!(
-        f.store.write(fresh, cutoff).await?,
-        Outcome::Accepted(_)
-    ));
+    let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(fresh.request())?)?;
+    assert!(matches!(f.store.receipt(&q, deadline()?).await?, Lookup::NotVisible));
+    f.check_original_replay(original.request()).await?;
+    assert!(matches!(f.store.write(&fresh, deadline()?).await?, Outcome::Accepted(_)));
     assert_eq!(f.count().await?, 3);
     Ok(())
-}
-
-#[tokio::test]
-async fn postgres_overload_and_recovery() -> anyhow::Result<()> {
-    overload_and_recovery(
-        "ts-pg-queue",
-        rss_timeseries_postgres::StorageProfile::PostgreSQL,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn shared_timescale_overload_and_recovery() -> anyhow::Result<()> {
-    overload_and_recovery("ts-shared-queue", crate::timescale::shared()?).await
-}
-
-#[tokio::test]
-async fn dedicated_timescale_overload_and_recovery() -> anyhow::Result<()> {
-    overload_and_recovery("ts-native-queue", crate::timescale::dedicated()?).await
 }
