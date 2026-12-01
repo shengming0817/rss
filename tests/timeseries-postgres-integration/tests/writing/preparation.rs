@@ -164,6 +164,19 @@ fn single_write(d: &Definition, name: &str) -> anyhow::Result<Authorized<Batch>>
     Ok(Authorized::<Batch>::verify(&authority(TENANT)?, b)?)
 }
 
+async fn expire_waiter(f: &Fixture, queued: &Authorized<Batch>) -> anyhow::Result<()> {
+    let mut expiring = Box::pin(f.store.write(
+        queued,
+        Deadline::from_timeout(&Timer, Duration::from_secs(1))?,
+    ));
+    pending(expiring.as_mut()).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(expiring.await.err(), Some(Error::Deadline));
+    tokio::time::resume();
+    Ok(())
+}
+
 async fn saturate_and_drain(
     f: &Fixture,
     d: &Definition,
@@ -181,15 +194,7 @@ async fn saturate_and_drain(
     let mut waiting = Box::pin(f.store.write(&queued, cutoff));
     pending(active.as_mut()).await?;
     let phases = f.store.preparation_phases();
-    let mut expiring = Box::pin(f.store.write(
-        &queued,
-        Deadline::from_timeout(&Timer, Duration::from_secs(1))?,
-    ));
-    pending(expiring.as_mut()).await?;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(2)).await;
-    assert_eq!(expiring.await.err(), Some(Error::Deadline));
-    tokio::time::resume();
+    expire_waiter(f, &queued).await?;
     // The same request can now occupy the only waiting place, before any encoding.
     pending(waiting.as_mut()).await?;
     for req in rejected {
