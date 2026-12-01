@@ -84,7 +84,7 @@ async fn kill_staged_worker(f: &Fixture) -> anyhow::Result<()> {
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "observation_projection::process::worker_child",
+            "process::worker_child",
             "--nocapture",
         ])
         .env("OBS_HANDOFF_HOST", &params.host)

@@ -1,0 +1,28 @@
+[package]
+name = "observation-postgres-integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+futures.workspace = true
+rss-contract.workspace = true
+rss-examples = { path = "../../crates/examples", features = ["observation-handoff"] }
+rss-observation.workspace = true
+rss-observation-postgres = { workspace = true, features = ["integration", "projection-postgres"] }
+rss-projection.workspace = true
+rss-projection-postgres = { workspace = true, features = ["integration"] }
+rss-request-context.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
+stats_alloc = "0.1.10"
+tempfile.workspace = true
+testkit = { path = "../../crates/testkit", features = ["containers"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
+tokio-util.workspace = true
+tracing-subscriber.workspace = true

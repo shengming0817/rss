@@ -76,9 +76,9 @@ def main():
             )
             provider_consumer(
                 directory,
-                "postgres-integration",
-                "observation_projection",
-                "observation_projection::examples::example_consumer",
+                "observation-postgres-integration",
+                "projection",
+                "examples::example_consumer",
                 {
                     "RSS_OBSERVATION_INSTALL": "observation-install",
                     "RSS_OBSERVATION_EXAMPLE": "observation",
