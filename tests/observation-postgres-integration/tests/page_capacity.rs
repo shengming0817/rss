@@ -5,11 +5,11 @@
     dead_code,
     reason = "this executable uses only the shared Observation fixture setup"
 )]
-#[path = "observation_projection/fixture.rs"]
+#[path = "projection/fixture.rs"]
 mod fixture;
 #[path = "../../../crates/examples/src/observation/install.rs"]
 mod installer;
-#[path = "observation_projection/capacity_metrics.rs"]
+#[path = "page_capacity/metrics.rs"]
 mod metrics;
 
 use anyhow::{Context, ensure};

@@ -7,6 +7,7 @@ use rss_projection::{
 use rss_projection_postgres::{PgEffect, PgEffectOutcome, PgOperationError, PgTransaction};
 use rss_request_context::TenantId;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use std::os::unix::process::ExitStatusExt as _;
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 const CRASH_TENANT: &str = "00000000-0000-0000-0000-000000000073";
 pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
@@ -26,13 +27,7 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
         )
         .await?;
     kill_staged_worker(f).await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
-    )
-    .bind(CRASH_TENANT)
-    .fetch_one(&f.admin)
-    .await?;
-    assert_eq!(count, 0);
+    assert_fact_count(f, 0).await?;
     let execution = projection.projection(
         projection
             .takeover(&scope, &model::DEFINITION, &control)
@@ -49,13 +44,25 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
     .await
     .into_result()?;
     assert_eq!(report.applied, 1);
+    assert_eq!(
+        execution
+            .checkpoint(&control)
+            .await?
+            .position
+            .map(|p| p.get()),
+        Some(1)
+    );
+    assert_fact_count(f, 1).await
+}
+
+async fn assert_fact_count(f: &Fixture, expected: i64) -> anyhow::Result<()> {
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
     )
     .bind(CRASH_TENANT)
     .fetch_one(&f.admin)
     .await?;
-    assert_eq!(count, 1);
+    assert_eq!(count, expected);
     Ok(())
 }
 async fn seed_source(
@@ -83,8 +90,9 @@ async fn kill_staged_worker(f: &Fixture) -> anyhow::Result<()> {
     let params = f.server.params();
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
         .args([
+            "--ignored",
             "--exact",
-            "observation_projection::process::worker_child",
+            "process::worker_child",
             "--nocapture",
         ])
         .env("OBS_HANDOFF_HOST", &params.host)
@@ -98,17 +106,23 @@ async fn kill_staged_worker(f: &Fixture) -> anyhow::Result<()> {
         .spawn()?;
     let ready = tokio::time::timeout(Duration::from_secs(20), async {
         while !marker.exists() {
-            if child.try_wait()?.is_some() {
-                return Err(anyhow::anyhow!("worker exited before effect"));
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("worker exited before effect: {status}");
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    child.kill().await?;
-    child.wait().await?;
+    let kill = child.start_kill();
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     ready??;
+    kill?;
+    let status = status??;
+    anyhow::ensure!(
+        status.signal() == Some(libc::SIGKILL),
+        "expected worker to be killed, got {status}"
+    );
     Ok(())
 }
 struct CrashEffect {
@@ -133,10 +147,9 @@ impl PgEffect for CrashEffect {
     }
 }
 #[tokio::test]
+#[ignore = "spawned and killed by durable_handoff after staging the effect"]
 async fn worker_child() -> anyhow::Result<()> {
-    let Ok(marker) = std::env::var("OBS_HANDOFF_MARKER") else {
-        return Ok(());
-    }; // reason: only the parent crash scenario starts the child workload.
+    let marker = std::env::var("OBS_HANDOFF_MARKER")?;
     let options = PgConnectOptions::new()
         .host(&std::env::var("OBS_HANDOFF_HOST")?)
         .port(std::env::var("OBS_HANDOFF_PORT")?.parse()?)

@@ -3183,6 +3183,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "observation-postgres-integration"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "libc",
+ "rss-contract",
+ "rss-examples",
+ "rss-observation",
+ "rss-observation-postgres",
+ "rss-projection",
+ "rss-projection-postgres",
+ "rss-request-context",
+ "serde_json",
+ "sqlx",
+ "stats_alloc",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3558,10 +3582,6 @@ dependencies = [
  "rss-data-protection",
  "rss-diag-context",
  "rss-examples",
- "rss-observation",
- "rss-observation-postgres",
- "rss-projection",
- "rss-projection-postgres",
  "rss-request-context",
  "rss-runtime",
  "rss-transactional-messaging",
@@ -3571,8 +3591,6 @@ dependencies = [
  "rss-transactional-messaging-testkit",
  "serde_json",
  "sqlx",
- "stats_alloc",
- "tempfile",
  "testkit",
  "tokio",
  "tokio-util",
@@ -4210,7 +4228,6 @@ dependencies = [
  "anyhow",
  "aws-sdk-s3",
  "aws-smithy-http-client",
- "ipnet",
  "opentelemetry",
  "opentelemetry_sdk",
  "ring",
@@ -4242,7 +4259,6 @@ dependencies = [
  "rss-transactional-messaging-recovery-s3",
  "rss-transactional-messaging-runtime",
  "rss-transactional-messaging-testkit",
- "rss-transactional-messaging-webhook",
  "rumqttc-v5-next",
  "rustls",
  "rustls-pki-types",
@@ -6774,8 +6790,9 @@ dependencies = [
  "hmac 0.12.1",
  "ipnet",
  "rcgen",
+ "ring",
  "rss-contract",
- "rss-examples",
+ "rss-data-protection",
  "rss-request-context",
  "rss-transactional-messaging",
  "rss-transactional-messaging-postgres",
@@ -6783,6 +6800,7 @@ dependencies = [
  "rss-transactional-messaging-runtime",
  "rss-transactional-messaging-webhook",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",

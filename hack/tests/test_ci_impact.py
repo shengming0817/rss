@@ -792,7 +792,7 @@ pub use cases::shared::Original;
             return packages, expression, inputs
 
         packages, expression, inputs = select(("M", path))
-        self.assertEqual(packages, {"archive-integration", "postgres-integration"})
+        self.assertEqual(packages, {"archive-integration", "postgres-integration", "webhook-integration"})
         self.assertEqual(expression, "all()")
         self.assertEqual(set(inputs), {f"tests/postgres-integration/tests/{name}.rs"
                                        for name in ("dr", "local_projection", "recovery")})
@@ -800,8 +800,9 @@ pub use cases::shared::Original;
         webhook = "crates/transactional-messaging-webhook/src/signature.rs"
         transaction = "crates/transactional-messaging-postgres/src/transaction.rs"
         schema = "crates/transactional-messaging-postgres/migrations/install.sql"
-        _, webhook_only, _ = select(("M", webhook))
-        self.assertEqual(webhook_only, "not package(/-integration$/) or package(=webhook-integration)")
+        self.assertEqual(select(("M", webhook)), (
+            {"rss-transactional-messaging-webhook", "webhook-integration"}, "all()", (),
+        ))
         select(("M", "crates/transactional-messaging-postgres/src/outbox.rs"), scale=True)
         _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path), scale=True)
         self.assertFalse(inputs)

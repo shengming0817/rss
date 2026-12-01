@@ -18,7 +18,7 @@ async fn run() -> anyhow::Result<()> {
             eprintln!("external-provider-consumer PASS {binary}");
         }
         Err(std::env::VarError::NotPresent) => {
-            rss_examples::webhook::run(serde_json::from_value(input)?).await?
+            crate::scenario::run(serde_json::from_value(input)?).await?
         }
         Err(error) => return Err(error.into()),
     }

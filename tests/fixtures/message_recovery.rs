@@ -58,6 +58,7 @@ impl Aead for Key {
         Ok(Plaintext::new(plain.to_vec()))
     }
 }
+#[derive(Default)]
 pub struct Timer;
 #[allow(clippy::expect_used)] // reason: fixed test deadline.
 impl Timer {

@@ -19,11 +19,12 @@ fn up(key: &str, n: u8) -> anyhow::Result<Change> {
 }
 async fn values(
     f: &Fixture,
+    tenant: &str,
     generation: &str,
     coverage: &str,
 ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     Ok(sqlx::query_as("SELECT fact_key,value FROM public.observation_facts WHERE tenant_id=$1::uuid AND generation=$2 AND coverage=$3 ORDER BY fact_key")
-        .bind(TENANT).bind(generation).bind(coverage).fetch_all(&f.admin).await?)
+        .bind(tenant).bind(generation).bind(coverage).fetch_all(&f.admin).await?)
 }
 type ObsStore = rss_observation_postgres::PgStore<Clock>;
 type ObsSource = rss_observation_postgres::PgSource<Clock, rss_observation_postgres::LocalPages>;
@@ -163,7 +164,7 @@ async fn initial_projection(
     control: &Control<'_, ProjectionClock>,
 ) -> anyhow::Result<()> {
     assert_eq!(execution.checkpoint(control).await?.position, None);
-    assert!(values(f, "live", "inside").await?.is_empty());
+    assert!(values(f, TENANT, "live", "inside").await?.is_empty());
     let report = rss_projection::run(
         source.as_ref(),
         execution,
@@ -174,7 +175,7 @@ async fn initial_projection(
     .into_result()?;
     assert_eq!(report.applied, 2);
     assert_eq!(
-        values(f, "live", "inside").await?,
+        values(f, TENANT, "live", "inside").await?,
         vec![("a".into(), vec![3]), ("b".into(), vec![2])]
     );
     Ok(())
@@ -285,11 +286,11 @@ async fn recovered_projection(
     .into_result()?;
     assert_eq!(recovered.applied, 2);
     assert_eq!(
-        values(f, "live", "inside").await?,
+        values(f, TENANT, "live", "inside").await?,
         vec![("a".into(), vec![4])]
     );
     assert_eq!(
-        values(f, "live", "outside").await?,
+        values(f, TENANT, "live", "outside").await?,
         vec![("z".into(), vec![9])]
     );
     Ok(())
@@ -332,7 +333,7 @@ async fn fail_and_commit(
             .is_err()
     );
     assert_eq!(execution.checkpoint(&control).await?.position, checkpoint);
-    assert_eq!(values(f, "live", "inside").await?.len(), 1);
+    assert_eq!(values(f, TENANT, "live", "inside").await?.len(), 1);
     projection.inject_next_fault(PgFault::CommitUnknownAfterAck);
     assert!(
         execution
@@ -340,7 +341,7 @@ async fn fail_and_commit(
             .await
             .is_err()
     );
-    assert!(values(f, "live", "inside").await?.is_empty());
+    assert!(values(f, TENANT, "live", "inside").await?.is_empty());
     Ok(())
 }
 async fn resumed_projection(
@@ -375,7 +376,7 @@ async fn resumed_projection(
     let retry = store.receive(first, deadline()).await?;
     assert!(matches!(retry, ReceiveOutcome::Replay(_)));
     assert_eq!(retry.record().received_at(), saved.record().received_at());
-    assert_eq!(values(f, "live", "outside").await?.len(), 1);
+    assert_eq!(values(f, TENANT, "live", "outside").await?.len(), 1);
     Ok(())
 }
 pub async fn ordered_visibility(f: &Fixture) -> anyhow::Result<()> {
@@ -736,7 +737,7 @@ async fn isolated_effects(f: &Fixture, source: &Arc<ObsSource>) -> anyhow::Resul
     assert_eq!(report.applied, 5);
     let counts:(i64,i64)=sqlx::query_as("SELECT count(*),count(DISTINCT scope) FROM public.observation_facts WHERE tenant_id=$1::uuid AND generation='isolation'").bind(OTHER).fetch_one(&f.admin).await?;
     assert_eq!(counts, (18, 4));
-    assert_eq!(values(f, "live", "outside").await?.len(), 1);
+    assert_eq!(values(f, TENANT, "live", "outside").await?.len(), 1);
     Ok(())
 }
 
@@ -756,7 +757,7 @@ async fn definition_and_source(
     let after: String = sqlx::query_scalar("SELECT row_to_json(c)::text FROM rss_projection.checkpoints c WHERE tenant_id=$1::uuid AND generation='live'").bind(TENANT).fetch_one(&f.admin).await?;
     assert_eq!(before, after);
     assert_eq!(execution.checkpoint(control).await?.position, None);
-    assert!(values(f, "live", "inside").await?.is_empty());
+    assert!(values(f, TENANT, "live", "inside").await?.is_empty());
     rebuilt_checkpoint(input, projection, scope, control).await
 }
 
@@ -945,7 +946,7 @@ async fn assert_source_failures(
     .ok_or_else(|| anyhow::anyhow!("bad source row accepted"))?;
     assert_restore_error(&error, Kind::StorageContract, bad.as_ref().position())?;
     assert_eq!(execution.checkpoint(control).await?.position, None);
-    assert!(values(f, "bad-row", "inside").await?.is_empty());
+    assert!(values(f, TENANT, "bad-row", "inside").await?.is_empty());
     let error = input
         .source
         .resolve(bad.as_ref(), control)
@@ -960,7 +961,7 @@ async fn assert_source_failures(
         .ok_or_else(|| anyhow::anyhow!("bad row applied"))?;
     assert_restore_error(&error, Kind::Rejected, bad.as_ref().position())?;
     assert_eq!(execution.checkpoint(control).await?.position, None);
-    assert!(values(f, "bad-row", "inside").await?.is_empty());
+    assert!(values(f, TENANT, "bad-row", "inside").await?.is_empty());
 
     Ok(())
 }
