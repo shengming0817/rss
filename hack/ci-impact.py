@@ -458,6 +458,8 @@ MESSAGE_PG = "rss-transactional-messaging-postgres"
 
 def adapter_input(path: str) -> str | None:
     parent, _, name = path.rpartition("/")
+    if path == "crates/testkit/src/containers/postgres.rs":
+        return "testkit"
     if parent == "crates/transactional-messaging-webhook/src" and name in {
         "binding.rs", "config.rs", "connection.rs", "pool.rs", "publisher.rs", "signature.rs",
     }:
@@ -471,10 +473,8 @@ def adapter_input(path: str) -> str | None:
     return None
 
 
-# Only these integration packages mix message-PG consumers with independent scenarios.
-# Other actual consumers keep their entire entry, including suites that call many helpers.
-MESSAGE_PG_TESTS = {
-    "postgres-integration": "not binary(/^(observation|observation_projection|observation_page_capacity|fixture_isolation)$/)",
+# Broker and HTTP suites combine PG-backed delivery with independent transport tests.
+PG_TRANSPORT_TESTS = {
     "kafka-integration": "not binary(/^(auth|suite)$/)",
     "mqtt-integration": "not test(/^(broker::|protocol::|logging::|examples::|shared_mqtt_broker_smoke$)/)",
     "webhook-integration": "not test(/^(https|pool)::/)",
@@ -500,7 +500,10 @@ def provider_filter(root: Path, packages: set[str], whole: set[str], adapters: s
             if WEBHOOK in used:
                 scopes.add("all()")
             if MESSAGE_PG in used:
-                scopes.add(MESSAGE_PG_TESTS.get(provider, "all()"))
+                scopes.add("not binary(/^(observation|observation_projection|observation_page_capacity|fixture_isolation)$/)"
+                           if provider == "postgres-integration" else PG_TRANSPORT_TESTS.get(provider, "all()"))
+            if "testkit" in used and provider not in {"amqp-integration", "identity-oidc-integration"}:
+                scopes.add(PG_TRANSPORT_TESTS.get(provider, "all()"))
         if "all()" in scopes:
             clauses.append(package)
         elif scopes:
@@ -521,7 +524,8 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
         return False, set(), {"selector-only" if selector_changed else "docs-only"}, "all()"
 
     with checkout(root, head) as current:
-        roots, reverse, macro_sources = workspace_graph(current, metadata(current))
+        facts = metadata(current)
+        roots, reverse, macro_sources = workspace_graph(current, facts)
         cargo_changed = any(path in ("Cargo.toml", "Cargo.lock") or path.endswith("/Cargo.toml")
                             for _, path in changes)
         affected = set()
@@ -532,6 +536,14 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                 affected = graph_changes(previous, current, old_roots, roots)
 
         fixtures = [(status, path) for status, path in changes if path.startswith("tests/fixtures/")]
+        pg_binaries = {}
+        if fixtures and not cargo_changed:
+            for package in facts["packages"]:
+                if package["name"] == "postgres-integration" and package["id"] in facts["workspace_members"]:
+                    for target in package["targets"]:
+                        if target["kind"] == ["test"]:
+                            source = Path(target["src_path"]).relative_to(current).as_posix()
+                            pg_binaries.setdefault(source, set()).add(target["name"])
         check_fixture_aliases(root, base, {path for status, path in fixtures if status != "A"})
         check_fixture_aliases(root, head, {path for status, path in fixtures if status != "D"})
         before, after = set(affected), set(affected)
@@ -548,13 +560,10 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                 for revision, members, macros, seeds in sides:
                     for package, reader in fixture_readers(root, revision, path, members, macros):
                         seeds.add(package)
-                        source = PurePosixPath(reader)
-                        # These are standalone Cargo test binaries. A reader in a
-                        # shared helper can feed several binaries; keep its whole package.
-                        if (package == "postgres-integration"
-                                and source.parent.as_posix() == "tests/postgres-integration/tests"
-                                and source.name in {"suite.rs", "recovery.rs", "local_projection.rs", "dr.rs"}):
-                            fixture_targets.add(source.stem)
+                        # A reader in a shared helper can feed several binaries.
+                        if (package == "postgres-integration" and reader in pg_binaries
+                                and all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in pg_binaries[reader])):
+                            fixture_targets.update(pg_binaries[reader])
                             whole.update(reverse.get(package, ()))
                         else:
                             whole.add(package)
