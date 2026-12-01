@@ -564,9 +564,17 @@ async fn evidence_corruption(
         .bind(scope.encode()?)
         .execute(admin)
         .await?;
+    let input = snapshot(scope, "s1", 0)?;
+    let LookupOutcome::Found(receipt) = store
+        .lookup(&read_grant(scope)?, input.batch().id(), deadline())
+        .await?
+    else {
+        anyhow::bail!("missing committed receipt");
+    };
+    assert_eq!(receipt.fingerprint, input.fingerprint());
     assert_eq!(
         store
-            .receive(&snapshot(scope, "s1", 0)?, deadline())
+            .receive(&input, deadline())
             .await
             .err()
             .map(|e| e.kind()),
