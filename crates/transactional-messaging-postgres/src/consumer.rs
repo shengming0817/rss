@@ -86,6 +86,23 @@ pub trait PgConsumerEffect<P>: Send + Sync {
         std::future::ready(Ok(()))
     }
 }
+
+pub(crate) async fn finish_local_publish<P: Sync, H: PgConsumerEffect<P>>(
+    effect: &H,
+    tx: &mut PgTransaction<'_>,
+    message: &MessageEnvelope<P>,
+) -> Result<(), PgError> {
+    effect.after_local_publish(tx, message).await?;
+    tx.check_scope()?;
+    // PostgreSQL accepts COMMIT on an aborted transaction as ROLLBACK. Require an
+    // live transaction before passing the callback's success to commit.
+    // This savepoint disappears with the immediately following transaction settlement.
+    sqlx::query("SAVEPOINT rss_tmsg_publication_complete")
+        .execute(&mut *tx.connection)
+        .await?;
+    Ok(())
+}
+
 /// Consumer transaction composition. Application code does not receive this proof's constructor.
 pub struct PgConsumerTx<H, M = ReceiptOnly> {
     runtime: Arc<PgRuntime>,
@@ -219,7 +236,7 @@ pub(crate) async fn execute_transaction<
                 .await
                 .map_err(PgConsumerEffectFailure::infrastructure)?;
             if disposition == TerminalDisposition::Succeeded
-                && let Err(error) = effect.after_local_publish(&mut tx, message).await
+                && let Err(error) = finish_local_publish(effect, &mut tx, message).await
             {
                 if error.kind()
                     == rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost

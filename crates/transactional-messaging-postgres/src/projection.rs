@@ -591,7 +591,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 let disposition = receipt.disposition();
                 owner.outbox.settle_local_in(tx, source, disposition, identity.group()).await?;
                 if disposition == TerminalDisposition::Succeeded
-                    && let Err(error) = owner.effect.after_local_publish(tx, PgOutboxStore::<()>::message(source).envelope()).await
+                    && let Err(error) = crate::consumer::finish_local_publish(&owner.effect, tx, PgOutboxStore::<()>::message(source).envelope()).await
                 {
                     **failed = true;
                     return Err(error);
