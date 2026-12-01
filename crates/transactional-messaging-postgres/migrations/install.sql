@@ -52,6 +52,9 @@ CREATE TABLE rss_transactional_messaging.outbox (
   attempt_id uuid,
   settlement_disposition text CONSTRAINT outbox_settlement_shape CHECK
     (settlement_disposition IS NULL OR (attempt_id IS NOT NULL AND settlement_disposition IN ('published','retry','dead_letter','source_corrupt'))),
+  source_epoch bigint NOT NULL CHECK(source_epoch>0),
+  source_target bytea NOT NULL CHECK(octet_length(source_target)=16),
+  source_lineage bytea NOT NULL CHECK(octet_length(source_lineage)=16),
   head_digest bytea NOT NULL CONSTRAINT outbox_head_digest_length CHECK(octet_length(head_digest)=32),
   source_corrupt boolean NOT NULL DEFAULT false CONSTRAINT outbox_corruption_state CHECK(NOT source_corrupt OR status IN ('dead_letter','resolved')),
   body_digest bytea CHECK(body_digest IS NULL OR octet_length(body_digest)=32),
@@ -188,11 +191,12 @@ CREATE TABLE rss_transactional_messaging.outbox_partitions (
 -- A committed metadata cursor bounds unsuccessful claim work across invocations.
 CREATE TABLE rss_transactional_messaging.outbox_scan (
  tenant_id uuid NOT NULL, domain text COLLATE "C" NOT NULL,
+ original_only boolean NOT NULL,
  epoch bigint NOT NULL, lineage bytea NOT NULL,
  through_at timestamptz NOT NULL DEFAULT '-infinity',
  eligible_at timestamptz NOT NULL DEFAULT '-infinity', source_seq bigint NOT NULL DEFAULT 0,
  lane integer NOT NULL DEFAULT 0 CHECK(lane BETWEEN 0 AND 3),
- PRIMARY KEY(tenant_id,domain)
+ PRIMARY KEY(tenant_id,domain,original_only)
 );
 ALTER TABLE rss_transactional_messaging.outbox_scan ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rss_transactional_messaging.outbox_scan FORCE ROW LEVEL SECURITY;
@@ -269,6 +273,17 @@ CREATE INDEX outbox_stale_retry ON rss_transactional_messaging.outbox(tenant_id,
 
 CREATE INDEX outbox_publishing_retry ON rss_transactional_messaging.outbox(tenant_id,domain,retry_after,seq)
  WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
+-- Original-binding projections seek their own due heads without scanning retired sources.
+CREATE INDEX outbox_original_pending_due ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,retry_after,seq)
+ WHERE (partition_head OR partition_key IS NULL) AND status='pending';
+CREATE INDEX outbox_original_lease_due ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,claim_epoch,claim_lineage,greatest(retry_after,lease_until),seq)
+ WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
+CREATE INDEX outbox_original_stale_retry ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,claim_epoch,claim_lineage,retry_after)
+ WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
+CREATE INDEX outbox_original_publishing_retry ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,retry_after,seq)
+ WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
+CREATE INDEX outbox_original_dead_letters ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage)
+ WHERE status='dead_letter';
 CREATE INDEX outbox_published_body ON rss_transactional_messaging.outbox(tenant_id,seq)
  WHERE status='published' AND payload IS NOT NULL;
 
@@ -356,6 +371,16 @@ BEGIN
   RETURN OLD;
  END IF;
  IF NEW.tenant_id IS DISTINCT FROM nullif(current_setting('rss.tenant_id',true),'')::uuid THEN RAISE EXCEPTION 'tenant scope denied' USING ERRCODE='42501'; END IF;
+ IF TG_TABLE_NAME='outbox' THEN
+  IF TG_OP='INSERT' THEN
+   NEW.source_epoch:=current_setting('rss.execution_epoch')::bigint;
+   NEW.source_target:=decode(current_setting('rss.storage_target'),'hex');
+   NEW.source_lineage:=decode(current_setting('rss.storage_lineage'),'hex');
+  ELSIF (NEW.source_epoch,NEW.source_target,NEW.source_lineage) IS DISTINCT FROM
+        (OLD.source_epoch,OLD.source_target,OLD.source_lineage) THEN
+   RAISE EXCEPTION 'outbox source binding is immutable' USING ERRCODE='PZ005';
+  END IF;
+ END IF;
  IF TG_TABLE_NAME IN ('inbox','outbox','archive_jobs') THEN
  IF TG_OP='INSERT' OR NEW.lease_token IS DISTINCT FROM OLD.lease_token THEN
   NEW.claim_epoch:=current_setting('rss.execution_epoch')::bigint;
@@ -572,7 +597,9 @@ BEGIN
  END IF;
  INSERT INTO outbox(tenant_id,message_id,domain,partition_key,partition_seq,partition_head,envelope,payload,fingerprint,head_digest,body_digest,authored_evidence)
   VALUES(t,id,domain_name,partition_name,ordinal,first_in_partition,envelope,body,digest,
-   sha256(convert_to(jsonb_build_array(t,domain_name,id,partition_name,ordinal)::text,'UTF8')),sha256(body),
+   sha256(convert_to(jsonb_build_array(t,domain_name,id,partition_name,ordinal,
+    current_setting('rss.execution_epoch')::bigint,encode(decode(current_setting('rss.storage_target'),'hex'),'hex'),
+    encode(decode(current_setting('rss.storage_lineage'),'hex'),'hex'))::text,'UTF8')),sha256(body),
    sha256(convert_to('rss-outbox-evidence-v1','UTF8')||convert_to((envelope-ARRAY['trace','tenant_authority'])::text,'UTF8')||digest||sha256(body)))
   ON CONFLICT(tenant_id,message_id) DO NOTHING RETURNING outbox.fingerprint INTO persisted;
  IF FOUND THEN RETURN 'inserted'; END IF;
@@ -630,7 +657,19 @@ CREATE TRIGGER refresh_outbox_head AFTER UPDATE OF status ON rss_transactional_m
 CREATE FUNCTION rss_transactional_messaging.outbox_candidates(p_tenant uuid,p_domain text,p_after timestamptz,p_through timestamptz,p_take integer)
 RETURNS TABLE(source_seq bigint,dr_operation uuid,eligible_at timestamptz)
 LANGUAGE sql STABLE AS $f$
- WITH RECURSIVE current_dr AS MATERIALIZED (
+ WITH RECURSIVE binding AS NOT MATERIALIZED (
+  SELECT nullif(current_setting('rss.execution_epoch',true),'')::bigint AS epoch,
+   decode(current_setting('rss.storage_lineage',true),'hex') AS lineage,
+   decode(current_setting('rss.storage_target',true),'hex') AS target,
+   coalesce(current_setting('rss.outbox_source_scope',true)='original',false) AS original_only
+ ), bound_heads AS NOT MATERIALIZED (
+  SELECT o.* FROM rss_transactional_messaging.outbox o CROSS JOIN binding b
+  WHERE NOT b.original_only AND o.tenant_id=p_tenant AND o.domain=p_domain AND (o.partition_head OR o.partition_key IS NULL)
+  UNION ALL
+  SELECT o.* FROM rss_transactional_messaging.outbox o CROSS JOIN binding b
+  WHERE b.original_only AND o.tenant_id=p_tenant AND o.domain=p_domain AND (o.partition_head OR o.partition_key IS NULL)
+   AND (o.source_epoch,o.source_target,o.source_lineage)=(b.epoch,b.target,b.lineage)
+ ), current_dr AS MATERIALIZED (
   SELECT d.*,src.partition_key,src.partition_seq FROM rss_transactional_messaging.dr_plans p
   JOIN rss_transactional_messaging.dr_members d USING(tenant_id,operation_id)
   JOIN rss_transactional_messaging.outbox src ON src.seq=d.outbox_seq AND src.tenant_id=d.tenant_id
@@ -638,14 +677,11 @@ LANGUAGE sql STABLE AS $f$
    AND p.epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint
    AND p.lineage=decode(current_setting('rss.storage_lineage',true),'hex')
  ), ordinary AS NOT MATERIALIZED (
-  SELECT src.* FROM rss_transactional_messaging.outbox src
-  WHERE src.tenant_id=p_tenant AND src.domain=p_domain AND (src.partition_head OR src.partition_key IS NULL)
-   AND (SELECT true FROM current_dr d WHERE d.outbox_seq=src.seq
+  SELECT src.* FROM bound_heads src
+  WHERE (SELECT true FROM current_dr d WHERE d.outbox_seq=src.seq
     OR (d.partition_key=src.partition_key AND d.partition_seq<src.partition_seq) LIMIT 1) IS NULL
  ), leases AS NOT MATERIALIZED (
-  SELECT src.claim_epoch,src.claim_lineage FROM rss_transactional_messaging.outbox src
-  WHERE src.tenant_id=p_tenant AND src.domain=p_domain AND (src.partition_head OR src.partition_key IS NULL)
-   AND src.status='publishing'
+  SELECT src.claim_epoch,src.claim_lineage FROM bound_heads src WHERE src.status='publishing'
  ), generations(epoch,lineage) AS (
   -- Seek distinct lease generations, even when a single generation has many leases.
   (SELECT claim_epoch,claim_lineage FROM leases ORDER BY claim_epoch,claim_lineage LIMIT 1)
@@ -700,11 +736,20 @@ LANGUAGE sql STABLE AS $f$
  -- Seek the first retry time of each lease generation by the generation/retry index.
  -- Stop on proof of due history. The fifth distinct generation is lookahead: when
  -- inconclusive, the normal bounded cursor inspects headers with conservative pacing.
- WITH RECURSIVE probe(max_generations) AS (VALUES (5)), leases AS NOT MATERIALIZED (
-  SELECT claim_epoch,claim_lineage,retry_after FROM rss_transactional_messaging.outbox
-  WHERE tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
- ), binding AS (
-  SELECT nullif(current_setting('rss.execution_epoch',true),'')::bigint AS epoch,decode(current_setting('rss.storage_lineage',true),'hex') AS lineage
+ WITH RECURSIVE binding AS NOT MATERIALIZED (
+  SELECT nullif(current_setting('rss.execution_epoch',true),'')::bigint AS epoch,
+   decode(current_setting('rss.storage_lineage',true),'hex') AS lineage,
+   decode(current_setting('rss.storage_target',true),'hex') AS target,
+   coalesce(current_setting('rss.outbox_source_scope',true)='original',false) AS original_only
+ ), bound_heads AS NOT MATERIALIZED (
+  SELECT o.* FROM rss_transactional_messaging.outbox o CROSS JOIN binding b
+  WHERE NOT b.original_only AND o.tenant_id=p_tenant AND o.domain=p_domain AND (o.partition_head OR o.partition_key IS NULL)
+  UNION ALL
+  SELECT o.* FROM rss_transactional_messaging.outbox o CROSS JOIN binding b
+  WHERE b.original_only AND o.tenant_id=p_tenant AND o.domain=p_domain AND (o.partition_head OR o.partition_key IS NULL)
+   AND (o.source_epoch,o.source_target,o.source_lineage)=(b.epoch,b.target,b.lineage)
+ ), probe(max_generations) AS (VALUES (5)), leases AS NOT MATERIALIZED (
+  SELECT claim_epoch,claim_lineage,retry_after FROM bound_heads WHERE status='publishing'
  ), generations(epoch,lineage,first_retry,step) AS (
   (SELECT claim_epoch,claim_lineage,retry_after,1 FROM leases ORDER BY claim_epoch,claim_lineage,retry_after LIMIT 1)
   UNION ALL
@@ -727,14 +772,12 @@ LANGUAGE sql STABLE AS $f$
  -- predicates misestimate equal timestamps and can select a full heap scan.
  ), heads AS MATERIALIZED (
   (SELECT seq,NULL::uuid AS op,retry_after AS at,0 AS lane,true AS runnable,partition_key,partition_seq
-   FROM rss_transactional_messaging.outbox
-   WHERE tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='pending'
+   FROM bound_heads WHERE status='pending'
     AND (retry_after,seq)>(p_at,p_seq)
     AND retry_after<=p_through ORDER BY retry_after,seq LIMIT p_take)
   UNION ALL
   (SELECT seq,NULL::uuid,greatest(retry_after,lease_until),1,true,partition_key,partition_seq
-   FROM rss_transactional_messaging.outbox
-   WHERE tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
+   FROM bound_heads WHERE status='publishing'
     AND claim_epoch=nullif(current_setting('rss.execution_epoch',true),'')::bigint
     AND claim_lineage=decode(current_setting('rss.storage_lineage',true),'hex')
     AND (greatest(retry_after,lease_until),seq)>(p_at,CASE WHEN p_lane<1 AND p_seq>0 THEN p_seq-1 ELSE p_seq END)
@@ -742,8 +785,7 @@ LANGUAGE sql STABLE AS $f$
   UNION ALL
   (SELECT seq,NULL::uuid,retry_after,2,
     (claim_epoch,claim_lineage) IS DISTINCT FROM (nullif(current_setting('rss.execution_epoch',true),'')::bigint,decode(current_setting('rss.storage_lineage',true),'hex')),partition_key,partition_seq
-   FROM rss_transactional_messaging.outbox
-   WHERE tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
+   FROM bound_heads WHERE status='publishing'
     AND (SELECT due OR uncertain FROM history)
     AND (retry_after,seq)>(p_at,CASE WHEN p_lane<2 AND p_seq>0 THEN p_seq-1 ELSE p_seq END)
     AND retry_after<=p_through ORDER BY retry_after,seq LIMIT p_take)
@@ -785,6 +827,8 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rss_transactional_m
 DECLARE r record; o outbox; m dr_members; n timestamptz; e bigint:=nullif(current_setting('rss.execution_epoch',true),'')::bigint; l bytea:=decode(current_setting('rss.storage_lineage',true),'hex'); used integer:=0;
  source_result text; automatic_window integer; progress outbox_scan; frontier outbox_scan; examined integer:=0;
  owns_progress boolean; had_cursor boolean; resumed boolean; exhausted boolean:=false; contested boolean:=false; historical_due boolean:=false; action text:='complete';
+ original boolean:=coalesce(current_setting('rss.outbox_source_scope',true)='original',false);
+ target bytea:=decode(current_setting('rss.storage_target',true),'hex');
  candidates NO SCROLL CURSOR FOR
   SELECT * FROM outbox_claim_window(p_tenant,p_domain,progress.eligible_at,progress.source_seq,progress.lane,progress.through_at,p_scan_budget) ORDER BY source_seq,lane;
 BEGIN
@@ -795,8 +839,8 @@ BEGIN
  -- FETCH NEXT avoids PL/pgSQL FOR's prefetch locks and never reopens an exhausted scan.
  -- ref: PostgreSQL REL_17_6 src/pl/plpgsql/src/pl_exec.c exec_stmt_fetch/exec_for_query.
  -- Contention may repeat metadata work, but never serializes relay transactions.
- owns_progress:=pg_try_advisory_xact_lock(hashtextextended('rss-tmsg-claim:'||p_tenant::text||':'||p_domain,0));
- SELECT * INTO progress FROM outbox_scan s WHERE s.tenant_id=p_tenant AND s.domain=p_domain;
+ owns_progress:=pg_try_advisory_xact_lock(hashtextextended('rss-tmsg-claim:'||p_tenant::text||':'||p_domain||CASE WHEN original THEN ':original' ELSE '' END,0));
+ SELECT * INTO progress FROM outbox_scan s WHERE s.tenant_id=p_tenant AND s.domain=p_domain AND s.original_only=original;
  had_cursor:=FOUND;
  resumed:=had_cursor AND (progress.epoch,progress.lineage) IS NOT DISTINCT FROM (e,l);
  -- A prior execution generation cannot bound this generation's DR or reclaimed heads.
@@ -814,11 +858,13 @@ BEGIN
   END IF;
   IF NOT r.runnable THEN CONTINUE; END IF;
   SELECT * INTO o FROM outbox src WHERE src.seq=r.source_seq AND src.tenant_id=p_tenant
-   AND src.domain=p_domain FOR UPDATE SKIP LOCKED;
+   AND src.domain=p_domain
+   AND (r.dr_operation IS NOT NULL OR NOT original OR (src.source_epoch,src.source_target,src.source_lineage)=(e,target,l))
+   FOR UPDATE SKIP LOCKED;
   IF NOT FOUND THEN contested:=true; CONTINUE; END IF;
   n:=clock_timestamp();
   -- The append-time seal covers only relational coordinates, including a null partition.
-  IF o.head_digest IS DISTINCT FROM sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq)::text,'UTF8')) THEN
+  IF o.head_digest IS DISTINCT FROM sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq,o.source_epoch,encode(o.source_target,'hex'),encode(o.source_lineage,'hex'))::text,'UTF8')) THEN
    RAISE EXCEPTION 'outbox head identity mismatch' USING ERRCODE='PZ005';
   END IF;
   IF r.dr_operation IS NULL THEN
@@ -867,13 +913,13 @@ BEGIN
  PERFORM set_config('rss.outbox_scan_progress',action,true);
  IF owns_progress THEN
   IF exhausted THEN
-   IF had_cursor THEN DELETE FROM outbox_scan s WHERE s.tenant_id=p_tenant AND s.domain=p_domain; END IF;
+   IF had_cursor THEN DELETE FROM outbox_scan s WHERE s.tenant_id=p_tenant AND s.domain=p_domain AND s.original_only=original; END IF;
   ELSE
    -- Locks are taken in source order. A capacity stop can leave earlier eligibility
    -- keys unvisited. Keep the window entrance and its frozen horizon in that case.
    IF examined=p_scan_budget THEN progress:=frontier; END IF;
-   INSERT INTO outbox_scan AS s(tenant_id,domain,epoch,lineage,through_at,eligible_at,source_seq,lane)
-    VALUES(p_tenant,p_domain,e,l,progress.through_at,progress.eligible_at,progress.source_seq,progress.lane)
+   INSERT INTO outbox_scan AS s(tenant_id,domain,original_only,epoch,lineage,through_at,eligible_at,source_seq,lane)
+    VALUES(p_tenant,p_domain,original,e,l,progress.through_at,progress.eligible_at,progress.source_seq,progress.lane)
     ON CONFLICT ON CONSTRAINT outbox_scan_pkey DO UPDATE SET epoch=excluded.epoch,lineage=excluded.lineage,through_at=excluded.through_at,eligible_at=excluded.eligible_at,source_seq=excluded.source_seq,lane=excluded.lane
     WHERE (s.epoch,s.lineage,s.through_at,s.eligible_at,s.source_seq,s.lane) IS DISTINCT FROM (excluded.epoch,excluded.lineage,excluded.through_at,excluded.eligible_at,excluded.source_seq,excluded.lane);
   END IF;
@@ -1006,7 +1052,7 @@ BEGIN
   -- Lease verification already locked the source and any DR member. A caller cannot
   -- turn an intact, redrivable source into a non-redrivable dead letter.
   IF NOT EXISTS(SELECT FROM outbox o WHERE o.seq=p_seq AND o.tenant_id=p_tenant
-   AND o.head_digest=sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq)::text,'UTF8'))
+   AND o.head_digest=sha256(convert_to(jsonb_build_array(o.tenant_id,o.domain,o.message_id,o.partition_key,o.partition_seq,o.source_epoch,encode(o.source_target,'hex'),encode(o.source_lineage,'hex'))::text,'UTF8'))
    AND (NOT outbox_source_intact(o)
     OR EXISTS(SELECT FROM dr_members m WHERE m.tenant_id=p_tenant AND m.operation_id=p_dr AND m.outbox_seq=o.seq AND m.fingerprint<>o.fingerprint))) THEN
    RAISE EXCEPTION 'source corruption not established' USING ERRCODE='PZ005';

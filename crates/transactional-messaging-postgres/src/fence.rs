@@ -12,7 +12,7 @@ pub(crate) async fn setup(
     binding: &ExecutionBinding,
     lock: bool,
 ) -> Result<(), PgError> {
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.storage_target',$2,true),set_config('rss.storage_lineage',$3,true),set_config('rss.execution_epoch',$4,true)")
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.storage_target',$2,true),set_config('rss.storage_lineage',$3,true),set_config('rss.execution_epoch',$4,true),set_config('rss.outbox_source_scope','all',true)")
         .bind(binding.tenant().to_string())
         .bind(hex(&binding.storage().target()))
         .bind(hex(&binding.storage().lineage()))

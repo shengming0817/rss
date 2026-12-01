@@ -368,6 +368,9 @@ impl PgRuntime {
             "outbox_claim_window",
             "reclaim_published_bodies",
             "outbox_source_intact",
+            "next_outbox_wakeup",
+            "guard_execution",
+            "append_outbox",
         ] {
             query = query.bind(crate::install::function_body(crate::MIGRATION_SQL, name)?);
         }

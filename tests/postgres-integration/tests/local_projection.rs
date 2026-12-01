@@ -9,6 +9,8 @@ mod claim_progress;
 mod fence_fixture;
 #[path = "local_projection/leases.rs"]
 mod leases;
+#[path = "local_projection/original_binding.rs"]
+mod original_binding;
 #[path = "local_projection/scale.rs"]
 mod scale;
 #[path = "local_projection/service_identity.rs"]

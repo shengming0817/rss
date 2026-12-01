@@ -590,6 +590,15 @@ or to another login. Both use `PgRuntime::connect`.
 `PgOutboxStore::has_dead_letters` provides a bounded, domain/tenant-scoped read of unresolved
 isolation evidence. It does not resolve records or choose host admission policy.
 
+Use `PgLocalProjection::with_original_binding()` when the host chooses to process
+ordinary sources only at their append-time execution binding. Ordinary claims, wakeups and source dead-letter
+reads then use the persisted tenant, epoch, target and lineage from the append transaction. An
+explicitly authorized DR plan can still select a historical source. Partition heads retain order
+across generations, so a predecessor from another binding holds its partition until resolved.
+Independent partitions continue. Scoped scans durably track their own progress. PostgreSQL hosts
+can discover original bindings using `outbox.source_epoch`, `source_target` and `source_lineage`. The default
+projection keeps the existing domain-wide automatic takeover behavior.
+
 `project_batch` returns a borrowed stream after claiming. Poll it continuously to drive effects and
 consume each result as it completes; each completion releases its runtime slot. To refill capacity,
 the host polls new claims alongside outstanding streams. Stop claiming and drain existing streams

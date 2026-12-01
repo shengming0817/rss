@@ -9,6 +9,7 @@ SELECT EXISTS(SELECT FROM pg_proc p
  AND NOT EXISTS(SELECT FROM (VALUES
   ('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)',$2::text,false,'s','sql',NULL::text[]),
   ('rss_transactional_messaging.reclaim_published_bodies(bigint,bigint,integer,bigint)',$5::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']),
+ ('rss_transactional_messaging.next_outbox_wakeup(uuid,text)',$7::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']),
  ('rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)',$4::text,false,'s','sql',NULL::text[]),
  ('rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint)',$3::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])
  ) f(signature,body,definer,volatility,language,config)
@@ -22,6 +23,8 @@ SELECT EXISTS(SELECT FROM pg_proc p
   AND p.prosrc=$6::text AND p.proowner='rss_tmsg_relay'::regrole AND NOT p.prosecdef
   AND p.prorettype='boolean'::regtype AND NOT p.proretset AND p.provolatile='s'
   AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])
+ AND EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.guard_execution()') AND p.prosrc=$8::text)
+ AND EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.append_outbox(bytea,jsonb)') AND p.prosrc=$9::text)
  AND EXISTS(SELECT FROM pg_class c JOIN pg_policy p ON p.polrelid=c.oid
   WHERE c.oid=to_regclass('rss_transactional_messaging.outbox_scan') AND c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity
    AND (SELECT count(*) FROM pg_policy all_p WHERE all_p.polrelid=c.oid)=1
@@ -31,11 +34,11 @@ SELECT EXISTS(SELECT FROM pg_proc p
  AND EXISTS(SELECT FROM pg_constraint c JOIN pg_index i ON i.indexrelid=c.conindid
   WHERE c.conrelid=to_regclass('rss_transactional_messaging.outbox_scan') AND c.contype='p' AND c.conname='outbox_scan_pkey'
    AND NOT c.condeferrable AND c.convalidated AND i.indisvalid AND i.indisready
-   AND pg_get_constraintdef(c.oid)='PRIMARY KEY (tenant_id, domain)')
+   AND pg_get_constraintdef(c.oid)='PRIMARY KEY (tenant_id, domain, original_only)')
  AND EXISTS(SELECT FROM pg_constraint WHERE conrelid=to_regclass('rss_transactional_messaging.outbox_scan')
   AND contype='c' AND convalidated AND pg_get_constraintdef(oid)='CHECK (((lane >= 0) AND (lane <= 3)))')
- AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('rss_transactional_messaging.outbox_scan') AND attnum>0 AND NOT attisdropped)=8
- AND NOT EXISTS(SELECT FROM (VALUES ('tenant_id','uuid'),('domain','text'),('epoch','bigint'),('lineage','bytea'),('through_at','timestamp with time zone'),
+ AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('rss_transactional_messaging.outbox_scan') AND attnum>0 AND NOT attisdropped)=9
+ AND NOT EXISTS(SELECT FROM (VALUES ('tenant_id','uuid'),('domain','text'),('original_only','boolean'),('epoch','bigint'),('lineage','bytea'),('through_at','timestamp with time zone'),
   ('eligible_at','timestamp with time zone'),('source_seq','bigint'),('lane','integer')) e(name,type)
   LEFT JOIN pg_attribute a ON a.attrelid=to_regclass('rss_transactional_messaging.outbox_scan') AND a.attname=e.name AND NOT a.attisdropped
   WHERE a.attnum IS NULL OR NOT a.attnotnull OR format_type(a.atttypid,a.atttypmod)<>e.type

@@ -2,7 +2,7 @@
 use rss_request_context::{Deadline, ExecutionTimer};
 // Match the PostgreSQL append-time sealing of a typed JSON array (including nulls).
 macro_rules! outbox_head_valid {
-    () => { "head_digest=sha256(convert_to(jsonb_build_array(tenant_id,domain,message_id,partition_key,partition_seq)::text,'UTF8'))" };
+    () => { "head_digest=sha256(convert_to(jsonb_build_array(tenant_id,domain,message_id,partition_key,partition_seq,source_epoch,encode(source_target,'hex'),encode(source_lineage,'hex'))::text,'UTF8'))" };
 }
 mod capture;
 mod mutation;

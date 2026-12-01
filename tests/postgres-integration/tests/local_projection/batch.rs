@@ -740,7 +740,7 @@ async fn scan_admission(f: &Fixture) -> anyhow::Result<()> {
     for (damage, repair) in [
         (
             "ALTER TABLE rss_transactional_messaging.outbox_scan DROP CONSTRAINT outbox_scan_pkey",
-            "ALTER TABLE rss_transactional_messaging.outbox_scan ADD PRIMARY KEY(tenant_id,domain)",
+            "ALTER TABLE rss_transactional_messaging.outbox_scan ADD PRIMARY KEY(tenant_id,domain,original_only)",
         ),
         (
             "ALTER TABLE rss_transactional_messaging.outbox_scan RENAME CONSTRAINT outbox_scan_pkey TO moved_scan_key",
