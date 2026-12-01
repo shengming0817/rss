@@ -194,11 +194,11 @@ pub async fn run(input: Input) -> anyhow::Result<()> {
         NonZeroUsize::MIN,
     )
     .await?;
-    anyhow::ensure!(report.claimed() == 1, "expected one claimed delivery");
     // The fixture independently asserts the received signature and durable published status.
     publisher
         .close(Deadline::from_timeout(&Timer, Duration::from_secs(2))?)
         .await?;
     runtime.close().await;
+    anyhow::ensure!(report.published() == 1, "expected one published delivery");
     Ok(())
 }
