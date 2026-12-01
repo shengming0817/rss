@@ -1,5 +1,5 @@
 use super::support::*;
-use rss_examples::webhook::{Endpoint, Timer};
+use crate::scenario::{Endpoint, Timer};
 use rss_request_context::{Clock, Deadline, ExecutionTimer, TenantId};
 use rss_transactional_messaging::{
     message::{AuthoredMessageMetadata, MessageMetadata, MessageMetadataExtensions},

@@ -9,27 +9,33 @@ autotests = false
 [lints]
 workspace = true
 
-[dev-dependencies]
-rss-examples = { path = "../../crates/examples", features = ["webhook", "protection"] }
+[dependencies]
 rss-transactional-messaging-webhook.workspace = true
-rss-transactional-messaging.workspace = true
-rss-transactional-messaging-runtime.workspace = true
-rss-transactional-messaging-postgres = { workspace = true, features = ["integration", "recovery"] }
-rss-transactional-messaging-recovery.workspace = true
+rss-transactional-messaging = { path = "../../crates/transactional-messaging", default-features = false, features = ["producer"] }
+rss-transactional-messaging-runtime = { path = "../../crates/transactional-messaging-runtime", default-features = false, features = ["producer"] }
+rss-transactional-messaging-postgres.workspace = true
 rss-request-context.workspace = true
 rss-contract.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+rss-transactional-messaging-postgres = { workspace = true, features = ["integration", "recovery"] }
+rss-transactional-messaging-recovery.workspace = true
+rss-data-protection.workspace = true
+ring.workspace = true
 testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
+tokio = { workspace = true, features = ["sync", "net", "io-util", "process"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
-ipnet.workspace = true
-serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "tls-rustls-ring", "uuid"] }
 hmac.workspace = true
 sha2.workspace = true
 base64.workspace = true
-anyhow.workspace = true
 
 [[test]]
 name = "suite"

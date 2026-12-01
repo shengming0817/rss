@@ -454,35 +454,27 @@ def fixture_readers(root: Path, revision: str, path: str, roots, macro_sources: 
     return readers
 
 
-WEBHOOK = "rss-transactional-messaging-webhook"
 MESSAGE_PG = "rss-transactional-messaging-postgres"
 
 
-def adapter_input(path: str) -> str | None:
+def is_message_pg_input(path: str) -> bool:
     parent, _, name = path.rpartition("/")
-    if parent == "crates/transactional-messaging-webhook/src" and name in {
-        "binding.rs", "config.rs", "connection.rs", "pool.rs", "publisher.rs", "signature.rs",
-    }:
-        return WEBHOOK
-    if path == "crates/transactional-messaging-postgres/migrations/install.sql" or (
+    return path == "crates/transactional-messaging-postgres/migrations/install.sql" or (
         parent == "crates/transactional-messaging-postgres/src" and name in {
             "transaction.rs", "probe.sql", "outbox_policy_probe.sql", "outbox_storage_probe.sql",
         }
-    ):
-        return MESSAGE_PG
-    return None
+    )
 
 
-def provider_filter(root: Path, packages: set[str], whole: set[str], adapters: set[str],
+def provider_filter(root: Path, packages: set[str], whole: set[str], message_pg: bool,
                     pg_inputs: set[str]) -> tuple[str, tuple[str, ...]]:
     providers = {p for p in packages if p.endswith("-integration")}
     selected = providers & whole
-    for provider in sorted(providers - whole):
-        if adapters:
-            # Isolate features per consumer. A mixed suite can use the adapter in
-            # any of its targets, including through a helper or a re-export.
+    if message_pg:
+        # Resolve PG features per consumer, including indirect fixture dependencies.
+        for provider in sorted(providers - whole):
             tree = package_tree(root, provider)
-            if adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE)):
+            if MESSAGE_PG in re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE):
                 selected.add(provider)
     inputs = () if "postgres-integration" in selected else tuple(sorted(pg_inputs))
     if inputs:
@@ -524,7 +516,8 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
         check_fixture_aliases(root, base, {path for status, path in fixtures if status != "A"})
         check_fixture_aliases(root, head, {path for status, path in fixtures if status != "D"})
         before, after = set(affected), set(affected)
-        whole, adapters, pg_inputs = set(), set(), set()
+        whole, pg_inputs = set(), set()
+        message_pg = False
         for status, path in changes:
             if is_docs(path) or path in ("Cargo.toml", "Cargo.lock"):
                 continue
@@ -549,16 +542,15 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                     reason = "unowned-deletion" if status == "D" else "unknown-path"
                     return True, set(), {reason}, "all()", ()
                 (before if status == "D" else after).add(package)
-                adapter = adapter_input(path)
-                if adapter == package:
-                    adapters.add(adapter)
+                if package == MESSAGE_PG and is_message_pg_input(path):
+                    message_pg = True
                 else:
                     whole.add(package)
         # Removed members can affect surviving callers. Only HEAD packages run.
         surviving = package_closure(before, old_reverse).intersection(reverse)
         packages = package_closure(after | surviving, reverse).intersection(reverse)
         expression, inputs = ("all()", ()) if cargo_changed else provider_filter(
-            current, packages, package_closure(whole, reverse), adapters, pg_inputs)
+            current, packages, package_closure(whole, reverse), message_pg, pg_inputs)
         return False, packages, {"package-change"}, expression, inputs
 
 
