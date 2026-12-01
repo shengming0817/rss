@@ -11,6 +11,7 @@ workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 futures.workspace = true
+libc.workspace = true
 rss-contract.workspace = true
 rss-examples = { path = "../../crates/examples", features = ["observation-handoff"] }
 rss-observation.workspace = true

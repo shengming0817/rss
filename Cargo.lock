@@ -3188,6 +3188,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "libc",
  "rss-contract",
  "rss-examples",
  "rss-observation",

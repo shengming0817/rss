@@ -10,6 +10,7 @@ use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
+use std::os::unix::process::ExitStatusExt as _;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -450,19 +451,32 @@ async fn recovery_process(
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true)
             .spawn()?;
-        let observed=tokio::time::timeout(Duration::from_secs(15),async{
+        let observed = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if mode=="after" && matches!(store.lookup(&read_grant(&s)?,&Id::new(mode)?,deadline()).await?,LookupOutcome::Found(_)){break;}
-                if mode=="before"{
-                    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='observation-crash' AND state='idle in transaction' AND query LIKE '%commit_batch%')").fetch_one(admin).await?;
-                    if ready{break;}
+                if let Some(status) = child.try_wait()? {
+                    anyhow::bail!("{mode} worker exited before recovery checkpoint: {status}");
                 }
-                if child.try_wait()?.is_some(){anyhow::bail!("child exited before recovery checkpoint");}
+                let ready = if mode == "before" {
+                    sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='observation-crash' AND state='idle in transaction' AND query LIKE '%commit_batch%')")
+                        .fetch_one(admin).await?
+                } else {
+                    matches!(store.lookup(&read_grant(&s)?, &Id::new(mode)?, deadline()).await?, LookupOutcome::Found(_))
+                };
+                if ready {
+                    return Ok::<(), anyhow::Error>(());
+                }
                 tokio::time::sleep(Duration::from_millis(25)).await;
-            }Ok::<(),anyhow::Error>(())
+            }
         }).await;
-        tokio::time::timeout(Duration::from_secs(5), child.kill()).await??;
+        let kill = child.start_kill();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         observed??;
+        kill?;
+        let status = status??;
+        anyhow::ensure!(
+            status.signal() == Some(libc::SIGKILL),
+            "expected worker to be killed, got {status}"
+        );
         let record = store
             .lookup(&read_grant(&s)?, &Id::new(mode)?, deadline())
             .await?;

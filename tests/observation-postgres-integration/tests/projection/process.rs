@@ -7,6 +7,7 @@ use rss_projection::{
 use rss_projection_postgres::{PgEffect, PgEffectOutcome, PgOperationError, PgTransaction};
 use rss_request_context::TenantId;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use std::os::unix::process::ExitStatusExt as _;
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 const CRASH_TENANT: &str = "00000000-0000-0000-0000-000000000073";
 pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
@@ -103,16 +104,23 @@ async fn kill_staged_worker(f: &Fixture) -> anyhow::Result<()> {
         .spawn()?;
     let ready = tokio::time::timeout(Duration::from_secs(20), async {
         while !marker.exists() {
-            if child.try_wait()?.is_some() {
-                return Err(anyhow::anyhow!("worker exited before effect"));
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("worker exited before effect: {status}");
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    tokio::time::timeout(Duration::from_secs(5), child.kill()).await??;
+    let kill = child.start_kill();
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     ready??;
+    kill?;
+    let status = status??;
+    anyhow::ensure!(
+        status.signal() == Some(libc::SIGKILL),
+        "expected worker to be killed, got {status}"
+    );
     Ok(())
 }
 struct CrashEffect {
