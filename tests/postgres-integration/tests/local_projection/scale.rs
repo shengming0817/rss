@@ -101,14 +101,38 @@ pub(super) async fn full_drain(f: &Fixture) -> anyhow::Result<()> {
 }
 
 pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("sqlx::postgres::notice=info")
+        .with_ansi(false)
+        .try_init();
     install_explain(f).await?;
     append(f, "profile-history", 0, 512, 512).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published' WHERE message_id LIKE 'profile-history-%'").execute(&f.owner).await?;
+    let mut baseline = std::collections::HashMap::new();
     for (start, count) in [(0, 1000), (1000, 9000)] {
         append(f, "scale-wide", start, count, start + count).await?;
         append(f, "scale-null", start, count, 0).await?;
         println!("claim-profile population={}", 2 * (start + count));
-        nested_profiles(f).await?;
+        for scenario in ["wide", "leases-dr"] {
+            if scenario == "leases-dr" {
+                seed_profile_leases(f).await?;
+            }
+            for scan in [64_i32, 128] {
+                for limit in [1, 32] {
+                    measure_claim(f, scenario, scan, limit).await?;
+                    let blocks = explain_claim(f, scenario, scan, limit).await?;
+                    if let Some(small) = baseline.insert((scenario, scan, limit), blocks) {
+                        assert!(
+                            blocks <= small * 3 + 128,
+                            "claim shared blocks grew with due heads: {scenario} scan={scan} limit={limit} {small} -> {blocks}"
+                        );
+                    }
+                }
+            }
+        }
+        sqlx::query("DELETE FROM rss_transactional_messaging.dr_members WHERE operation_id='00000000-0000-0000-0000-000000003281'").execute(&f.owner).await?;
+        sqlx::query("DELETE FROM rss_transactional_messaging.dr_plans WHERE operation_id='00000000-0000-0000-0000-000000003281'").execute(&f.owner).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',lease_token=NULL,lease_until=NULL,claim_epoch=1,retry_after=clock_timestamp() WHERE message_id LIKE 'scale-null-%' AND status='publishing'").execute(&f.owner).await?;
     }
     Ok(())
 }
@@ -152,14 +176,8 @@ pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
                 .await?;
                 tx.rollback().await?;
                 let root = &plan[0]["Plan"];
-                let buffers = |field: &str| {
-                    root[field]
-                        .as_u64()
-                        .ok_or_else(|| anyhow::anyhow!("missing {field} in {root}"))
-                };
-                let visited = buffers("Shared Hit Blocks")? + buffers("Shared Read Blocks")?;
+                let visited = shared_blocks(root)?;
                 assert_eq!(root["Actual Rows"].as_u64(), Some(1));
-                assert!(visited > 0);
                 if attempt > 0 {
                     println!(
                         "sparse-due operation={name} population={population} shared_blocks={visited} elapsed_ms={}",
@@ -182,6 +200,17 @@ pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn shared_blocks(root: &serde_json::Value) -> anyhow::Result<u64> {
+    let blocks = |field: &str| {
+        root[field]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("missing {field} in {root}"))
+    };
+    let visited = blocks("Shared Hit Blocks")? + blocks("Shared Read Blocks")?;
+    anyhow::ensure!(visited > 0, "missing buffer accesses in {root}");
+    Ok(visited)
 }
 
 // A fixed read-only query runs with the same service login and effective relay role as claim.
@@ -628,28 +657,6 @@ async fn finish_retired_sweep(f: &Fixture) -> anyhow::Result<()> {
     anyhow::bail!("retired fixture did not finish its sweep")
 }
 
-async fn nested_profiles(f: &Fixture) -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("sqlx::postgres::notice=info")
-        .with_ansi(false)
-        .try_init();
-    for scenario in ["wide", "leases-dr"] {
-        if scenario == "leases-dr" {
-            seed_profile_leases(f).await?;
-        }
-        for scan in [64_i32, 128] {
-            for limit in [1, 32] {
-                measure_claim(f, scenario, scan, limit).await?;
-                explain_claim(f, scenario, scan, limit).await?;
-            }
-        }
-    }
-    sqlx::query("DELETE FROM rss_transactional_messaging.dr_members WHERE operation_id='00000000-0000-0000-0000-000000003281'").execute(&f.owner).await?;
-    sqlx::query("DELETE FROM rss_transactional_messaging.dr_plans WHERE operation_id='00000000-0000-0000-0000-000000003281'").execute(&f.owner).await?;
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',lease_token=NULL,lease_until=NULL,claim_epoch=1,retry_after=clock_timestamp() WHERE message_id LIKE 'scale-null-%' AND status='publishing'").execute(&f.owner).await?;
-    Ok(())
-}
-
 async fn measure_claim(f: &Fixture, scenario: &str, scan: i32, limit: i32) -> anyhow::Result<()> {
     use sqlx::Connection as _;
     let mut plain = sqlx::PgConnection::connect_with(f.owner.connect_options().as_ref()).await?;
@@ -685,24 +692,24 @@ async fn measure_claim(f: &Fixture, scenario: &str, scan: i32, limit: i32) -> an
     plain.close().await?;
     Ok(())
 }
-async fn explain_claim(f: &Fixture, scenario: &str, scan: i32, limit: i32) -> anyhow::Result<()> {
+async fn explain_claim(f: &Fixture, scenario: &str, scan: i32, limit: i32) -> anyhow::Result<u64> {
     use sqlx::Connection as _;
     let mut c = sqlx::PgConnection::connect_with(f.owner.connect_options().as_ref()).await?;
     sqlx::raw_sql("LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_nested_statements=on; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_timing=off; SET auto_explain.log_format=json; SET auto_explain.log_level=notice; SET SESSION AUTHORIZATION projection_worker;").execute(&mut c).await?;
     println!("claim-profile scan_budget={scan} scenario={scenario} limit={limit}");
     let mut tx = c.begin().await?;
-    let rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT seq FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',$2,$3,60000)",
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT seq FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',$2,$3,60000)",
     )
     .bind(tenant().to_string())
     .bind(limit)
     .bind(scan)
-    .fetch_all(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    assert!(rows.len() <= limit.min(scan) as usize);
+
     tx.rollback().await?;
     c.close().await?;
-    Ok(())
+    shared_blocks(&plan[0]["Plan"])
 }
 
 async fn seed_profile_leases(f: &Fixture) -> anyhow::Result<()> {

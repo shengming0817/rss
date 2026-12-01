@@ -1483,11 +1483,7 @@ fn only(mut batch: Vec<PgProjectionItem>) -> Result<PgProjectionOutcome, PgError
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbox_partition_head_scale() -> anyhow::Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(1200),
-        Box::pin(run(false, None, scale::full_drain)),
-    )
-    .await?
+    scale_experiment(scale::full_drain).await
 }
 
 #[tokio::test]
@@ -1497,20 +1493,27 @@ async fn outbox_partition_head_plans() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn outbox_partition_head_scale_profile() -> anyhow::Result<()> {
-    Box::pin(run(false, None, scale::profile_populations)).await
+    scale_experiment(scale::profile_populations).await
 }
 
 #[tokio::test]
 async fn outbox_partition_head_scale_sparse_due() -> anyhow::Result<()> {
-    Box::pin(run(false, None, scale::sparse_due)).await
+    scale_experiment(scale::sparse_due).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbox_partition_head_scale_long_prefix() -> anyhow::Result<()> {
-    Box::pin(run(false, None, async |f| {
-        claim_progress::run(f, 10_000).await
-    }))
-    .await
+    scale_experiment(async |f| claim_progress::run(f, 10_000).await).await
+}
+
+async fn scale_experiment(
+    scenario: impl AsyncFnOnce(&Fixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(1200),
+        Box::pin(run(false, None, scenario)),
+    )
+    .await?
 }
 
 #[allow(clippy::expect_used)] // reason: explicit fixture coordinates are validated before exercising the provider.
