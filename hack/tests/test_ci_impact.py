@@ -207,7 +207,7 @@ members = [
         if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
             raise AssertionError(f"selector stdout is not one JSON line: {raw!r}")
         decision = json.loads(raw)
-        if set(decision) != {"full", "packages", "reasons", "filter"}:
+        if set(decision) != {"full", "packages", "reasons", "filter", "pg_inputs"}:
             raise AssertionError(f"unexpected schema/order: {decision!r}")
         if type(decision["full"]) is not bool:
             raise AssertionError(f"full is not bool: {decision!r}")
@@ -777,20 +777,6 @@ pub use cases::shared::Original;
         _, decision = self.repo.select(head=head)
         self.assert_decision(decision, full=True, packages=[], reason="unknown-fixture-owner")
 
-    def test_shared_fixture_uses_declared_cargo_test_name(self):
-        suite = self.repo.root / "tests/leaf-integration"
-        manifest = suite / "Cargo.toml"
-        manifest.write_text(manifest.read_text().replace('name = "leaf-integration"', 'name = "postgres-integration"')
-                            + '\n[[test]]\nname = "dr_provider"\npath = "tests/dr.rs"\n')
-        self.repo._write("tests/leaf-integration/tests/dr.rs", 'include!("../../fixtures/message.rs");\n')
-        self.repo._write("tests/fixtures/message.rs", "#[test] fn sample() {}\n")
-        subprocess.run(["cargo", "generate-lockfile"], cwd=self.repo.root, check=True, capture_output=True)
-        base = self.repo.commit("explicit Cargo target")
-        head = self.repo.change("tests/fixtures/message.rs", "#[test] fn updated() {}\n")
-        _, decision = self.repo.select(base=base, head=head)
-        self.assertEqual(decision["packages"], ["postgres-integration"])
-        self.assertIn("binary(=dr_provider)", decision["filter"])
-
     def test_actual_provider_inputs_select_their_consumers(self):
         archive = RSS_ROOT / "tests/archive-integration/tests/archive.rs"
         include = re.search(r'#\[path = "([^"]+)"\]\s*mod support;', archive.read_text())
@@ -800,35 +786,30 @@ pub use cases::shared::Original;
         spec.loader.exec_module(impact)
         def select(*changes):
             with patch.object(impact, "changed_paths", return_value=changes):
-                full, packages, _, expression = impact.select(RSS_ROOT, "HEAD", "HEAD")
+                full, packages, _, expression, inputs = impact.select(RSS_ROOT, "HEAD", "HEAD")
             self.assertFalse(full)
-            return packages, expression
+            return packages, expression, inputs
 
-        packages, expression = select(("M", path))
+        packages, expression, inputs = select(("M", path))
         self.assertEqual(packages, {"archive-integration", "postgres-integration"})
-        self.assertEqual(expression, "not package(/-integration$/) or package(=archive-integration) or "
-                         "(package(=postgres-integration) and (binary(=dr) or binary(=local_projection) or binary(=recovery)))")
+        self.assertEqual(expression, "all()")
+        self.assertEqual(set(inputs), {f"tests/postgres-integration/tests/{name}.rs"
+                                       for name in ("dr", "local_projection", "recovery")})
 
         webhook = "crates/transactional-messaging-webhook/src/signature.rs"
         transaction = "crates/transactional-messaging-postgres/src/transaction.rs"
         schema = "crates/transactional-messaging-postgres/migrations/install.sql"
-        _, webhook_only = select(("M", webhook))
+        _, webhook_only, _ = select(("M", webhook))
         self.assertEqual(webhook_only, "not package(/-integration$/) or package(=webhook-integration)")
-        _, postgres = select(("M", transaction), ("M", schema))
+        _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path))
+        self.assertFalse(inputs)
         for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "ledger-postgres", "identity-postgres"):
-            self.assertIn(f"package(={provider}-integration)", postgres)
+            self.assertIn(f"package(={provider}-integration)", postgres.split(" or "))
         self.assertNotIn("timeseries-clickhouse", postgres)
-        self.assertIn("observation_projection", postgres)
-        self.assertIn("not test(/^(https|pool)::/)", postgres)
-        _, moved = select(("D", webhook), ("A", transaction))
-        self.assertIn("package(=kafka-integration)", moved)
-        self.assertIn("package(=webhook-integration)", moved)
-        self.assertNotIn("not test(/^(https|pool)::/)", moved)
-        _, driver = select(("M", webhook), ("M", "crates/testkit/src/containers/postgres.rs"))
-        for consumer in ("postgres", "timeseries-clickhouse", "timeseries-postgres", "mqtt", "webhook"):
-            self.assertIn(f"package(={consumer}-integration)", driver)
-        for transport_only in ("amqp", "identity-oidc"):
-            self.assertNotIn(f"package(={transport_only}-integration)", driver)
+        _, moved, _ = select(("D", transaction), ("A", webhook))
+        self.assertEqual(moved, postgres)
+        _, driver, inputs = select(("M", webhook), ("M", "crates/testkit/src/containers/postgres.rs"))
+        self.assertEqual((driver, inputs), ("all()", ()))
 
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")

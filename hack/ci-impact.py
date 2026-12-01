@@ -53,12 +53,14 @@ class SelectionError(Exception):
         self.reason = reason
 
 
-def emit(full: bool, packages: set[str], reasons: set[str], expression: str = "all()") -> None:
+def emit(full: bool, packages: set[str], reasons: set[str], expression: str = "all()",
+         pg_inputs: tuple[str, ...] = ()) -> None:
     decision = {
         "full": full,
         "packages": [] if full else sorted(packages or set()),
         "reasons": sorted(reasons),
         "filter": expression,
+        "pg_inputs": pg_inputs,
     }
     print(json.dumps(decision, separators=(",", ":"), ensure_ascii=False))
 
@@ -458,8 +460,6 @@ MESSAGE_PG = "rss-transactional-messaging-postgres"
 
 def adapter_input(path: str) -> str | None:
     parent, _, name = path.rpartition("/")
-    if path == "crates/testkit/src/containers/postgres.rs":
-        return "testkit"
     if parent == "crates/transactional-messaging-webhook/src" and name in {
         "binding.rs", "config.rs", "connection.rs", "pool.rs", "publisher.rs", "signature.rs",
     }:
@@ -473,55 +473,36 @@ def adapter_input(path: str) -> str | None:
     return None
 
 
-# Broker and HTTP suites combine PG-backed delivery with independent transport tests.
-PG_TRANSPORT_TESTS = {
-    "kafka-integration": "not binary(/^(auth|suite)$/)",
-    "mqtt-integration": "not test(/^(broker::|protocol::|logging::|examples::|shared_mqtt_broker_smoke$)/)",
-    "webhook-integration": "not test(/^(https|pool)::/)",
-}
-
-
 def provider_filter(root: Path, packages: set[str], whole: set[str], adapters: set[str],
-                    fixture_targets: set[str]) -> str:
-    providers = {name for name in packages if name.endswith("-integration")}
-    if providers <= whole:
-        return "all()"
-    clauses = ["not package(/-integration$/)"]
-    for provider in sorted(providers):
-        package = f"package(={provider})"
-        if provider in whole:
-            clauses.append(package)
-            continue
-        scopes = {f"binary(={target})" for target in fixture_targets} if provider == "postgres-integration" else set()
+                    pg_inputs: set[str]) -> tuple[str, tuple[str, ...]]:
+    providers = {p for p in packages if p.endswith("-integration")}
+    selected = providers & whole
+    for provider in sorted(providers - whole):
         if adapters:
-            # rss-examples enables different adapters for each consuming integration package.
+            # Isolate features per consumer. A mixed suite can use the adapter in
+            # any of its targets, including through a helper or a re-export.
             tree = package_tree(root, provider)
-            used = adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE))
-            if WEBHOOK in used:
-                scopes.add("all()")
-            if MESSAGE_PG in used:
-                scopes.add("not binary(/^(observation|observation_projection|observation_page_capacity|fixture_isolation)$/)"
-                           if provider == "postgres-integration" else PG_TRANSPORT_TESTS.get(provider, "all()"))
-            if "testkit" in used and provider not in {"amqp-integration", "identity-oidc-integration"}:
-                scopes.add(PG_TRANSPORT_TESTS.get(provider, "all()"))
-        if "all()" in scopes:
-            clauses.append(package)
-        elif scopes:
-            clauses.append(f"({package} and ({' or '.join(sorted(scopes))}))")
-    return " or ".join(clauses)
+            if adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE)):
+                selected.add(provider)
+    inputs = () if "postgres-integration" in selected else tuple(sorted(pg_inputs))
+    if inputs:
+        selected.add("postgres-integration")
+    if selected == providers:
+        return "all()", inputs
+    return " or ".join(["not package(/-integration$/)", *(f"package(={p})" for p in sorted(selected))]), inputs
 
 
-def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], str]:
+def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], str, tuple[str, ...]]:
     changes = changed_paths(root, base, head)
     if not changes:
-        return False, set(), {"no-changes"}, "all()"
+        return False, set(), {"no-changes"}, "all()", ()
     # CI's Python contract tests always run, including when no Cargo package is selected.
     selector_changed = any(path in SELECTOR_FILES for _, path in changes)
     changes = [(status, path) for status, path in changes if path not in SELECTOR_FILES]
     if any(is_global(path) for _, path in changes):
-        return True, set(), {"global-input"}, "all()"
+        return True, set(), {"global-input"}, "all()", ()
     if all(is_docs(path) for _, path in changes):
-        return False, set(), {"selector-only" if selector_changed else "docs-only"}, "all()"
+        return False, set(), {"selector-only" if selector_changed else "docs-only"}, "all()", ()
 
     with checkout(root, head) as current:
         facts = metadata(current)
@@ -536,18 +517,14 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                 affected = graph_changes(previous, current, old_roots, roots)
 
         fixtures = [(status, path) for status, path in changes if path.startswith("tests/fixtures/")]
-        pg_binaries = {}
-        if fixtures and not cargo_changed:
-            for package in facts["packages"]:
-                if package["name"] == "postgres-integration" and package["id"] in facts["workspace_members"]:
-                    for target in package["targets"]:
-                        if target["kind"] == ["test"]:
-                            source = Path(target["src_path"]).relative_to(current).as_posix()
-                            pg_binaries.setdefault(source, set()).add(target["name"])
+        # A package library or build script could introduce readers outside the
+        # test binaries' own rustc dep-info. Retain the whole package in that case.
+        pg_tests_only = any(p["name"] == "postgres-integration" and p["id"] in facts["workspace_members"]
+                            and all(t["kind"] == ["test"] for t in p["targets"]) for p in facts["packages"])
         check_fixture_aliases(root, base, {path for status, path in fixtures if status != "A"})
         check_fixture_aliases(root, head, {path for status, path in fixtures if status != "D"})
         before, after = set(affected), set(affected)
-        whole, adapters, fixture_targets = set(), set(), set()
+        whole, adapters, pg_inputs = set(), set(), set()
         for status, path in changes:
             if is_docs(path) or path in ("Cargo.toml", "Cargo.lock"):
                 continue
@@ -560,10 +537,9 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                 for revision, members, macros, seeds in sides:
                     for package, reader in fixture_readers(root, revision, path, members, macros):
                         seeds.add(package)
-                        # A reader in a shared helper can feed several binaries.
-                        if (package == "postgres-integration" and reader in pg_binaries
-                                and all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in pg_binaries[reader])):
-                            fixture_targets.update(pg_binaries[reader])
+                        if (package == "postgres-integration" and pg_tests_only and status == "M"
+                                and reader.startswith("tests/postgres-integration/tests/") and reader.endswith(".rs")):
+                            pg_inputs.add(reader)
                             whole.update(reverse.get(package, ()))
                         else:
                             whole.add(package)
@@ -571,7 +547,7 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                 package = owner(path, old_roots if status == "D" else roots)
                 if package is None:
                     reason = "unowned-deletion" if status == "D" else "unknown-path"
-                    return True, set(), {reason}, "all()"
+                    return True, set(), {reason}, "all()", ()
                 (before if status == "D" else after).add(package)
                 adapter = adapter_input(path)
                 if adapter == package:
@@ -581,9 +557,9 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
         # Removed members can affect surviving callers. Only HEAD packages run.
         surviving = package_closure(before, old_reverse).intersection(reverse)
         packages = package_closure(after | surviving, reverse).intersection(reverse)
-        expression = "all()" if cargo_changed else provider_filter(
-            current, packages, package_closure(whole, reverse), adapters, fixture_targets)
-        return False, packages, {"package-change"}, expression
+        expression, inputs = ("all()", ()) if cargo_changed else provider_filter(
+            current, packages, package_closure(whole, reverse), adapters, pg_inputs)
+        return False, packages, {"package-change"}, expression, inputs
 
 
 def main() -> None:
