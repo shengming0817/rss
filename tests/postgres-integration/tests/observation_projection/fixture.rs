@@ -273,6 +273,16 @@ pub(super) fn rss_kib() -> anyhow::Result<u64> {
     Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
 }
 
+pub fn assert_receipt(actual: &rss_observation::Receipt, record: &Record) -> anyhow::Result<()> {
+    assert_eq!(
+        actual.fingerprint,
+        record.batch().fingerprint(record.scope())?
+    );
+    assert_eq!(actual.received_at, record.received_at());
+    assert_eq!(&actual.decision, record.decision());
+    Ok(())
+}
+
 pub fn assert_same_record(actual: &Record, expected: &Record) {
     assert_eq!(actual.scope(), expected.scope());
     assert_eq!(actual.batch(), expected.batch());

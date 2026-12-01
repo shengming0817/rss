@@ -566,7 +566,7 @@ async fn evidence_corruption(
         .await?;
     assert_eq!(
         store
-            .lookup(&read_grant(scope)?, &Id::new("s1")?, deadline())
+            .receive(&snapshot(scope, "s1", 0)?, deadline())
             .await
             .err()
             .map(|e| e.kind()),
@@ -1001,10 +1001,10 @@ async fn expanded_snapshot(store: &PgStore<Timer>) -> anyhow::Result<()> {
     else {
         anyhow::bail!("missing expanded snapshot")
     };
-    assert_eq!(durable.batch(), input.batch());
-    assert!(matches!(
-        store.receive(&input, deadline()).await?,
-        ReceiveOutcome::Replay(_)
-    ));
+    assert_eq!(durable.fingerprint, input.fingerprint());
+    let ReceiveOutcome::Replay(record) = store.receive(&input, deadline()).await? else {
+        anyhow::bail!("missing replay");
+    };
+    assert_eq!(record.batch(), input.batch());
     Ok(())
 }

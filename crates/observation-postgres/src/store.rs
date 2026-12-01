@@ -429,7 +429,29 @@ impl<C: Clock> ObservationStore for PgStore<C> {
             deadline,
             self.take_fault(),
             move |connection, _| {
-                Box::pin(async move { Ok(read(connection, &scope, &id).await?.lookup()) })
+                Box::pin(async move {
+                    let row: Option<(Vec<u8>, i64, Option<String>)> = sqlx::query_as(
+                        "SELECT fingerprint, received_at, decision FROM rss_observation.batches WHERE tenant_id=$1::uuid AND scope=$2 AND batch_id=$3",
+                    )
+                    .bind(scope.tenant().to_string())
+                    .bind(scope.encode()?)
+                    .bind(id.as_str())
+                    .fetch_optional(connection)
+                    .await
+                    .map_err(sql_error)?;
+                    let Some((fingerprint, received_at, decision)) = row else {
+                        return Ok(LookupOutcome::NotFound);
+                    };
+                    let fingerprint = fingerprint.try_into().map_err(|_| ErrorKind::Invariant)?;
+                    match decision {
+                        Some(wire) => {
+                            let time = u64::try_from(received_at).map_err(|_| ErrorKind::Invariant)?;
+                            let receipt = durable(rss_observation::Receipt::from_committed(fingerprint, time, &wire))?;
+                            Ok(LookupOutcome::Found(Box::new(receipt)))
+                        }
+                        None => Ok(LookupOutcome::Expired(fingerprint)),
+                    }
+                })
             },
         )
         .await
@@ -454,13 +476,6 @@ enum StoredBatch {
     Missing,
 }
 impl StoredBatch {
-    fn lookup(self) -> LookupOutcome {
-        match self {
-            Self::Found(record) => LookupOutcome::Found(record),
-            Self::Missing => LookupOutcome::NotFound,
-            Self::Expired(_) => LookupOutcome::Expired,
-        }
-    }
     fn retry(self, batch: &Batch, fingerprint: &[u8; 32]) -> Result<Option<ReceiveOutcome>, Error> {
         match self {
             Self::Missing => Ok(None),

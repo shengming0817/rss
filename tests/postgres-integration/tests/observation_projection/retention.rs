@@ -457,6 +457,11 @@ async fn retired_receipts_and_interleaved_journal() -> anyhow::Result<()> {
             .fetch_one(&mut *staged)
             .await?;
     assert_eq!(staged_count, 1);
+    let LookupOutcome::Found(visible) = store.lookup(&b_read, old.batch().id(), deadline()).await?
+    else {
+        anyhow::bail!("uncommitted reclaim hid the receipt");
+    };
+    assert_eq!(visible.fingerprint, old.fingerprint());
     let read_limit = page_budget(4)?;
     let (replay, resolved, page) = tokio::join!(
         store.receive(&old, deadline()),
@@ -620,7 +625,7 @@ async fn retired_receipts_and_interleaved_journal() -> anyhow::Result<()> {
     );
     assert!(matches!(
         store.lookup(&b_read, old.batch().id(), deadline()).await?,
-        LookupOutcome::Expired
+        LookupOutcome::Expired(fp) if fp == old.fingerprint()
     ));
     assert!(matches!(
         store
