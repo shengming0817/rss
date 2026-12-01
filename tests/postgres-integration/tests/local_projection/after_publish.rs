@@ -1,7 +1,8 @@
 use super::*;
 
-struct EffectWithPublication {
-    fail: std::sync::atomic::AtomicBool,
+pub(super) struct EffectWithPublication {
+    pub(super) dr: bool,
+    pub(super) fail: std::sync::atomic::AtomicBool,
 }
 impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
     async fn apply(
@@ -31,20 +32,23 @@ impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
         message: &MessageEnvelope<Vec<u8>>,
     ) -> Result<(), PgError> {
         let id = message.id().as_str().to_owned();
+        let dr = self.dr;
         tx.with_connection(move |c| {
             Box::pin(async move {
                 // The dependent update requires both staged terminal facts on this connection.
                 let visible: String = sqlx::query_scalar(
                     "SELECT o.message_id FROM rss_transactional_messaging.outbox o
                 JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id)
-                WHERE o.message_id=$1 AND o.status='published' AND i.disposition='succeeded'
-                AND o.projected_group=i.consumer_group AND o.fingerprint=i.fingerprint",
+                LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,NULL) d ON true
+                WHERE o.message_id=$1 AND i.disposition='succeeded' AND o.fingerprint=i.fingerprint
+                AND CASE WHEN $2 THEN d.status='completed' AND d.projected_group=i.consumer_group AND d.fingerprint=i.fingerprint
+                    ELSE o.status='published' AND o.projected_group=i.consumer_group END",
                 )
-                .bind(id)
+                .bind(id).bind(dr)
                 .fetch_one(&mut *c)
                 .await?;
                 sqlx::query("INSERT INTO public.effect_b VALUES($1) ON CONFLICT DO NOTHING")
-                    .bind(visible)
+                    .bind(if dr { format!("dr:{visible}") } else { visible })
                     .execute(c)
                     .await?;
                 Ok(())
@@ -63,7 +67,10 @@ pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
     f.append(id, "dependent").await?;
     let p = Fixture::projection_for(
         f.worker.clone(),
-        EffectWithPublication { fail: true.into() },
+        EffectWithPublication {
+            fail: true.into(),
+            dr: false,
+        },
         MessagingDomain::parse("dependent")?,
         group()?,
     )

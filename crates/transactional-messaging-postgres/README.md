@@ -578,7 +578,8 @@ A local effect can implement `PgConsumerEffect::after_local_publish` to update a
 record using the staged publication. The callback borrows the original transaction after the
 successful Inbox and source writes. Returning an error rolls back the transaction. Use an
 idempotent update keyed by the original message because a later source claim may settle from
-an existing Inbox receipt. Acknowledged commit or an exact durable readback establishes success.
+an existing Inbox receipt. For DR replay the staged source write completes the current DR member.
+Acknowledged commit or an exact durable readback establishes success.
 
 ### Broker relay/consumer grants
 

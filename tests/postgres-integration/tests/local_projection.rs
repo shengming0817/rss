@@ -1251,13 +1251,16 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
         sqlx::query("INSERT INTO rss_transactional_messaging.dr_members(tenant_id,operation_id,ordinal,message_id,consumer_group,fingerprint,outbox_seq,status) SELECT tenant_id,'00000000-0000-0000-0000-000000002891',$2,message_id,'',fingerprint,seq,'pending' FROM rss_transactional_messaging.outbox WHERE message_id=$1")
             .bind(id).bind(ordinal).execute(&f.owner).await?;
     }
-    let p = f
-        .projection(Effect {
-            gate: None,
-            reject: false,
-            fail: false,
-        })
-        .await?;
+    let p = Fixture::projection_for(
+        f.worker.clone(),
+        after_publish::EffectWithPublication {
+            fail: false.into(),
+            dr: true,
+        },
+        domain()?,
+        group()?,
+    )
+    .await?;
     f.worker
         .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
     let error = match p
@@ -1335,6 +1338,12 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     let matched: bool = sqlx::query_scalar("SELECT d.status='completed' AND d.projected_group=i.consumer_group AND d.fingerprint=i.fingerprint AND o.status='published' AND o.projected_group=i.consumer_group FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq JOIN rss_transactional_messaging.inbox i ON i.tenant_id=d.tenant_id AND i.message_id=d.message_id AND i.consumer_group='projection' WHERE d.tenant_id=$1::uuid AND d.operation_id='00000000-0000-0000-0000-000000002891' AND d.message_id='atomic-success'")
         .bind(tenant().to_string()).fetch_one(&f.owner).await?;
     assert!(matched);
+    let dependent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM public.effect_b WHERE id='dr:atomic-success')",
+    )
+    .fetch_one(&f.owner)
+    .await?;
+    assert!(dependent);
 
     let p = f
         .projection(Effect {
