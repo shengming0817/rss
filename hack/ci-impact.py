@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select affected Cargo workspace packages from a Git revision range."""
+"""Select affected workspace packages and provider tests from a Git revision range."""
 
 from __future__ import annotations
 
@@ -53,11 +53,14 @@ class SelectionError(Exception):
         self.reason = reason
 
 
-def emit(full: bool, packages: set[str] | None, reasons: set[str]) -> None:
+def emit(full: bool, packages: set[str], reasons: set[str], expression: str = "all()",
+         pg_inputs: tuple[str, ...] = ()) -> None:
     decision = {
         "full": full,
         "packages": [] if full else sorted(packages or set()),
         "reasons": sorted(reasons),
+        "filter": expression,
+        "pg_inputs": pg_inputs,
     }
     print(json.dumps(decision, separators=(",", ":"), ensure_ascii=False))
 
@@ -404,7 +407,7 @@ def check_fixture_aliases(root: Path, revision: str, fixtures: set[str]) -> None
                 raise SelectionError("shared-fixture-alias")
 
 
-def fixture_owners(root: Path, revision: str, path: str, roots, macro_sources: set[str]) -> set[str]:
+def fixture_readers(root: Path, revision: str, path: str, roots, macro_sources: set[str]) -> set[tuple[str, str]]:
     # Shared fixture imports use literal paths. Include unresolved directory
     # references conservatively (e.g. a build script constructing a filename).
     fixture = PurePosixPath(path)
@@ -417,7 +420,7 @@ def fixture_owners(root: Path, revision: str, path: str, roots, macro_sources: s
     direct = re.compile(r'\binclude(?:_bytes|_str)?\s*!\s*\(\s*"([^"\\\r\n]+)"\s*,?\s*\)')
     module_path = re.compile(r'#\[\s*path\s*=\s*"([^"\\]+)"')
     directory = re.compile(r"""(?:["'/])fixtures(?:[/{"']|$)""")
-    packages = set()
+    readers = set()
     for entry in result.stdout.decode().split("\0")[:-1]:
         filename = entry.split(":", 1)[1]
         if is_docs(filename) or filename in SELECTOR_FILES:
@@ -445,26 +448,65 @@ def fixture_owners(root: Path, revision: str, path: str, roots, macro_sources: s
                     PurePosixPath(value).name in (*fixture.parts, "", "..")
                     for value in attrs
                 ) or basename in remainder or directory.search(remainder)):
-            packages.add(package)
-    if not packages:
+            readers.add((package, filename))
+    if not readers:
         raise SelectionError("unknown-fixture-owner")
-    return packages
+    return readers
 
 
-def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str]]:
+WEBHOOK = "rss-transactional-messaging-webhook"
+MESSAGE_PG = "rss-transactional-messaging-postgres"
+
+
+def adapter_input(path: str) -> str | None:
+    parent, _, name = path.rpartition("/")
+    if parent == "crates/transactional-messaging-webhook/src" and name in {
+        "binding.rs", "config.rs", "connection.rs", "pool.rs", "publisher.rs", "signature.rs",
+    }:
+        return WEBHOOK
+    if path == "crates/transactional-messaging-postgres/migrations/install.sql" or (
+        parent == "crates/transactional-messaging-postgres/src" and name in {
+            "transaction.rs", "probe.sql", "outbox_policy_probe.sql", "outbox_storage_probe.sql",
+        }
+    ):
+        return MESSAGE_PG
+    return None
+
+
+def provider_filter(root: Path, packages: set[str], whole: set[str], adapters: set[str],
+                    pg_inputs: set[str]) -> tuple[str, tuple[str, ...]]:
+    providers = {p for p in packages if p.endswith("-integration")}
+    selected = providers & whole
+    for provider in sorted(providers - whole):
+        if adapters:
+            # Isolate features per consumer. A mixed suite can use the adapter in
+            # any of its targets, including through a helper or a re-export.
+            tree = package_tree(root, provider)
+            if adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE)):
+                selected.add(provider)
+    inputs = () if "postgres-integration" in selected else tuple(sorted(pg_inputs))
+    if inputs:
+        selected.add("postgres-integration")
+    if selected == providers:
+        return "all()", inputs
+    return " or ".join(["not package(/-integration$/)", *(f"package(={p})" for p in sorted(selected))]), inputs
+
+
+def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], str, tuple[str, ...]]:
     changes = changed_paths(root, base, head)
     if not changes:
-        return False, set(), {"no-changes"}
+        return False, set(), {"no-changes"}, "all()", ()
     # CI's Python contract tests always run, including when no Cargo package is selected.
     selector_changed = any(path in SELECTOR_FILES for _, path in changes)
     changes = [(status, path) for status, path in changes if path not in SELECTOR_FILES]
     if any(is_global(path) for _, path in changes):
-        return True, set(), {"global-input"}
+        return True, set(), {"global-input"}, "all()", ()
     if all(is_docs(path) for _, path in changes):
-        return False, set(), {"selector-only" if selector_changed else "docs-only"}
+        return False, set(), {"selector-only" if selector_changed else "docs-only"}, "all()", ()
 
     with checkout(root, head) as current:
-        roots, reverse, macro_sources = workspace_graph(current, metadata(current))
+        facts = metadata(current)
+        roots, reverse, macro_sources = workspace_graph(current, facts)
         cargo_changed = any(path in ("Cargo.toml", "Cargo.lock") or path.endswith("/Cargo.toml")
                             for _, path in changes)
         affected = set()
@@ -475,26 +517,49 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str]]:
                 affected = graph_changes(previous, current, old_roots, roots)
 
         fixtures = [(status, path) for status, path in changes if path.startswith("tests/fixtures/")]
+        # A package library or build script could introduce readers outside the
+        # test binaries' own rustc dep-info. Retain the whole package in that case.
+        pg_tests_only = any(p["name"] == "postgres-integration" and p["id"] in facts["workspace_members"]
+                            and all(t["kind"] == ["test"] for t in p["targets"]) for p in facts["packages"])
         check_fixture_aliases(root, base, {path for status, path in fixtures if status != "A"})
         check_fixture_aliases(root, head, {path for status, path in fixtures if status != "D"})
         before, after = set(affected), set(affected)
+        whole, adapters, pg_inputs = set(), set(), set()
         for status, path in changes:
             if is_docs(path) or path in ("Cargo.toml", "Cargo.lock"):
                 continue
             if path.startswith("tests/fixtures/"):
+                sides = []
                 if status != "A":
-                    before.update(fixture_owners(root, base, path, old_roots, old_macro_sources))
+                    sides.append((base, old_roots, old_macro_sources, before))
                 if status != "D":
-                    after.update(fixture_owners(root, head, path, roots, macro_sources))
+                    sides.append((head, roots, macro_sources, after))
+                for revision, members, macros, seeds in sides:
+                    for package, reader in fixture_readers(root, revision, path, members, macros):
+                        seeds.add(package)
+                        if (package == "postgres-integration" and pg_tests_only and status == "M"
+                                and reader.startswith("tests/postgres-integration/tests/") and reader.endswith(".rs")):
+                            pg_inputs.add(reader)
+                            whole.update(reverse.get(package, ()))
+                        else:
+                            whole.add(package)
             else:
                 package = owner(path, old_roots if status == "D" else roots)
                 if package is None:
                     reason = "unowned-deletion" if status == "D" else "unknown-path"
-                    return True, set(), {reason}
+                    return True, set(), {reason}, "all()", ()
                 (before if status == "D" else after).add(package)
+                adapter = adapter_input(path)
+                if adapter == package:
+                    adapters.add(adapter)
+                else:
+                    whole.add(package)
         # Removed members can affect surviving callers. Only HEAD packages run.
         surviving = package_closure(before, old_reverse).intersection(reverse)
-        return False, package_closure(after | surviving, reverse).intersection(reverse), {"package-change"}
+        packages = package_closure(after | surviving, reverse).intersection(reverse)
+        expression, inputs = ("all()", ()) if cargo_changed else provider_filter(
+            current, packages, package_closure(whole, reverse), adapters, pg_inputs)
+        return False, packages, {"package-change"}, expression, inputs
 
 
 def main() -> None:
@@ -508,8 +573,7 @@ def main() -> None:
             root = Path(os.fsdecode(root_result.stdout.rstrip(b"\n"))).resolve()
         except (OSError, ValueError) as error:
             raise SelectionError("invalid-path") from error
-        full, packages, reasons = select(root, base, head)
-        emit(full, packages, reasons)
+        emit(*select(root, base, head))
     except SelectionError as error:
         emit(True, set(), {error.reason})
     except Exception:
