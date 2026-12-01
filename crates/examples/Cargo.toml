@@ -14,7 +14,6 @@ timeseries-clickhouse = ["timeseries-core", "execution-pg", "dep:rss-timeseries-
 timeseries-timescaledb = ["timeseries-pg", "rss-timeseries-postgres/timescaledb"]
 timeseries-pg = ["timeseries-core", "execution-pg", "dep:rss-timeseries-postgres"]
 timeseries-core = ["dep:rss-timeseries", "dep:rss-request-context"]
-webhook = ["execution-pg", "core", "rss-transactional-messaging/producer", "dep:rss-transactional-messaging-webhook", "dep:rss-transactional-messaging-postgres", "dep:rss-transactional-messaging-runtime", "rss-transactional-messaging-runtime/producer", "dep:rss-contract", "dep:ipnet"]
 default = []
 diagnostic = ["dep:rss-diag-context"]
 task-local = ["diagnostic", "rss-diag-context/task-local", "dep:tokio"]
@@ -64,8 +63,6 @@ recovery-managed = ["recovery-archive", "rss-transactional-messaging-postgres/rs
 rss-timeseries-clickhouse = { workspace = true, optional = true }
 rss-timeseries-postgres = { workspace = true, optional = true }
 rss-timeseries = { workspace = true, optional = true }
-rss-transactional-messaging-webhook = { workspace = true, optional = true }
-ipnet = { workspace = true, optional = true }
 anyhow.workspace = true
 rss-transactional-messaging-postgres = { workspace = true, optional = true }
 rss-transactional-messaging-amqp = { workspace = true, optional = true }
@@ -172,11 +169,6 @@ required-features = ["recovery-pg"]
 name = "recovery-archive"
 path = "src/bin/recovery-archive.rs"
 required-features = ["recovery-archive"]
-
-[[bin]]
-name = "webhook"
-path = "src/bin/webhook.rs"
-required-features = ["webhook"]
 
 [[bin]]
 name = "timeseries"

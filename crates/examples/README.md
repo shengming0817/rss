@@ -193,10 +193,11 @@ revision, package versions, archive digests and actual results.
 
 ## Webhook
 
-`webhook` feature / binary demonstrates PG Outbox → existing relay → signed HTTPS.
-The `webhook-integration` fixture owns PG, HTTPS and independent receipt/signature assertions.
-Run `python3 hack/webhook-package-proof.py --source` or supply `--artifacts <bundle> --revision <SHA>`
-for the same independent consumer. Fixture credentials travel over stdin, not process arguments.
+已有 fixture 时，运行 `cargo run --locked -p webhook-integration --bin webhook < input.json`。
+该场景通过 PG Outbox 和 relay 发送签名 HTTPS 请求，凭据通过有界 stdin 传入。
+从仓库根目录运行 `python3 hack/webhook-package-proof.py --source` 可自动准备 PG 和 HTTPS fixture，
+核验签名、原始正文和 PG 发布终态。固定候选使用同一命令入口和场景源码，
+将参数替换为 `--artifacts <bundle> --revision <SHA>`。
 
 ## 时序核心
 
