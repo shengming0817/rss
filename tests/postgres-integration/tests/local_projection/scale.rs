@@ -10,6 +10,17 @@ async fn append(
     count: usize,
     partitions: usize,
 ) -> anyhow::Result<()> {
+    append_at_epoch(f, prefix, start, count, partitions, 1).await
+}
+
+async fn append_at_epoch(
+    f: &Fixture,
+    prefix: &str,
+    start: usize,
+    count: usize,
+    partitions: usize,
+    epoch: i64,
+) -> anyhow::Result<()> {
     for base in (start..start + count).step_by(500) {
         let end = (base + 500).min(start + count);
         let messages = (base..end)
@@ -33,7 +44,7 @@ async fn append(
         committed(
             f.producer
                 .local_tx_with_context(
-                    crate::execution(tenant(), 1),
+                    crate::execution(tenant(), epoch),
                     OperationDeadline::from_remaining(Duration::from_secs(60)),
                     (writer, messages),
                     |(writer, messages), tx| {
@@ -155,6 +166,60 @@ pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
             "{name} work grew with future heads: {before} -> {after}"
         );
     }
+    original_scope_work(f).await
+}
+
+const SPARSE_CLAIM: &str =
+    "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
+const SPARSE_WAKEUP: &str =
+    "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
+
+async fn original_scope_work(f: &Fixture) -> anyhow::Result<()> {
+    // Make the full prior population due before promotion. The current epoch has a single head.
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp() WHERE message_id LIKE 'sparse-%'")
+        .execute(&f.owner).await?;
+    sqlx::query(
+        "UPDATE rss_transactional_messaging.tenant_epoch SET epoch=2 WHERE tenant_id=$1::uuid",
+    )
+    .bind(tenant().to_string())
+    .execute(&f.owner)
+    .await?;
+    append_at_epoch(f, "original-due", 0, 1, 0, 2).await?;
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox")
+        .execute(&f.owner)
+        .await?;
+    let mut tx = f.raw_worker.begin().await?;
+    scope_original(&mut tx, 2).await?;
+    let wakeup: (bool, Option<i64>) = sqlx::query_as(SPARSE_WAKEUP)
+        .bind(tenant().to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(wakeup, (true, None));
+    let claimed: Vec<String> = sqlx::query_scalar(SPARSE_CLAIM)
+        .bind(tenant().to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(claimed, ["original-due-0"]);
+    tx.rollback().await?;
+    for (name, sql) in [
+        ("original-claim", SPARSE_CLAIM),
+        ("original-wakeup", SPARSE_WAKEUP),
+    ] {
+        let blocks = sparse_work(f, name, sql, 10_000, Some(2)).await?;
+        assert!(
+            blocks < 512,
+            "{name} inspected retired sources: {blocks} blocks"
+        );
+    }
+    Ok(())
+}
+
+async fn scope_original(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    epoch: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT set_config('rss.execution_epoch',$1,true),set_config('rss.outbox_source_scope','original',true)")
+        .bind(epoch.to_string()).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -163,8 +228,6 @@ async fn sparse_population(
     start: usize,
     population: usize,
 ) -> anyhow::Result<[u64; 2]> {
-    const CLAIM: &str = "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
-    const WAKE: &str = "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
     append(f, "sparse", start, population - start, population).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp()+interval '1 day' WHERE message_id<>'sparse-0' AND retry_after<=statement_timestamp()")
         .execute(&f.owner).await?;
@@ -172,12 +235,12 @@ async fn sparse_population(
     assert_eq!(plan["Actual Rows"].as_u64(), Some(1));
 
     let mut tx = f.raw_worker.begin().await?;
-    let (due, next): (bool, Option<i64>) = sqlx::query_as(WAKE)
+    let (due, next): (bool, Option<i64>) = sqlx::query_as(SPARSE_WAKEUP)
         .bind(tenant().to_string())
         .fetch_one(&mut *tx)
         .await?;
     assert!(due && next.is_some_and(|us| us > 0));
-    let claimed: Vec<String> = sqlx::query_scalar(CLAIM)
+    let claimed: Vec<String> = sqlx::query_scalar(SPARSE_CLAIM)
         .bind(tenant().to_string())
         .fetch_all(&mut *tx)
         .await?;
@@ -185,8 +248,8 @@ async fn sparse_population(
     tx.rollback().await?;
 
     Ok([
-        sparse_work(f, "claim", CLAIM, population).await?,
-        sparse_work(f, "wakeup", WAKE, population).await?,
+        sparse_work(f, "claim", SPARSE_CLAIM, population, None).await?,
+        sparse_work(f, "wakeup", SPARSE_WAKEUP, population, None).await?,
     ])
 }
 
@@ -195,10 +258,14 @@ async fn sparse_work(
     name: &str,
     sql: &'static str,
     population: usize,
+    original_epoch: Option<i64>,
 ) -> anyhow::Result<u64> {
     let mut blocks = Vec::new();
     for attempt in 0..4 {
         let mut tx = f.raw_worker.begin().await?;
+        if let Some(epoch) = original_epoch {
+            scope_original(&mut tx, epoch).await?;
+        }
         let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"
         )))

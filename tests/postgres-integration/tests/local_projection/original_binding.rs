@@ -113,6 +113,18 @@ async fn scenario(f: &Fixture) -> anyhow::Result<()> {
             Duration::from_secs(1),
         )?,
     )?;
+    append(&f.producer, old, "original-dr-selected", None).await?;
+    let published = relay
+        .claim_partition_heads(old, NonZeroUsize::MIN, deadline())
+        .await
+        .into_result()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("original DR source"))?;
+    relay
+        .settle(published, OutboxSettlement::Published(()), deadline())
+        .await
+        .into_result()?;
     append(&f.producer, old, "original-old-leased", None).await?;
     let leased = relay
         .claim_partition_heads(old, limit, deadline())
@@ -136,6 +148,25 @@ async fn scenario(f: &Fixture) -> anyhow::Result<()> {
     let empty = local.next_wakeup(current, deadline()).await?;
     assert!(!empty.due_now() && empty.next_deadline().is_none());
     assert!(legacy.next_wakeup(current, deadline()).await?.due_now());
+    let mut peer_cursor = f.owner.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('rss-tmsg-claim:'||$1||':orders:original',0))")
+        .bind(current.tenant().to_string()).execute(&mut *peer_cursor).await?;
+    let validator = Bound(current);
+    let empty = local
+        .project_batch(
+            current,
+            &validator,
+            limit,
+            deadline(),
+            Duration::from_secs(2),
+        )
+        .await?;
+    assert_eq!(
+        empty.scan_progress(),
+        rss_transactional_messaging::outbox::OutboxScanProgress::Complete
+    );
+    drop(empty);
+    peer_cursor.rollback().await?;
 
     append(
         &f.producer,
@@ -208,8 +239,8 @@ async fn scenario(f: &Fixture) -> anyhow::Result<()> {
     let empty = local.next_wakeup(current, deadline()).await?;
     assert!(!empty.due_now() && empty.next_deadline().is_none());
 
-    check_explicit_recovery(f, current, &local).await?;
-    check_new_lineage(f, current).await
+    let recovered = check_explicit_recovery(f, current, &local).await?;
+    check_new_lineage(f, recovered).await
 }
 
 async fn check_new_lineage(f: &Fixture, prior: ExecutionBinding) -> anyhow::Result<()> {
@@ -277,34 +308,63 @@ async fn check_explicit_recovery(
     f: &Fixture,
     binding: ExecutionBinding,
     projection: &PgLocalProjection<Effect, Key>,
-) -> anyhow::Result<()> {
-    // Seed one already authorized broker plan. The DR suite owns plan authorization.
-    let plan = "00000000-0000-0000-0000-000000003442";
-    let mut tx = owner_tx(f, binding).await?;
-    sqlx::query("INSERT INTO rss_transactional_messaging.dr_plans(tenant_id,operation_id,request_digest,lineage,epoch,kind,evidence) VALUES($1::uuid,$2::uuid,$3,$4,$5,'broker','{}')")
-        .bind(binding.tenant().to_string()).bind(plan).bind([4u8;32].as_slice())
-        .bind(binding.storage().lineage().as_slice()).bind(binding.epoch().get())
-        .execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO rss_transactional_messaging.dr_members(tenant_id,operation_id,ordinal,message_id,consumer_group,fingerprint,outbox_seq,status) SELECT tenant_id,$1::uuid,0,message_id,'',fingerprint,seq,'pending' FROM rss_transactional_messaging.outbox WHERE message_id='original-old-dead'")
-        .bind(plan).execute(&mut *tx).await?;
-    tx.commit().await?;
-    assert!(projection.next_wakeup(binding, deadline()).await?.due_now());
+) -> anyhow::Result<ExecutionBinding> {
+    use rss_transactional_messaging_recovery::{
+        Authorization, Authorizer, Challenge, Error, OperationId, Version, authorize_dr, dr::*,
+    };
+    struct AllowFixture;
+    impl Authorizer for AllowFixture {
+        async fn authorize(
+            &self,
+            challenge: Challenge<'_>,
+            _: OperationDeadline,
+        ) -> Result<Authorization, Error> {
+            Ok(challenge.authorized())
+        }
+    }
+    let source = message("original-dr-selected", "orders")?;
+    let operation = OperationId::new();
+    let timer = Timer::new();
+    let plan = authorize_dr(
+        &AllowFixture,
+        Plan::new(
+            binding.tenant(),
+            operation,
+            binding.storage(),
+            binding.epoch(),
+            RestoreEvidence::new([3; 32], [4; 32])?,
+            vec![Member::Outbox {
+                message: source.id().clone(),
+                fingerprint: MessageFingerprint::of(&source),
+                version: Version::new(1)?,
+            }],
+        )?,
+        &timer,
+        timer.cutoff(),
+    )
+    .await?;
+    let dr = PgDrStore::connect(f.dr_config.clone(), Timer::new(), binding.storage()).await?;
+    dr.apply(&plan, deadline()).await.into_result()?;
+    dr.close().await;
+    let current =
+        ExecutionBinding::new(binding.storage(), binding.tenant(), binding.epoch().next()?);
+    assert!(projection.next_wakeup(current, deadline()).await?.due_now());
     let mut batch = collect_batch(projection.project_batch(
-        binding,
-        &Bound(binding),
+        current,
+        &Bound(current),
         NonZeroUsize::try_from(8usize)?,
         deadline(),
         Duration::from_secs(2),
     ))
     .await?;
     assert_eq!(batch.len(), 1);
-    assert_eq!(batch[0].message_id().as_str(), "original-old-dead");
+    assert_eq!(batch[0].message_id(), source.id());
     assert_eq!(
         committed_projection(batch.remove(0).into_outcome()?)?.disposition(),
         TerminalDisposition::Succeeded
     );
-    let settled: bool = sqlx::query_scalar("SELECT d.status='completed' AND o.status='dead_letter' AND o.source_epoch=1 FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.seq=d.outbox_seq AND o.tenant_id=d.tenant_id WHERE d.operation_id=$1::uuid")
-        .bind(plan).fetch_one(&f.owner).await?;
+    let settled: bool = sqlx::query_scalar("SELECT d.status='completed' AND o.status='published' AND o.source_epoch=1 FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.seq=d.outbox_seq AND o.tenant_id=d.tenant_id WHERE d.message_id=$1")
+        .bind(source.id().as_str()).fetch_one(&f.owner).await?;
     assert!(settled);
-    Ok(())
+    Ok(current)
 }

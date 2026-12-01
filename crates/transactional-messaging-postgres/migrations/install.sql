@@ -845,7 +845,7 @@ BEGIN
  -- FETCH NEXT avoids PL/pgSQL FOR's prefetch locks and never reopens an exhausted scan.
  -- ref: PostgreSQL REL_17_6 src/pl/plpgsql/src/pl_exec.c exec_stmt_fetch/exec_for_query.
  -- Contention may repeat metadata work, but never serializes relay transactions.
- owns_progress:=pg_try_advisory_xact_lock(hashtextextended('rss-tmsg-claim:'||p_tenant::text||':'||p_domain||CASE WHEN original THEN ':original' ELSE '' END,0));
+ owns_progress:=pg_try_advisory_xact_lock(hashtextextended((CASE WHEN original THEN 'rss-tmsg-claim-original:' ELSE 'rss-tmsg-claim:' END)||p_tenant::text||':'||p_domain,0));
  SELECT * INTO progress FROM outbox_scan s WHERE s.tenant_id=p_tenant AND s.domain=p_domain AND s.original_only=original;
  had_cursor:=FOUND;
  resumed:=had_cursor AND (progress.epoch,progress.lineage) IS NOT DISTINCT FROM (e,l);
