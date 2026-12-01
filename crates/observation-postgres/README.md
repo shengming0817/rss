@@ -200,6 +200,8 @@ no Inventory, source precedence, device authentication or compliance policy ente
 
 Real PostgreSQL T2 in `observation-postgres-integration --test projection` proves ordered
 visibility/rollback, large references, multi-source/tenant/registration/epoch separation, tenant admission at exhaustion, atomic effect/checkpoint recovery and worker-process kill after staged SQL.
+The page-cost tests cover all three report shapes by default. For per-phase process memory, run one
+exact cost test per fresh process with `RSS_OBSERVATION_RSS=1` and `RSS_OBS_SHAPE=small|large|mixed`.
 Package proof consumes core, base adapter, Source-only and PostgreSQL-bridge compositions from
 exact `.crate` files; the Source-only closure rejects the concrete Projection PostgreSQL adapter.
 

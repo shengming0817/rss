@@ -12,10 +12,25 @@ const CASES: [(&str, &str); 3] = [
     ("mixed", "00000000-0000-0000-0000-000000000003"),
 ];
 
+// Opt-in RSS peaks require a fresh process for exactly one shape.
+fn cases() -> anyhow::Result<&'static [(&'static str, &'static str)]> {
+    if std::env::var_os("RSS_OBSERVATION_RSS").is_none() {
+        return Ok(&CASES);
+    }
+    let shape = std::env::var("RSS_OBS_SHAPE").map_err(|_| {
+        anyhow::anyhow!("set RSS_OBS_SHAPE to small, large or mixed for RSS sampling")
+    })?;
+    let case = CASES
+        .iter()
+        .find(|(name, _)| *name == shape)
+        .ok_or_else(|| anyhow::anyhow!("unknown RSS_OBS_SHAPE: {shape}"))?;
+    Ok(std::slice::from_ref(case))
+}
+
 #[tokio::test]
 async fn local_page_cost() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
-    for (shape, tenant) in CASES {
+    for &(shape, tenant) in cases()? {
         measure(&f, tenant, shape).await?;
     }
     Ok(())
@@ -24,7 +39,7 @@ async fn local_page_cost() -> anyhow::Result<()> {
 #[tokio::test]
 async fn reference_page_cost() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
-    for (shape, tenant) in CASES {
+    for &(shape, tenant) in cases()? {
         measure_references(&f, tenant, shape).await?;
     }
     Ok(())
