@@ -24,7 +24,8 @@ async fn claim(store: &PgOutboxStore<()>) -> anyhow::Result<PgOutboxClaim> {
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("expected policy claim"))
@@ -86,7 +87,8 @@ async fn first_retry(owner: &PgPool, config: PgConfig) -> anyhow::Result<(i64, i
     let before = now_us(owner).await?;
     first
         .settle(original, OutboxSettlement::Retry, deadline())
-        .await?;
+        .await
+        .into_result()?;
     let persisted = facts(owner, "policy-first").await?;
     assert_eq!((persisted.0, persisted.2), (frozen, 1));
     assert!((before..=now_us(owner).await?).contains(&(persisted.1 - 3_000_000)));
@@ -100,7 +102,8 @@ async fn backoff(owner: &PgPool, first: &PgOutboxStore<()>, frozen: i64) -> anyh
         let before = now_us(owner).await?;
         first
             .settle(item, OutboxSettlement::Retry, deadline())
-            .await?;
+            .await
+            .into_result()?;
         let (absolute, retry, count) = facts(owner, "policy-first").await?;
         assert_eq!((absolute, count), (frozen, attempts.saturating_add(1)));
         assert!((before..=now_us(owner).await?).contains(&(retry - seconds * 1_000_000)));
@@ -119,7 +122,8 @@ async fn new_window(owner: &PgPool, config: PgConfig) -> anyhow::Result<()> {
         .execute(owner).await?;
     second
         .settle(item, OutboxSettlement::Retry, deadline())
-        .await?;
+        .await
+        .into_result()?;
     let (absolute, retry, count) = facts(owner, "policy-second").await?;
     assert_eq!((retry, count), (absolute, 1));
     Ok(())

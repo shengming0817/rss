@@ -114,7 +114,8 @@ async fn tail(
                 32usize.try_into()?,
                 deadline(),
             )
-            .await?;
+            .await
+            .into_result()?;
         if batch.is_empty() {
             assert_eq!(batch.scan_progress(), OutboxScanProgress::Continue);
         } else {
@@ -181,7 +182,8 @@ async fn all_leased(f: &Fixture, store: Arc<PgOutboxStore<()>>) -> anyhow::Resul
                 32usize.try_into()?,
                 deadline(),
             )
-            .await?;
+            .await
+            .into_result()?;
         assert!(batch.is_empty());
         assert_eq!(batch.scan_progress(), OutboxScanProgress::Complete);
     }
@@ -227,7 +229,8 @@ async fn late_generation(f: &Fixture, store: &PgOutboxStore<()>) -> anyhow::Resu
                 32usize.try_into()?,
                 deadline(),
             )
-            .await?;
+            .await
+            .into_result()?;
         if batch.is_empty() {
             assert_eq!(batch.scan_progress(), OutboxScanProgress::RetryLater);
         } else {
@@ -261,7 +264,8 @@ async fn contended_progress(f: &Fixture, store: &PgOutboxStore<()>) -> anyhow::R
             32usize.try_into()?,
             deadline(),
         )
-        .await?;
+        .await
+        .into_result()?;
     assert!(blocked.is_empty());
     assert_eq!(blocked.scan_progress(), OutboxScanProgress::RetryLater);
     held.rollback().await?;
@@ -281,7 +285,8 @@ async fn current_generation(f: &Fixture, store: &PgOutboxStore<()>) -> anyhow::R
             32usize.try_into()?,
             deadline(),
         )
-        .await?;
+        .await
+        .into_result()?;
     assert!(empty.is_empty());
     assert_eq!(empty.scan_progress(), OutboxScanProgress::Complete);
     Ok(())

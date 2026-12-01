@@ -7,7 +7,7 @@ use rss_request_context::TenantId;
 pub struct InvalidBinding;
 
 /// Positive tenant execution generation, distinct from per-message recovery versions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Epoch(i64);
 impl Epoch {
     /// Validate the persisted positive bigint domain.
@@ -33,7 +33,7 @@ impl Epoch {
 
 /// Exact physical restore unit and externally established lineage. These values are identifiers,
 /// not authentication: the host must obtain them outside the database's restore boundary.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct StorageIdentity {
     target: [u8; 16],
     lineage: [u8; 16],
@@ -63,7 +63,7 @@ impl std::fmt::Debug for StorageIdentity {
 
 /// Exact execution identity for one operation, supplied by the trusted host.
 /// This value neither authenticates a tenant nor discovers its current database epoch.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ExecutionBinding {
     storage: StorageIdentity,
     tenant: TenantId,

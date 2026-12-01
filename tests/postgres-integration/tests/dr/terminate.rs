@@ -82,16 +82,19 @@ pub async fn run(
     let one = std::num::NonZeroUsize::new(1).ok_or_else(|| anyhow::anyhow!("limit"))?;
     let first = outbox7
         .claim_partition_heads(binding(7)?, one, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("first"))?;
     outbox7
         .settle(first, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     let old = outbox7
         .claim_partition_heads(binding(7)?, one, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("old"))?;
@@ -100,7 +103,8 @@ pub async fn run(
     assert!(
         outbox7
             .claim_partition_heads(binding(7)?, one, deadline())
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     let store7 = Box::pin(PgDrStore::connect(
@@ -268,18 +272,21 @@ pub async fn run(
         outbox7
             .settle(old, OutboxSettlement::Published(()), deadline())
             .await
+            .into_result()
             .is_err()
     );
     assert!(
         outbox7
             .claim_partition_heads(binding(7)?, one, deadline())
             .await
+            .into_result()
             .is_err()
     );
     let outbox8 = &outbox7;
     let successor = outbox8
         .claim_partition_heads(binding(8)?, one, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("unblocked successor"))?;
@@ -292,7 +299,8 @@ pub async fn run(
     );
     outbox8
         .settle(successor, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     r7.close().await;
     store6.close().await;
     store7.close().await;

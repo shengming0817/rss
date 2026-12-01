@@ -163,14 +163,16 @@ async fn retry_at_original_deadline(
 ) -> anyhow::Result<()> {
     let claim = outbox
         .claim_partition_heads(binding(4)?, capacity, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("due DR retry"))?;
     sqlx::query("UPDATE rss_transactional_messaging.policy SET retry_initial_seconds=2147483647,retry_max_seconds=2147483647").execute(owner).await?;
     outbox
         .settle(claim, OutboxSettlement::Retry, deadline())
-        .await?;
+        .await
+        .into_result()?;
     let capped:bool=sqlx::query_scalar("SELECT m.retry_after=o.automatic_retry_deadline AND m.message_id=o.message_id
         FROM rss_transactional_messaging.dr_members m JOIN rss_transactional_messaging.outbox o ON o.seq=m.outbox_seq
         WHERE m.operation_id=$1::uuid AND m.message_id='published'").bind(plan.request().operation().to_string()).fetch_one(owner).await?;
@@ -196,7 +198,8 @@ pub async fn run(
     let two = std::num::NonZeroUsize::new(2).ok_or_else(|| anyhow::anyhow!("limit"))?;
     let batch = outbox4
         .claim_partition_heads(binding(4)?, two, deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         batch.len(),
         1,
@@ -215,7 +218,8 @@ pub async fn run(
     assert!(
         outbox4
             .claim_partition_heads(binding(4)?, two, deadline())
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     let before: i64 =
@@ -224,7 +228,8 @@ pub async fn run(
             .await?;
     outbox4
         .settle(claim, OutboxSettlement::Retry, deadline())
-        .await?;
+        .await
+        .into_result()?;
     let (retry_us, observed_us, count): (i64,i64,i32) = sqlx::query_as(
         "SELECT (extract(epoch FROM retry_after)*1000000)::bigint,(extract(epoch FROM clock_timestamp())*1000000)::bigint,retry_count
          FROM rss_transactional_messaging.dr_members WHERE message_id='published' AND operation_id=$1::uuid")
@@ -240,7 +245,8 @@ pub async fn run(
     assert!(
         outbox4
             .claim_partition_heads(binding(4)?, two, deadline())
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     fixture_sql(owner,4,"UPDATE rss_transactional_messaging.dr_members SET retry_after=clock_timestamp()-interval '1 second' WHERE status='pending'").await?;
@@ -253,21 +259,54 @@ pub async fn run(
     Box::pin(retry_at_original_deadline(owner, &outbox4, &p, two)).await?;
     let claim = outbox4
         .claim_partition_heads(binding(4)?, two, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("retry"))?;
+    let dead_letter = outbox4.settlement_recovery(
+        &claim,
+        rss_transactional_messaging::outbox::OutboxDisposition::DeadLetter,
+    );
+    let published = outbox4.settlement_recovery(
+        &claim,
+        rss_transactional_messaging::outbox::OutboxDisposition::Published,
+    );
+    assert!(
+        outbox4
+            .resolve_settlement(&published, deadline())
+            .await
+            .into_result()?
+            .is_none(),
+        "published source is not proof of this DR member's completion"
+    );
     outbox4
         .settle(claim, OutboxSettlement::DeadLetter, deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         status(&store3, &p).await?,
         vec![MemberStatus::Blocked(BlockReason::PermanentPublishFailure)]
     );
+    assert_eq!(
+        outbox4
+            .resolve_settlement(&dead_letter, deadline())
+            .await
+            .into_result()?,
+        Some(rss_transactional_messaging::outbox::OutboxDisposition::DeadLetter)
+    );
+    assert!(
+        outbox4
+            .resolve_settlement(&published, deadline())
+            .await
+            .into_result()?
+            .is_none()
+    );
     for _ in 0..3 {
         let idle = outbox4
             .claim_partition_heads(binding(4)?, two, deadline())
-            .await?;
+            .await
+            .into_result()?;
         assert!(idle.is_empty());
         assert_eq!(
             idle.scan_progress(),
@@ -287,6 +326,20 @@ pub async fn run(
     .await?;
     let expired = plan("published", 4, OperationId::new()).await?;
     committed(store4.apply(&expired, deadline()).await)?;
+    assert!(
+        outbox4
+            .resolve_settlement(&dead_letter, deadline())
+            .await
+            .fold(
+                |_| false,
+                |_| false,
+                |_| false,
+                |_| false,
+                |_| false,
+                |_| true
+            ),
+        "a new DR generation fences the old recovery handle"
+    );
     let store5 = Box::pin(PgDrStore::connect(
         operator.clone(),
         Timer::new(),
@@ -304,7 +357,8 @@ pub async fn run(
     assert!(
         outbox5
             .claim_partition_heads(binding(5)?, two, deadline())
-            .await?
+            .await
+            .into_result()?
             .is_empty()
     );
     assert_eq!(
@@ -324,13 +378,15 @@ pub async fn run(
     let outbox6 = &outbox4;
     let claim = outbox6
         .claim_partition_heads(binding(6)?, two, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("head"))?;
     outbox6
         .settle(claim, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         status(&store5, &completed).await?,
         vec![
@@ -342,7 +398,8 @@ pub async fn run(
     assert_eq!(published, 2);
     let successor = outbox6
         .claim_partition_heads(binding(6)?, two, deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(successor.len(), 1);
     let claim = successor
         .into_iter()
@@ -357,7 +414,8 @@ pub async fn run(
     );
     outbox6
         .settle(claim, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     let unchanged:bool=sqlx::query_scalar("SELECT o.status='published' AND o.envelope=r.envelope AND o.payload=r.payload AND o.fingerprint=r.fingerprint AND o.automatic_retry_deadline=r.automatic_retry_deadline FROM rss_transactional_messaging.outbox o CROSS JOIN public.dr_original r WHERE o.message_id='published'").fetch_one(owner).await?;
     assert!(unchanged);
     // Roll back the fixture's clock reversal so subsequent DR scenarios retain their source.

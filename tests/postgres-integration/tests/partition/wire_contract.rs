@@ -201,7 +201,8 @@ async fn complete_message(runtime: Arc<PgRuntime>, raw: &PgPool) -> anyhow::Resu
             NonZeroUsize::MIN,
             deadline(),
         )
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .expect("SQL message is relay-decodable");
@@ -213,7 +214,8 @@ async fn complete_message(runtime: Arc<PgRuntime>, raw: &PgPool) -> anyhow::Resu
     );
     store
         .settle(claim, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     // Duplicate and unsorted attributes would give multiple encodings of one authored map.
     for reverse in [false, true] {
         let mut fields = frames(&item);

@@ -56,8 +56,8 @@ falls short after a policy increase returns a retention error and keeps its HOT 
 
 A shared producer and consumer login must not own the schema/tables, be superuser, have BYPASSRLS, or belong to the
 relay role. Grant it schema USAGE; policy SELECT; Inbox SELECT/INSERT/UPDATE/DELETE; Outbox
-SELECT; and EXECUTE on `check_execution`, the three relay functions, `next_outbox_wakeup(uuid,text)`, `prepare_outbox_partitions(jsonb)`
-and `append_outbox(bytea,jsonb)`. Give it no Outbox INSERT, allocator access or sequence privilege. Grant no schema
+SELECT; and EXECUTE on `check_execution`, the three relay functions, `next_outbox_wakeup(uuid,text)`, `prepare_outbox_partitions(jsonb)`,
+`local_projection_dr_status(uuid,bigint,uuid)` and `append_outbox(bytea,jsonb)`. Give it no Outbox INSERT, allocator access or sequence privilege. Grant no schema
 CREATE or policy mutation rights. The migration revokes PUBLIC EXECUTE. RLS remains ENABLE/FORCE,
 including for the non-bypass relay function owner through its explicit Outbox-only policy.
 
@@ -411,6 +411,7 @@ Grant the current Outbox signatures:
 GRANT EXECUTE ON FUNCTION
  rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),
  rss_transactional_messaging.next_outbox_wakeup(uuid,text),
+ rss_transactional_messaging.local_projection_dr_status(uuid,bigint,uuid),
  rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),
  rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text),
  rss_transactional_messaging.prepare_outbox_partitions(jsonb),
@@ -477,7 +478,24 @@ Supply new operation bindings for the committed epoch before resuming work on th
 then proceed because the old DR partition barrier has lost execution authority. The original
 same-ID deadline is never extended; product policy decides whether later new-ID recovery is needed.
 
+`PgProjectionAttempt::into_parts()` returns the original consumer outcome, its recovery coordinate,
+and any independent Outbox cleanup failure. Inspect both transaction results; cleanup cannot
+replace the original effect result or authorize replay.
+
 ## Outbox writer and relay capabilities
+
+Claim and settlement return the core `LocalTxAttempt`, including distinct `CommitUnknown` and
+`RollbackFailed` outcomes. These never export usable claims or enter ordinary retry. Only
+acknowledged rollback of allocator contention retries under the original settlement deadline.
+Before consuming a claim, capture `settlement_recovery(&claim, disposition)`. Its read-only handle
+retains the original tenant, storage epoch, message fingerprint, non-authorizing claim attempt ID, requested disposition and DR member. `resolve_settlement`
+confirms only that exact terminal disposition; missing or changed rows are not success, and the
+handle cannot renew or settle a message. Products still verify their own business receipts. A replacement claim receives a new attempt ID; its
+settlement cannot confirm the old attempt. DR expiry via Retry or scanning does not prove a requested
+DeadLetter. The existing rows retain the exact settlement intent without retaining a lease token.
+For source-only projection failures, inspect `PgError::Outbox` and its `recovery()` coordinate, then use
+`PgLocalProjection::resolve_outbox_settlement`; these paths have no consumer Inbox receipt.
+
 
 Import `outbox::OutboxWriter` for append and
 `outbox::OutboxRelayStore` for delivery. The ports have no inheritance relationship; `Transaction`

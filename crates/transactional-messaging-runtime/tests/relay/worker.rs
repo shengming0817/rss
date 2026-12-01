@@ -7,6 +7,12 @@ use tokio_util::sync::CancellationToken;
 
 type Memory = MemoryOutboxStore<Vec<u8>>;
 type PublishGate = (String, oneshot::Sender<()>);
+type WorkerResult = Result<
+    (),
+    rss_transactional_messaging_runtime::relay::RelayFailures<
+        <Memory as OutboxRelayStore<Vec<u8>>>::Recovery,
+    >,
+>;
 
 struct GatePublisher(mpsc::UnboundedSender<PublishGate>);
 
@@ -43,6 +49,8 @@ struct ObservedStore {
     reply: Semaphore,
     fail_settle: Option<(&'static str, MessagingErrorKind)>,
     settle_calls: AtomicUsize,
+    drain_outcome: Option<fn(OutboxFailure) -> LocalTxAttempt<(), OutboxFailure>>,
+    settle_outcome: fn(OutboxFailure) -> LocalTxAttempt<(), OutboxFailure>,
     empty_from: usize,
     empty_until: usize,
     empty_action: OutboxScanProgress,
@@ -65,6 +73,8 @@ impl ObservedStore {
             reply: Semaphore::new(0),
             fail_settle: None,
             settle_calls: 0.into(),
+            settle_outcome: LocalTxAttempt::not_started,
+            drain_outcome: None,
             empty_from: 1,
             empty_until: 0,
             empty_action: OutboxScanProgress::Complete,
@@ -81,6 +91,14 @@ impl ObservedStore {
 
 impl OutboxRelayStore<Vec<u8>> for ObservedStore {
     type Claim = <Memory as OutboxRelayStore<Vec<u8>>>::Claim;
+    type Recovery = <Memory as OutboxRelayStore<Vec<u8>>>::Recovery;
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: OutboxDisposition,
+    ) -> Self::Recovery {
+        self.memory.settlement_recovery(claim, disposition)
+    }
     type PublishReceipt = ();
     fn delivery_budget(&self) -> DeliveryBudget {
         self.memory.delivery_budget()
@@ -91,7 +109,11 @@ impl OutboxRelayStore<Vec<u8>> for ObservedStore {
         binding: ExecutionBinding,
         limit: NonZeroUsize,
         deadline: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
+        OutboxClaimBatch<Self::Claim>,
+        rss_transactional_messaging::outbox::OutboxFailure,
+    > {
+        use rss_transactional_messaging::{outbox::OutboxFailure, transaction::LocalTxAttempt};
         self.claim_times
             .lock()
             .expect("claim times")
@@ -99,25 +121,32 @@ impl OutboxRelayStore<Vec<u8>> for ObservedStore {
         self.limits.lock().expect("claim limits").push(limit.get());
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if call == self.fail_call {
-            return Err(MessagingError::new(
-                self.failure,
-                std::io::Error::other("scripted claim failure"),
+            return LocalTxAttempt::not_started(OutboxFailure::new(
+                MessagingError::new(
+                    self.failure,
+                    std::io::Error::other("scripted claim failure"),
+                ),
+                vec![],
             ));
         }
-        let batch = if (self.empty_from..=self.empty_until).contains(&call) {
-            OutboxClaimBatch::try_from_provider(Vec::new(), limit, self.empty_action)
-                .map_err(|e| MessagingError::new(MessagingErrorKind::Invariant, e))?
+        let attempt = if (self.empty_from..=self.empty_until).contains(&call) {
+            LocalTxAttempt::committed(
+                OutboxClaimBatch::try_from_provider(Vec::new(), limit, self.empty_action)
+                    .expect("empty batch"),
+            )
         } else {
             self.memory
                 .claim_partition_heads(binding, limit, deadline)
-                .await?
+                .await
         };
-        let owned = self.owned.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
-        self.peak.fetch_max(owned, Ordering::SeqCst);
+        if let Ok(batch) = attempt.as_ref().into_result() {
+            let owned = self.owned.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
+            self.peak.fetch_max(owned, Ordering::SeqCst);
+        }
         if call == self.block_call {
             self.reply.acquire().await.expect("claim gate").forget();
         }
-        Ok(batch)
+        attempt
     }
 
     async fn extend(
@@ -139,19 +168,36 @@ impl OutboxRelayStore<Vec<u8>> for ObservedStore {
         claim: Self::Claim,
         settlement: OutboxSettlement<()>,
         deadline: OperationDeadline,
-    ) -> Result<(), MessagingError> {
+    ) -> rss_transactional_messaging::transaction::LocalTxAttempt<
+        (),
+        rss_transactional_messaging::outbox::OutboxFailure,
+    > {
         self.settle_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some((id, kind)) = self.fail_settle
-            && id == Self::message(&claim).message_id().as_str()
-        {
-            return Err(MessagingError::new(
-                kind,
-                std::io::Error::other("scripted settlement failure"),
+        let message = Self::message(&claim);
+        let scripted = self
+            .fail_settle
+            .filter(|(id, _)| *id == message.message_id().as_str())
+            .map(|(_, kind)| (kind, self.settle_outcome))
+            .or_else(|| {
+                self.drain_outcome
+                    .filter(|_| message.message_id().as_str() == "second")
+                    .map(|outcome| (MessagingErrorKind::Transient, outcome))
+            });
+        if let Some((kind, outcome)) = scripted {
+            return outcome(OutboxFailure::new(
+                MessagingError::new(kind, std::io::Error::other("scripted settlement failure")),
+                vec![
+                    self.memory
+                        .settlement_recovery(&claim, settlement.disposition()),
+                ],
             ));
         }
-        self.memory.settle(claim, settlement, deadline).await?;
-        self.owned.fetch_sub(1, Ordering::SeqCst);
-        Ok(())
+        self.memory
+            .settle(claim, settlement, deadline)
+            .await
+            .map(|()| {
+                self.owned.fetch_sub(1, Ordering::SeqCst);
+            })
     }
 }
 
@@ -287,7 +333,7 @@ struct Run {
     stop: CancellationToken,
     timer: Arc<AdvancingTimer>,
     published: mpsc::UnboundedReceiver<PublishGate>,
-    worker: tokio::task::JoinHandle<Result<(), MessagingError>>,
+    worker: tokio::task::JoinHandle<WorkerResult>,
 }
 
 impl Run {
@@ -531,7 +577,10 @@ async fn fatal_claim_error_stops_admission_and_drains_the_first_claim() {
         support::wait_for_count(&store.calls, 2).await;
         release.send(()).expect("complete in drain");
         let error = support::join_worker(run.worker).await.expect_err("fatal");
-        assert_eq!(error.kind(), MessagingErrorKind::OwnershipLost);
+        assert_eq!(
+            error.failures()[0].kind(),
+            MessagingErrorKind::OwnershipLost
+        );
         assert_eq!(store.calls.load(Ordering::SeqCst), 2);
         assert_eq!(store.memory.settlements(), [OutboxDisposition::Published]);
     })
@@ -566,27 +615,97 @@ async fn ready_claims_start_before_refill_and_last_request_fits_the_free_slot() 
 #[tokio::test]
 async fn fatal_settlement_during_claim_keeps_its_error_and_drains_the_reply() {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let mut observed = ObservedStore::new(2, 0, MessagingErrorKind::Transient);
-        observed.fail_settle = Some(("first", MessagingErrorKind::OwnershipLost));
-        let store = Arc::new(observed);
-        store.append("first", "a").await;
-        store.append("second", "b").await;
-        let mut run = Run::start(store.clone());
-        let first = run.next().await;
-        support::wait_for_count(&store.owned, 2).await;
-        first.1.send(()).expect("attempt fenced settlement");
-        support::wait_for_count(&store.settle_calls, 1).await;
-        assert!(!run.worker.is_finished());
-        store.reply.add_permits(1);
-        let second = run.next().await;
-        assert_eq!(second.0, "second");
-        second.1.send(()).expect("settle admitted reply");
-        let error = support::join_worker(run.worker)
-            .await
-            .expect_err("retain settlement error");
-        assert_eq!(error.kind(), MessagingErrorKind::OwnershipLost);
-        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(store.memory.settlements(), [OutboxDisposition::Published]);
+        for (kind, expected, outcome, drain) in [
+            (
+                MessagingErrorKind::OwnershipLost,
+                "fenced",
+                LocalTxAttempt::fenced as fn(_) -> _,
+                None,
+            ),
+            (
+                MessagingErrorKind::Transient,
+                "commit_unknown",
+                LocalTxAttempt::commit_unknown as fn(_) -> _,
+                None,
+            ),
+            (
+                MessagingErrorKind::Transient,
+                "rollback_failed",
+                LocalTxAttempt::rollback_failed as fn(_) -> _,
+                None,
+            ),
+            (
+                MessagingErrorKind::OwnershipLost,
+                "fenced",
+                LocalTxAttempt::fenced as fn(_) -> _,
+                Some(LocalTxAttempt::commit_unknown as fn(_) -> _),
+            ),
+            (
+                MessagingErrorKind::OwnershipLost,
+                "fenced",
+                LocalTxAttempt::fenced as fn(_) -> _,
+                Some(LocalTxAttempt::rollback_failed as fn(_) -> _),
+            ),
+        ] {
+            let mut observed = ObservedStore::new(2, 0, MessagingErrorKind::Transient);
+            observed.fail_settle = Some(("first", kind));
+            observed.settle_outcome = outcome;
+            observed.drain_outcome = drain;
+            let store = Arc::new(observed);
+            store.append("first", "a").await;
+            store.append("second", "b").await;
+            let mut run = Run::start(store.clone());
+            let first = run.next().await;
+            support::wait_for_count(&store.owned, 2).await;
+            first.1.send(()).expect("attempt fenced settlement");
+            support::wait_for_count(&store.settle_calls, 1).await;
+            assert!(!run.worker.is_finished());
+            store.reply.add_permits(1);
+            let second = run.next().await;
+            assert_eq!(second.0, "second");
+            second.1.send(()).expect("settle admitted reply");
+            let error = support::join_worker(run.worker)
+                .await
+                .expect_err("retain settlement error");
+            assert_eq!(error.failures()[0].kind(), kind);
+            assert!(matches!(
+                error.failures()[0].outcome(),
+                RelayFailureKind::Transaction(failure) if failure.as_attempt().fold(
+                    |_| "committed",
+                    |_| "not_started",
+                    |_| "rolled_back",
+                    |_| "rollback_failed",
+                    |_| "commit_unknown",
+                    |_| "fenced"
+                ) == expected
+            ));
+            assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                error.failures()[0].evidence().messages()[0].id.as_str(),
+                "first"
+            );
+            assert_eq!(error.failures().len(), if drain.is_some() { 2 } else { 1 });
+            if drain.is_some() {
+                assert_eq!(
+                    error.failures()[1].evidence().messages()[0].id.as_str(),
+                    "second"
+                );
+                assert!(matches!(
+                    error.failures()[1].outcome(),
+                    RelayFailureKind::Transaction(failure) if failure.as_attempt().fold(
+                        |_| false,
+                        |_| false,
+                        |_| false,
+                        |_| true,
+                        |_| true,
+                        |_| false
+                    )
+                ));
+                assert!(store.memory.settlements().is_empty());
+            } else {
+                assert_eq!(store.memory.settlements(), [OutboxDisposition::Published]);
+            }
+        }
     })
     .await
     .expect("admitted reply drains");
@@ -630,7 +749,7 @@ async fn unrepresentable_scan_delays_fail_before_claim() {
         .await
         .expect("startup must finish with a frozen clock")
         .expect_err("clock overflow");
-        assert_eq!(error.kind(), MessagingErrorKind::Invariant);
+        assert_eq!(error.failures()[0].kind(), MessagingErrorKind::Invariant);
         assert_eq!(store.calls.load(Ordering::SeqCst), 0);
     }
 }

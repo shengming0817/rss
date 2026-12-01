@@ -196,7 +196,8 @@ async fn scenario(
     let PgProjectionOutcome::Attempt(attempt) = batch.remove(0).into_outcome()? else {
         anyhow::bail!("expected local Audit transaction attempt")
     };
-    let (outcome, pending) = attempt.into_parts();
+    let (outcome, pending, cleanup) = attempt.into_parts();
+    assert!(cleanup.is_none());
     let resolve = outcome.fold(
         |committed| {
             assert!(!fail && !unknown);

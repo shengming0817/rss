@@ -34,12 +34,27 @@ where
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         name: impl Into<String>,
         shutdown_budget: ShutdownBudget,
-    ) -> (ManagedTaskRegistration, TaskStatus) {
+    ) -> (
+        ManagedTaskRegistration,
+        TaskStatus,
+        crate::relay::RelayCompletion<S::Recovery>,
+    ) {
         let (start, status) = ManagedTask::prepare(name, shutdown_budget.timeout());
+        let (completed, result) = tokio::sync::oneshot::channel();
         let registration = start.into_registration(move |token| async move {
-            self.run(binding, token).await.map_err(ShutdownError::new)
+            let outcome = self.run(binding, token).await;
+            let failed = outcome.is_err();
+            // A host may discard its receiver; that does not change the task's outcome.
+            let _ = completed.send(outcome);
+            if failed {
+                Err(ShutdownError::new(std::io::Error::other(
+                    "relay failed; inspect typed completion",
+                )))
+            } else {
+                Ok(())
+            }
         });
-        (registration, status)
+        (registration, status, result)
     }
 }
 

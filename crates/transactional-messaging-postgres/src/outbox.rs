@@ -1,9 +1,11 @@
 //! Atomic outbox claim, same-ID fingerprint and closed settlement.
+mod readback;
 use crate::{
     PgError, PgRuntime, PgTransaction,
     envelope::Envelope,
     inbox::{fingerprint, milliseconds},
 };
+pub use readback::{PgOutboxFailure, PgOutboxRecovery};
 use rss_request_context::{Clock, Deadline, ExecutionTimer};
 use rss_transactional_messaging::{
     error::{MessagingError, MessagingErrorKind},
@@ -11,6 +13,7 @@ use rss_transactional_messaging::{
     message::{MessageFingerprint, MessageId, MessagingDomain},
     outbox::*,
     policy::{DeliveryBudget, OperationDeadline, within},
+    transaction::LocalTxAttempt,
 };
 use sqlx::Row as _;
 use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -64,6 +67,48 @@ impl PgOutboxWriter {
             .await?
             .pop()
             .ok_or_else(PgError::invariant)
+    }
+
+    /// Confirm the original external-delivery goal, including its execution binding's DR member.
+    /// Historical ordinary publication and local projection receipts cannot confirm a DR relay.
+    /// Unlike authored publication state, this read requires the consumer role's readback grant.
+    pub async fn is_delivery_published(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        message: &OutboxMessage,
+    ) -> Result<bool, PgError> {
+        self.validate_transaction(tx)?;
+        if *tx.binding() != message.binding || self.domain != message.domain {
+            return Err(PgError::invariant());
+        }
+        let row = sqlx::query("SELECT o.domain,o.fingerprint,o.status,o.source_corrupt,o.projected_group,
+            d.status AS dr_status,d.fingerprint AS dr_fingerprint,d.projected_group AS dr_group
+            FROM rss_transactional_messaging.outbox o
+            LEFT JOIN LATERAL rss_transactional_messaging.local_projection_dr_status(o.tenant_id,o.seq,NULL) d ON true
+            WHERE o.tenant_id=$1::uuid AND o.message_id=$2")
+            .bind(message.binding.tenant().to_string()).bind(message.id.as_str())
+            .fetch_optional(&mut *tx.connection).await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.try_get::<&str, _>("domain")? != message.domain.as_str()
+            || fingerprint(row.try_get("fingerprint")?)? != message.fingerprint
+        {
+            return Err(PgError::invariant());
+        }
+        if row.try_get::<bool, _>("source_corrupt")? {
+            return Ok(false);
+        }
+        match row.try_get::<Option<&str>, _>("dr_status")? {
+            Some(status) => {
+                if fingerprint(row.try_get("dr_fingerprint")?)? != message.fingerprint {
+                    return Err(PgError::invariant());
+                }
+                Ok(status == "completed" && row.try_get::<Option<&str>, _>("dr_group")?.is_none())
+            }
+            None => Ok(row.try_get::<&str, _>("status")? == "published"
+                && row.try_get::<Option<&str>, _>("projected_group")?.is_none()),
+        }
     }
 
     /// Verify each exact dispatch in the borrowed transaction, in request order.
@@ -128,6 +173,7 @@ impl OutboxWriter<Vec<u8>> for PgOutboxWriter {
 
 /// Move-only claim with an internally synchronized, renewed persistent deadline.
 pub struct PgOutboxClaim {
+    attempt_id: String,
     message: PendingMessage<Vec<u8>>,
     fence: ClaimFence,
     pub(crate) binding: ExecutionBinding,
@@ -504,6 +550,7 @@ fn classify_head(
         return Err(PgError::OutboxIntegrity);
     }
     Ok(Ok(PgOutboxClaim {
+        attempt_id: row.try_get("attempt_id")?,
         #[cfg(feature = "recovery")]
         initial_window: {
             let micros = row
@@ -529,18 +576,34 @@ impl<R> PgOutboxStore<R> {
         binding: ExecutionBinding,
         limit: NonZeroUsize,
         deadline: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Result<PgOutboxClaim, SourceFault>>, PgError> {
-        let cutoff = Deadline::from_timeout(&self.writer.runtime.timer, deadline.timeout())
-            .map_err(|_| PgError::invariant())?;
-        let count = i32::try_from(limit.get()).map_err(|_| PgError::invariant())?;
+    ) -> LocalTxAttempt<OutboxClaimBatch<Result<PgOutboxClaim, SourceFault>>, OutboxFailure> {
+        let cutoff = match self.writer.runtime.cutoff(deadline) {
+            Ok(value) => value,
+            Err(error) => {
+                return LocalTxAttempt::not_started(OutboxFailure::new(error.port(), vec![]));
+            }
+        };
+        let count = match i32::try_from(limit.get()) {
+            Ok(value) => value,
+            Err(_) => {
+                return LocalTxAttempt::not_started(OutboxFailure::new(
+                    PgError::invariant().port(),
+                    vec![],
+                ));
+            }
+        };
         let scan = PgOutboxScanBudget::for_claim(self.scan_budget, count);
         let ttl = self.lease_ms;
         let tenant = binding.tenant();
         let domain = self.writer.domain.as_str().to_owned();
         #[cfg(feature = "recovery")]
         let started = self.writer.runtime.timer.now();
-        let (batch, progress) = self.writer.runtime.relay(binding, cutoff, move |connection| Box::pin(async move {
-                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
+        let mut evidence = Vec::new();
+        let attempt = self.writer.runtime.transaction_until(binding, cutoff, &mut evidence, true,
+            #[cfg(feature = "integration")] None,
+            move |evidence, tx| Box::pin(async move {
+                let connection = &mut *tx.connection;
+                let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status, attempt_id::text FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
                     .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
                 use rss_transactional_messaging::outbox::OutboxScanProgress;
                 let action: String = sqlx::query_scalar("SELECT current_setting('rss.outbox_scan_progress')")
@@ -553,13 +616,17 @@ impl<R> PgOutboxStore<R> {
                 };
                 let mut claims = Vec::with_capacity(rows.len());
                 for row in rows {
-                    claims.push(classify_head(&row, binding, &domain,
-                        #[cfg(feature = "recovery")] started)?);
+                    let item = classify_head(&row, binding, &domain,
+                        #[cfg(feature = "recovery")] started)?;
+                    if let Ok(claim) = &item {
+                        evidence.push(OutboxMessage::new(binding, &claim.message));
+                    }
+                    claims.push(item);
                 }
-                Ok((claims, progress))
-        })).await?;
-        OutboxClaimBatch::try_from_provider(batch, limit, progress)
-            .map_err(|e| PgError::classified(MessagingErrorKind::Invariant, e))
+                OutboxClaimBatch::try_from_provider(claims, limit, progress)
+                    .map_err(|e| PgError::classified(MessagingErrorKind::Invariant, e))
+        })).await;
+        attempt.map_err(|error| OutboxFailure::new(error.port(), evidence))
     }
 }
 
@@ -568,37 +635,39 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
         self.budget
     }
     type Claim = PgOutboxClaim;
+    type Recovery = PgOutboxRecovery;
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: OutboxDisposition,
+    ) -> Self::Recovery {
+        self.capture_recovery(claim, disposition)
+    }
     type PublishReceipt = R;
     async fn claim_partition_heads(
         &self,
         binding: ExecutionBinding,
         limit: NonZeroUsize,
         deadline: OperationDeadline,
-    ) -> Result<OutboxClaimBatch<Self::Claim>, MessagingError> {
-        let batch = self
-            .claim_heads(binding, limit, deadline)
+    ) -> LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure> {
+        self.claim_heads(binding, limit, deadline)
             .await
-            .map_err(PgError::port)?;
-        let progress = batch.scan_progress();
-        let claims = batch
-            .into_iter()
-            .filter_map(|item| match item {
-                Ok(claim) => Some(claim),
-                Err(fault) => {
-                    tracing::warn!(
-                        reason = if fault.quarantined {
-                            "source_corrupt"
-                        } else {
-                            "ownership_lost"
-                        },
-                        "outbox source unavailable before publication"
-                    );
-                    None
-                }
+            .map(|batch| {
+                batch.filter_map(|item| match item {
+                    Ok(claim) => Some(claim),
+                    Err(fault) => {
+                        tracing::warn!(
+                            reason = if fault.quarantined {
+                                "source_corrupt"
+                            } else {
+                                "ownership_lost"
+                            },
+                            "outbox source unavailable before publication"
+                        );
+                        None
+                    }
+                })
             })
-            .collect();
-        OutboxClaimBatch::try_from_provider(claims, limit, progress)
-            .map_err(|e| MessagingError::new(MessagingErrorKind::Invariant, e))
     }
     async fn extend(
         &self,
@@ -612,15 +681,41 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
     }
     async fn settle(
         &self,
-        mut claim: Self::Claim,
+        claim: Self::Claim,
         settlement: OutboxSettlement<R>,
         deadline: OperationDeadline,
-    ) -> Result<(), MessagingError> {
+    ) -> LocalTxAttempt<(), OutboxFailure> {
+        self.settle_claim(
+            claim,
+            settlement,
+            deadline,
+            #[cfg(feature = "integration")]
+            None,
+        )
+        .await
+    }
+}
+
+impl<R: Send> PgOutboxStore<R> {
+    pub(crate) async fn settle_claim(
+        &self,
+        mut claim: PgOutboxClaim,
+        settlement: OutboxSettlement<R>,
+        deadline: OperationDeadline,
+        #[cfg(feature = "integration")] mut injection: Option<
+            crate::transaction::TransactionInjection,
+        >,
+    ) -> LocalTxAttempt<(), OutboxFailure> {
+        let message = OutboxMessage::new(claim.binding, &claim.message);
+        let failure = |error: PgError| OutboxFailure::new(error.port(), vec![message]);
         if !self.valid_claim(&claim) {
-            return Err(PgError::lost().port());
+            return LocalTxAttempt::fenced(failure(PgError::lost()));
         }
         let runtime = &self.writer.runtime;
-        let cutoff = runtime.cutoff(deadline).map_err(PgError::port)?;
+        let cutoff = match runtime.cutoff(deadline) {
+            Ok(cutoff) => cutoff,
+            Err(error) => return LocalTxAttempt::not_started(failure(error)),
+        };
         let disposition = match settlement {
             OutboxSettlement::Published(_) => "published",
             OutboxSettlement::Retry => "retry",
@@ -640,7 +735,7 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
                     (&claim, &mut allocator_busy),
                     true,
                     #[cfg(feature = "integration")]
-                    None,
+                    injection.take(),
                     |(claim, allocator_busy), tx| {
                         Box::pin(async move {
                             let result = claim
@@ -656,23 +751,33 @@ impl<R: Send> OutboxRelayStore<Vec<u8>> for PgOutboxStore<R> {
                     },
                 )
                 .await;
-            // The SQL error alone cannot authorize a retry: rollback must be acknowledged.
-            let retry = attempt
-                .fold(
-                    |()| Ok(false),
-                    Err,
-                    |e| if allocator_busy { Ok(true) } else { Err(e) },
-                    Err,
-                    Err,
-                    Err,
-                )
-                .map_err(PgError::port)?;
-            if !retry {
-                return Ok(());
+            // Only an acknowledged rollback can authorize local allocator retry.
+            let outcome = attempt.fold(
+                |()| Some(LocalTxAttempt::committed(())),
+                |e| Some(LocalTxAttempt::not_started(e)),
+                |e| {
+                    if allocator_busy {
+                        None
+                    } else {
+                        Some(LocalTxAttempt::rolled_back(e))
+                    }
+                },
+                |e| Some(LocalTxAttempt::rollback_failed(e)),
+                |e| Some(LocalTxAttempt::commit_unknown(e)),
+                |e| Some(LocalTxAttempt::fenced(e)),
+            );
+            if let Some(outcome) = outcome {
+                return outcome.map_err(failure);
             }
-            let wake = Deadline::from_timeout(&runtime.timer, delay)
-                .map_err(|_| PgError::invariant().port())?;
-            within(&runtime.timer, cutoff, |_| runtime.timer.sleep_until(wake)).await?;
+            let wake = match Deadline::from_timeout(&runtime.timer, delay) {
+                Ok(wake) => wake,
+                Err(_) => return LocalTxAttempt::rolled_back(failure(PgError::invariant())),
+            };
+            if let Err(error) =
+                within(&runtime.timer, cutoff, |_| runtime.timer.sleep_until(wake)).await
+            {
+                return LocalTxAttempt::rolled_back(failure(error.into()));
+            }
             delay = delay.saturating_mul(2).min(ALLOCATOR_MAX_WAIT);
         }
     }

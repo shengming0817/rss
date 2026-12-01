@@ -6,6 +6,8 @@ mod consumer;
 mod fixture;
 #[path = "dr/permissions.rs"]
 mod permissions;
+#[path = "dr/settlement.rs"]
+mod settlement;
 #[path = "dr/states.rs"]
 mod states;
 #[path = "../../fixtures/message_recovery.rs"]
@@ -235,7 +237,8 @@ async fn run() -> anyhow::Result<()> {
     )?;
     let old_outbox = outbox
         .claim_partition_heads(crate::binding(1)?, one, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("old lease"))?;
@@ -309,6 +312,7 @@ async fn run() -> anyhow::Result<()> {
         outbox
             .claim_partition_heads(crate::binding(1)?, one, deadline())
             .await
+            .into_result()
             .is_err()
     );
     committed(
@@ -321,7 +325,8 @@ async fn run() -> anyhow::Result<()> {
     assert!(
         outbox
             .claim_partition_heads(crate::execution(other, 1), one, deadline())
-            .await?
+            .await
+            .into_result()?
             .is_empty(),
         "fenced tenant A cannot stop valid tenant B relay"
     );
@@ -381,6 +386,7 @@ async fn run() -> anyhow::Result<()> {
         restored
             .settle(old_outbox, OutboxSettlement::Published(()), deadline())
             .await
+            .into_result()
             .is_err()
     );
     assert!(
@@ -404,7 +410,8 @@ async fn run() -> anyhow::Result<()> {
     let original_deadline: i64=sqlx::query_scalar("SELECT (extract(epoch FROM automatic_retry_deadline)*1000000)::bigint FROM rss_transactional_messaging.outbox WHERE message_id='published'").fetch_one(&owner).await?;
     let claim = restored
         .claim_partition_heads(binding(2)?, one, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("DR claim"))?;
@@ -417,7 +424,8 @@ async fn run() -> anyhow::Result<()> {
     );
     restored
         .settle(claim, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         store
             .progress(&request, deadline())
@@ -503,6 +511,12 @@ async fn run() -> anyhow::Result<()> {
         config("dr_runtime")?,
         config("dr_operator")?,
         &owner,
+    ))
+    .await?;
+    Box::pin(settlement::run(
+        &owner,
+        &config("dr_runtime")?,
+        &config("dr_operator")?,
     ))
     .await?;
     store.close().await;

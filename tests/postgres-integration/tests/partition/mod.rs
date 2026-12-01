@@ -631,7 +631,8 @@ async fn cached_order(runtime: Arc<PgRuntime>, owner: &PgPool, raw: &PgPool) -> 
     for id in ["cache-first", "cache-second"] {
         let claim = store
             .claim_partition_heads(crate::execution(tenant, 1), NonZeroUsize::MIN, deadline())
-            .await?
+            .await
+            .into_result()?
             .into_iter()
             .next()
             .expect("head");
@@ -641,7 +642,8 @@ async fn cached_order(runtime: Arc<PgRuntime>, owner: &PgPool, raw: &PgPool) -> 
         );
         store
             .settle(claim, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     Ok(())
 }

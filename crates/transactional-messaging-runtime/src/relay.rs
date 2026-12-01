@@ -1,4 +1,6 @@
 //! Bounded outbox relay execution and caller-driven worker ownership.
+mod failure;
+pub use failure::{RelayFailure, RelayFailureKind, RelayFailures, RelayOperation};
 
 use rss_request_context::{Deadline, ExecutionTimer};
 use std::marker::PhantomData;
@@ -16,14 +18,18 @@ use rss_transactional_messaging::observability::{
     TransactionalMessagingRuntimePhase,
 };
 use rss_transactional_messaging::outbox::{
-    OutboxClaimBatch, OutboxDisposition, OutboxLeaseStatus, OutboxRelayStore, OutboxScanProgress,
-    OutboxSettlement,
+    OutboxClaimBatch, OutboxDisposition, OutboxFailure, OutboxLeaseStatus, OutboxMessage,
+    OutboxRelayStore, OutboxScanProgress, OutboxSettlement,
 };
 use rss_transactional_messaging::policy::{DeliveryBudget, within};
 use rss_transactional_messaging::transport::{
     PublishFailure, PublishFailureKind, PublishFailureReason, PublishFailureStage, PublishOutcome,
     Publisher,
 };
+
+/// One terminal worker result from managed registration. A closed channel means the task did
+/// not return normally (for example forced termination), never successful settlement.
+pub type RelayCompletion<R> = tokio::sync::oneshot::Receiver<Result<(), RelayFailures<R>>>;
 
 /// Host-selected scheduling of empty scans and recoverable failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,7 +162,7 @@ impl RelayReport {
 /// Relay one bounded batch and drain every claimed entry before returning.
 ///
 /// Claims are processed concurrently up to `limit`. If several entries fail, all already claimed
-/// entries are still driven to completion and the first error in original claim order is returned.
+/// entries are still driven to completion and every failure is retained in original claim order.
 pub async fn relay_once<P, S, U, C, E>(
     binding: rss_transactional_messaging::fence::ExecutionBinding,
     store: &S,
@@ -164,10 +170,11 @@ pub async fn relay_once<P, S, U, C, E>(
     clock: &C,
     emitter: &E,
     limit: NonZeroUsize,
-) -> Result<RelayReport, MessagingError>
+) -> Result<RelayReport, RelayFailures<S::Recovery>>
 where
     P: Sync,
     S: OutboxRelayStore<P>,
+    S::Claim: Sync,
     U: Publisher<P, Receipt = S::PublishReceipt>,
     C: ExecutionTimer,
     E: TransactionalMessagingEmitter,
@@ -180,7 +187,7 @@ where
         |(index, claim)| async move {
             (
                 index,
-                relay_claim(store, publisher, clock, budget, emitter, claim).await,
+                relay_claim(binding, store, publisher, clock, budget, emitter, claim).await,
             )
         },
     ))
@@ -194,20 +201,20 @@ where
         scan_progress,
         ..RelayReport::default()
     };
-    let mut first_error = None;
+    let mut failures = Vec::new();
     for (_, result) in results {
         match result {
             Ok(None) => report.fenced += 1,
             Ok(Some(OutboxDisposition::Published)) => report.published += 1,
             Ok(Some(OutboxDisposition::Retry)) => report.retried += 1,
             Ok(Some(OutboxDisposition::DeadLetter)) => report.dead_lettered += 1,
-            Err(error) if first_error.is_none() => first_error = Some(error),
-            Err(_) => {}
+            Err(error) => failures.push(error),
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(report),
+    if failures.is_empty() {
+        Ok(report)
+    } else {
+        Err(RelayFailures::new(failures))
     }
 }
 
@@ -218,30 +225,43 @@ async fn claim_heads<P, S: OutboxRelayStore<P>>(
     budget: DeliveryBudget,
     emitter: &impl TransactionalMessagingEmitter,
     limit: NonZeroUsize,
-) -> Result<OutboxClaimBatch<S::Claim>, MessagingError> {
+) -> Result<OutboxClaimBatch<S::Claim>, RelayFailure<S::Recovery>> {
     let claim_started = clock.now();
     let claim_deadline = absolute_deadline(clock, budget.settle_timeout(), emitter)?;
-    let claims = within(clock, claim_deadline, |deadline| {
+    let claims = observed_within(clock, claim_deadline, &[], |deadline| {
         store.claim_partition_heads(binding, limit, deadline)
     })
     .await
-    .and_then(std::convert::identity)
+    .and_then(|attempt| attempt.into_result().map_err(RelayFailureKind::Transaction))
+    .map_err(|outcome| RelayFailure::new(RelayOperation::Claim, outcome, None))
     .and_then(|claims| {
-        claims.validate_limit(limit).map_err(|error| {
+        if let Err(error) = claims.validate_limit(limit) {
             tracing::warn!(
                 actual = error.actual(),
                 limit = error.limit(),
                 "outbox provider exceeded the requested claim limit"
             );
-            MessagingError::new(MessagingErrorKind::Invariant, error)
-        })?;
+            let messages = claims
+                .into_iter()
+                .take(limit.get())
+                .map(|claim| OutboxMessage::new(binding, S::message(&claim)))
+                .collect();
+            return Err(RelayFailure::new(
+                RelayOperation::Claim,
+                RelayFailureKind::RejectedCommitted(OutboxFailure::new(
+                    MessagingError::new(MessagingErrorKind::Invariant, error),
+                    messages,
+                )),
+                None,
+            ));
+        }
         Ok(claims)
     })
     .inspect_err(|error| {
         emit_runtime_failure(
             emitter,
             TransactionalMessagingRuntimePhase::RelayClaim,
-            error,
+            error.kind(),
         )
     })?;
     emitter.emit(TransactionalMessagingObservation::RelayTick {
@@ -252,36 +272,51 @@ async fn claim_heads<P, S: OutboxRelayStore<P>>(
     Ok(claims)
 }
 
-type ClaimOutcome = Result<Option<OutboxDisposition>, MessagingError>;
+type ClaimOutcome<R> = Result<Option<OutboxDisposition>, RelayFailure<R>>;
 
 async fn relay_claim<P, S, U, C, E>(
+    binding: ExecutionBinding,
     store: &S,
     publisher: &U,
     clock: &C,
     budget: DeliveryBudget,
     emitter: &E,
     claim: S::Claim,
-) -> ClaimOutcome
+) -> ClaimOutcome<S::Recovery>
 where
     P: Sync,
     S: OutboxRelayStore<P>,
+    S::Claim: Sync,
     U: Publisher<P, Receipt = S::PublishReceipt>,
     C: ExecutionTimer,
     E: TransactionalMessagingEmitter,
 {
-    let extend_deadline = absolute_deadline(clock, budget.settle_timeout(), emitter)?;
+    let original = OutboxMessage::new(binding, S::message(&claim));
+    let preparation = |error| {
+        RelayFailure::new(
+            RelayOperation::Lease,
+            RelayFailureKind::Preparation(OutboxFailure::new(error, vec![original.clone()])),
+            None,
+        )
+    };
+    let extend_deadline =
+        absolute_deadline(clock, budget.settle_timeout(), emitter).map_err(preparation)?;
     let extend_started = clock.now();
-    let extended = within(clock, extend_deadline, |deadline| {
-        store.extend(&claim, deadline)
-    })
+    let extended = observed_within(
+        clock,
+        extend_deadline,
+        std::slice::from_ref(&original),
+        |deadline| store.extend(&claim, deadline),
+    )
     .await
-    .and_then(std::convert::identity);
+    .map_err(|outcome| RelayFailure::new(RelayOperation::Lease, outcome, None))
+    .and_then(|result| result.map_err(preparation));
     let (remaining, delivery_remaining) = match extended {
         Err(error) => {
             emit_runtime_failure(
                 emitter,
                 TransactionalMessagingRuntimePhase::RelayLease,
-                &error,
+                error.kind(),
             );
             return Err(error);
         }
@@ -308,9 +343,9 @@ where
                 emit_runtime_failure(
                     emitter,
                     TransactionalMessagingRuntimePhase::RelayDeadline,
-                    &error,
+                    error.kind(),
                 );
-                error
+                preparation(error)
             },
         )?;
     let settlement = if expired {
@@ -337,17 +372,26 @@ where
         OutboxSettlement::Retry
     };
     let disposition = settlement.disposition();
+    let recovery = store.settlement_recovery(&claim, disposition);
     let settlement_deadline = attempt_deadline.capped(clock, budget.settle_timeout());
-    if let Err(error) = within(clock, settlement_deadline, |deadline| {
-        store.settle(claim, settlement, deadline)
-    })
+    if let Err(outcome) = observed_within(
+        clock,
+        settlement_deadline,
+        std::slice::from_ref(&original),
+        |deadline| store.settle(claim, settlement, deadline),
+    )
     .await
-    .and_then(std::convert::identity)
+    .and_then(|attempt| attempt.into_result().map_err(RelayFailureKind::Transaction))
     {
+        let error = RelayFailure::new(
+            RelayOperation::Settlement(disposition),
+            outcome,
+            Some(recovery),
+        );
         emit_runtime_failure(
             emitter,
             TransactionalMessagingRuntimePhase::RelaySettlement,
-            &error,
+            error.kind(),
         );
         return Err(error);
     }
@@ -363,6 +407,32 @@ where
         },
     });
     Ok(Some(disposition))
+}
+
+async fn observed_within<T: Send, F: Future<Output = T> + Send>(
+    clock: &impl ExecutionTimer,
+    deadline: Deadline,
+    messages: &[OutboxMessage],
+    start: impl FnOnce(rss_transactional_messaging::policy::OperationDeadline) -> F + Send,
+) -> Result<T, RelayFailureKind> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let invoked = AtomicBool::new(false);
+    let started = &invoked;
+    within(clock, deadline, |budget| async move {
+        // Invoke the provider only after this wrapper is first polled, including implementations
+        // that perform synchronous work while constructing their returned future.
+        started.store(true, Ordering::Relaxed);
+        start(budget).await
+    })
+    .await
+    .map_err(|error| {
+        let failure = OutboxFailure::new(error, messages.to_vec());
+        if invoked.load(Ordering::Relaxed) {
+            RelayFailureKind::Unobserved(failure)
+        } else {
+            RelayFailureKind::Preparation(failure)
+        }
+    })
 }
 
 fn deadline_elapsed_publish_outcome<R>() -> PublishOutcome<R> {
@@ -383,7 +453,7 @@ fn absolute_deadline(
         emit_runtime_failure(
             emitter,
             TransactionalMessagingRuntimePhase::RelayDeadline,
-            &error,
+            error.kind(),
         );
         error
     })
@@ -392,12 +462,9 @@ fn absolute_deadline(
 fn emit_runtime_failure(
     emitter: &impl TransactionalMessagingEmitter,
     phase: TransactionalMessagingRuntimePhase,
-    error: &MessagingError,
+    kind: MessagingErrorKind,
 ) {
-    emitter.emit(TransactionalMessagingObservation::RuntimeFailure {
-        phase,
-        kind: error.kind(),
-    });
+    emitter.emit(TransactionalMessagingObservation::RuntimeFailure { phase, kind });
 }
 
 /// Dependencies owned by one caller-driven outbox relay worker.
@@ -451,7 +518,7 @@ where
         self,
         binding: rss_transactional_messaging::fence::ExecutionBinding,
         token: tokio_util::sync::CancellationToken,
-    ) -> Result<(), MessagingError> {
+    ) -> Result<(), RelayFailures<S::Recovery>> {
         if token.is_cancelled() {
             return Ok(());
         }
@@ -470,7 +537,7 @@ where
         &self,
         binding: ExecutionBinding,
         token: &tokio_util::sync::CancellationToken,
-    ) -> Result<(), MessagingError> {
+    ) -> Result<(), RelayFailures<S::Recovery>> {
         let clock = self.clock.as_ref();
         let emitter = self.emitter.as_ref();
         let store = self.store.as_ref();
@@ -494,6 +561,7 @@ where
                     .await;
                 for claim in batch.into_iter().flatten() {
                     active.push(relay_claim(
+                        binding,
                         store,
                         self.publisher.as_ref(),
                         clock,
@@ -521,14 +589,14 @@ where
     }
 }
 
-enum Admission {
+enum Admission<R> {
     Ready(usize),
     Idle(Deadline),
     Backoff(Deadline),
-    Stopped(Option<MessagingError>),
+    Stopped(Vec<RelayFailure<R>>),
 }
 
-impl Admission {
+impl<R> Admission<R> {
     fn capacity(&self, config: RelayConfig, in_flight: usize) -> Option<NonZeroUsize> {
         match self {
             Self::Ready(_) => NonZeroUsize::new(
@@ -540,9 +608,9 @@ impl Admission {
 
     // A claim can already be durable while its reply is pending. Finish the one
     // request even if cancellation or a fatal settlement stops future admission.
-    async fn scan<T, F: Future<Output = ClaimOutcome>>(
+    async fn scan<T, F: Future<Output = ClaimOutcome<R>>>(
         &mut self,
-        request: impl Future<Output = Result<OutboxClaimBatch<T>, MessagingError>>,
+        request: impl Future<Output = Result<OutboxClaimBatch<T>, RelayFailure<R>>>,
         active: &mut FuturesUnordered<F>,
         config: &RelayConfig,
         clock: &impl ExecutionTimer,
@@ -608,26 +676,26 @@ impl Admission {
         }
     }
 
-    async fn drain<F: Future<Output = ClaimOutcome>>(
+    async fn drain<F: Future<Output = ClaimOutcome<R>>>(
         mut self,
         active: &mut FuturesUnordered<F>,
         config: &RelayConfig,
         clock: &impl ExecutionTimer,
         emitter: &impl TransactionalMessagingEmitter,
-    ) -> Result<(), MessagingError> {
+    ) -> Result<(), RelayFailures<R>> {
         self.stop();
         while let Some(result) = active.next().await {
             self.completed(result, config, clock, emitter);
         }
         match self {
-            Admission::Stopped(Some(error)) => Err(error),
+            Admission::Stopped(errors) if !errors.is_empty() => Err(RelayFailures::new(errors)),
             _ => Ok(()),
         }
     }
 
     fn stop(&mut self) {
         if !matches!(self, Self::Stopped(_)) {
-            *self = Self::Stopped(None);
+            *self = Self::Stopped(Vec::new());
         }
     }
 
@@ -638,7 +706,7 @@ impl Admission {
         state: fn(Deadline) -> Self,
     ) -> Self {
         absolute_deadline(clock, duration, emitter)
-            .map_or_else(|error| Self::Stopped(Some(error)), state)
+            .map_or_else(|error| Self::Stopped(vec![error.into()]), state)
     }
 
     // Independent scan and in-flight errors can arrive in either order.
@@ -665,7 +733,7 @@ impl Admission {
 
     fn completed(
         &mut self,
-        result: ClaimOutcome,
+        result: ClaimOutcome<R>,
         config: &RelayConfig,
         clock: &impl ExecutionTimer,
         emitter: &impl TransactionalMessagingEmitter,
@@ -679,19 +747,15 @@ impl Admission {
 
     fn failed(
         &mut self,
-        error: MessagingError,
+        error: RelayFailure<R>,
         config: &RelayConfig,
         clock: &impl ExecutionTimer,
         emitter: &impl TransactionalMessagingEmitter,
     ) {
-        let recoverable = matches!(
-            error.kind(),
-            MessagingErrorKind::Transient | MessagingErrorKind::DeadlineElapsed
-        );
-        if let Self::Stopped(first_fatal) = self {
-            if first_fatal.is_none() && !recoverable {
-                *first_fatal = Some(error);
-            }
+        let recoverable = error.retryable();
+        if let Self::Stopped(failures) = self {
+            // The drain is bounded by max_in_flight. Never hide another uncertain result.
+            failures.push(error);
         } else if recoverable {
             tracing::warn!(
                 error_kind = error.kind().as_label(),
@@ -699,7 +763,7 @@ impl Admission {
             );
             self.backoff(clock, emitter, config.wait.error_backoff);
         } else {
-            *self = Self::Stopped(Some(error));
+            *self = Self::Stopped(vec![error]);
         }
     }
 }

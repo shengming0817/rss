@@ -7,8 +7,68 @@
 use crate::error::MessagingError;
 use crate::message::{MessageEnvelope, MessageFingerprint, MessageId, PartitionIdentity};
 use crate::policy::OperationDeadline;
+use crate::transaction::LocalTxAttempt;
 use std::num::NonZeroUsize;
 use std::time::Duration;
+
+/// Verified original message coordinates. These grant no claim or settlement authority.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OutboxMessage {
+    /// Storage, tenant and epoch of the original attempt.
+    pub binding: crate::fence::ExecutionBinding,
+    /// Authored message domain.
+    pub domain: crate::message::MessagingDomain,
+    /// Original message identity.
+    pub id: MessageId,
+    /// Original authored fingerprint.
+    pub fingerprint: MessageFingerprint,
+    /// Ordered partition, if the message has one.
+    pub partition: Option<PartitionIdentity>,
+}
+impl OutboxMessage {
+    /// Capture coordinates before the claim is consumed; never includes payload or lease tokens.
+    pub fn new<P>(binding: crate::fence::ExecutionBinding, message: &PendingMessage<P>) -> Self {
+        Self {
+            binding,
+            domain: message.envelope().metadata().domain().clone(),
+            id: message.message_id().clone(),
+            fingerprint: message.fingerprint(),
+            partition: message.partition().cloned(),
+        }
+    }
+}
+
+/// Diagnostic evidence accompanying the canonical transaction outcome.
+/// An empty message list means no verified message coordinates were available.
+#[derive(thiserror::Error)]
+#[error("outbox operation failed: {source}")]
+pub struct OutboxFailure {
+    #[source]
+    source: MessagingError,
+    messages: Vec<OutboxMessage>,
+}
+impl std::fmt::Debug for OutboxFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxFailure")
+            .field("kind", &self.kind())
+            .field("message_count", &self.messages.len())
+            .finish_non_exhaustive()
+    }
+}
+impl OutboxFailure {
+    /// Retain verified evidence bounded by the operation's admitted claim limit.
+    pub fn new(source: MessagingError, messages: Vec<OutboxMessage>) -> Self {
+        Self { source, messages }
+    }
+    /// Error cause, independent from whether the transaction committed.
+    pub const fn kind(&self) -> crate::error::MessagingErrorKind {
+        self.source.kind()
+    }
+    /// Original coordinates, never a permission to retry.
+    pub fn messages(&self) -> &[OutboxMessage] {
+        &self.messages
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Admission result inside the caller's transaction; durability still requires commit.
@@ -214,6 +274,7 @@ impl<P> PendingMessage<P> {
 }
 
 /// Provider-returned claim batch whose size was checked against the requested hard bound.
+#[derive(Debug)]
 pub struct OutboxClaimBatch<C> {
     claims: Vec<C>,
     progress: OutboxScanProgress,
@@ -254,6 +315,13 @@ impl OutboxClaimBatchError {
 }
 
 impl<C> OutboxClaimBatch<C> {
+    /// Filter a bounded batch without losing its scan progress or increasing its claim count.
+    pub fn filter_map<D>(self, f: impl FnMut(C) -> Option<D>) -> OutboxClaimBatch<D> {
+        OutboxClaimBatch {
+            claims: self.claims.into_iter().filter_map(f).collect(),
+            progress: self.progress,
+        }
+    }
     /// Reject a batch larger than `limit` with [`OutboxClaimBatchError`].
     /// This only checks the vector length; the provider must bound acquisition itself and clean
     /// up any excess durable claims. Dropping rejected handles does not release them here.
@@ -342,6 +410,15 @@ pub trait OutboxRelayStore<P>: Send + Sync {
     fn delivery_budget(&self) -> crate::policy::DeliveryBudget;
     /// Durable record identity and fencing authority for one attempt.
     type Claim: Send;
+    /// Provider-owned read-only coordinate; it must not carry claim or settlement authority.
+    type Recovery: Send + Sync + 'static;
+    /// Capture the original source generation and intended disposition before consuming a claim.
+    /// The provider validates this coordinate again on readback; capturing it performs no I/O.
+    fn settlement_recovery(
+        &self,
+        claim: &Self::Claim,
+        disposition: OutboxDisposition,
+    ) -> Self::Recovery;
     /// Confirmation evidence returned by the paired publisher.
     type PublishReceipt: Send;
 
@@ -353,7 +430,7 @@ pub trait OutboxRelayStore<P>: Send + Sync {
         binding: crate::fence::ExecutionBinding,
         limit: NonZeroUsize,
         deadline: OperationDeadline,
-    ) -> impl Future<Output = Result<OutboxClaimBatch<Self::Claim>, MessagingError>> + Send;
+    ) -> impl Future<Output = LocalTxAttempt<OutboxClaimBatch<Self::Claim>, OutboxFailure>> + Send;
 
     /// Extend only a still-owned lease and return the authoritative lease and remaining same-ID delivery window.
     /// Return `Lost` if fenced or expired; renewal must not reset the same-ID delivery window.
@@ -376,5 +453,5 @@ pub trait OutboxRelayStore<P>: Send + Sync {
         claim: Self::Claim,
         settlement: OutboxSettlement<Self::PublishReceipt>,
         deadline: OperationDeadline,
-    ) -> impl Future<Output = Result<(), MessagingError>> + Send;
+    ) -> impl Future<Output = LocalTxAttempt<(), OutboxFailure>> + Send;
 }

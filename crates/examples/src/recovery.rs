@@ -246,13 +246,15 @@ async fn seed_outbox(input: &crate::pg::Input) -> anyhow::Result<String> {
     )?;
     let claim = relay
         .claim_partition_heads(binding(input)?, std::num::NonZeroUsize::MIN, deadline()?)
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("redrive fixture claim"))?;
     relay
         .settle(claim, OutboxSettlement::DeadLetter, deadline()?)
-        .await?;
+        .await
+        .into_result()?;
     runtime.close().await;
     // The operator only reads the frozen deadline; no fixture broadens its UPDATE grants.
     let pool = input.pool().await?;

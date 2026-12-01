@@ -365,7 +365,8 @@ impl Fixture {
                     std::num::NonZeroUsize::MIN.saturating_add(63),
                     OperationDeadline::from_cutoff(deadline, &timer),
                 )
-                .await?;
+                .await
+                .into_result()?;
             if claims.is_empty() {
                 return Ok(());
             }
@@ -376,7 +377,8 @@ impl Fixture {
                         OutboxSettlement::Published(()),
                         OperationDeadline::from_cutoff(deadline, &timer),
                     )
-                    .await?;
+                    .await
+                    .into_result()?;
             }
         }
     }

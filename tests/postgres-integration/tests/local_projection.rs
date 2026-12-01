@@ -17,7 +17,7 @@ use rss_transactional_messaging::observability::TransactionalMessagingTransactio
 use rss_transactional_messaging::{
     inbox::ConsumerGroup,
     message::*,
-    outbox::{OutboxWriter, PendingMessage},
+    outbox::{OutboxDisposition, OutboxRelayStore, OutboxWriter, PendingMessage},
     policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline},
     transaction::*,
 };
@@ -66,11 +66,30 @@ fn projection_attempt(value: PgProjectionOutcome) -> anyhow::Result<PgProjection
         _ => anyhow::bail!("expected consumer transaction attempt"),
     }
 }
+#[track_caller]
 fn attempt_status(value: PgProjectionOutcome) -> anyhow::Result<Status> {
-    Ok(projection_attempt(value)?.into_parts().0.status())
+    let (outcome, _, cleanup) = projection_attempt(value)?.into_parts();
+    assert!(cleanup.is_none(), "unexpected cleanup failure: {cleanup:?}");
+    Ok(outcome.status())
+}
+fn fenced_cleanup(value: PgProjectionOutcome, id: &str) -> anyhow::Result<Status> {
+    let (outcome, _, cleanup) = projection_attempt(value)?.into_parts();
+    let cleanup = cleanup.ok_or_else(|| anyhow::anyhow!("stale source cleanup must be fenced"))?;
+    assert!(cleanup.as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true
+    ));
+    assert_eq!(cleanup.error().messages()[0].id.as_str(), id);
+    Ok(outcome.status())
 }
 fn committed_projection(value: PgProjectionOutcome) -> anyhow::Result<TerminalSettlement> {
-    projection_attempt(value)?.into_parts().0.fold(
+    let (outcome, _, cleanup) = projection_attempt(value)?.into_parts();
+    assert!(cleanup.is_none());
+    outcome.fold(
         |committed| Ok(committed.into_parts().1),
         |_| Err(anyhow::anyhow!("not started")),
         |_| Err(anyhow::anyhow!("rolled back")),
@@ -80,7 +99,8 @@ fn committed_projection(value: PgProjectionOutcome) -> anyhow::Result<TerminalSe
     )
 }
 fn uncertain_projection(value: PgProjectionOutcome) -> anyhow::Result<PgProjectionRecovery> {
-    let (outcome, recovery) = projection_attempt(value)?.into_parts();
+    let (outcome, recovery, cleanup) = projection_attempt(value)?.into_parts();
+    assert!(cleanup.is_none());
     assert_eq!(outcome.status(), Status::CommitUnknown);
     Ok(recovery)
 }
@@ -484,6 +504,7 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
         Box::pin(redrive_unknown(f)).await?;
         Box::pin(unknown_commit(f)).await?;
         Box::pin(unknown_rollback(f)).await?;
+        Box::pin(cleanup_retains_original(f)).await?;
         Box::pin(renewal_and_expiry(f)).await?;
         Box::pin(cancellation_and_restart(f)).await?;
         Box::pin(pool_capacity(f)).await?;
@@ -499,6 +520,27 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
 )]
 async fn success_and_duplicate(f: &Fixture) -> anyhow::Result<()> {
     f.append("atomic-success", "orders").await?;
+    let broker = PgOutboxStore::<()>::new(
+        f.worker.clone(),
+        domain()?,
+        DeliveryBudget::new(
+            Duration::from_secs(2),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+        )?,
+    )?;
+    let claim = broker
+        .claim_partition_heads(crate::execution(tenant(), 1), NonZeroUsize::MIN, deadline())
+        .await
+        .into_result()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("broker claim"))?;
+    let broker_recovery = broker.settlement_recovery(&claim, OutboxDisposition::Published);
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp() WHERE message_id='atomic-success'").execute(&f.owner).await?;
+    drop(claim);
+
     let gate = Gate::default();
     let projection = f
         .projection(Effect {
@@ -540,6 +582,14 @@ async fn success_and_duplicate(f: &Fixture) -> anyhow::Result<()> {
     );
     gate.resume.notify_one();
     let receipt = committed_projection(task.await??)?;
+    assert!(
+        broker
+            .resolve_settlement(&broker_recovery, deadline())
+            .await
+            .into_result()?
+            .is_none(),
+        "a local Inbox effect is not broker confirmation"
+    );
     assert_eq!(receipt.disposition(), TerminalDisposition::Succeeded);
     assert_eq!(
         f.state("atomic-success").await?,
@@ -559,6 +609,37 @@ async fn success_and_duplicate(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn source_unknown(
+    projection: &PgLocalProjection<Effect, Key>,
+    result: Result<PgProjectionOutcome, PgError>,
+    id: &str,
+) -> anyhow::Result<()> {
+    let Err(PgError::Outbox(failure)) = result else {
+        anyhow::bail!("expected original source settlement failure")
+    };
+    assert!(failure.attempt().as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| false,
+        |_| true,
+        |_| false
+    ));
+    let recovery = failure
+        .recovery()
+        .ok_or_else(|| anyhow::anyhow!("missing source recovery"))?;
+    assert_eq!(recovery.message().id.as_str(), id);
+    assert_eq!(recovery.disposition(), OutboxDisposition::DeadLetter);
+    assert_eq!(
+        projection
+            .resolve_outbox_settlement(recovery, deadline())
+            .await
+            .into_result()?,
+        Some(OutboxDisposition::DeadLetter)
+    );
+    Ok(())
+}
+
 async fn ingress_rejection(f: &Fixture) -> anyhow::Result<()> {
     let p = f
         .projection(Effect {
@@ -572,19 +653,25 @@ async fn ingress_rejection(f: &Fixture) -> anyhow::Result<()> {
             .await?
     );
     f.append("ingress-denied", "orders").await?;
-    assert!(matches!(
+    p.inject_next_projection_fault(
+        PgTransactionFault::CommitUnknownAfterAck,
+        std::future::ready(()),
+    )?;
+    source_unknown(
+        &p,
         only(
             collect_batch(p.project_batch(
                 crate::execution(crate::fixture_tenant(), 1),
                 &RejectIngress,
                 NonZeroUsize::MIN,
                 deadline(),
-                Duration::from_secs(5)
+                Duration::from_secs(5),
             ))
-            .await?
-        )?,
-        PgProjectionOutcome::Rejected(EnvelopeValidationFailure::UnsupportedContract)
-    ));
+            .await?,
+        ),
+        "ingress-denied",
+    )
+    .await?;
     assert_eq!(
         f.state("ingress-denied").await?,
         (0, 0, None, "dead_letter".into())
@@ -764,7 +851,7 @@ async fn unknown_rollback(f: &Fixture) -> anyhow::Result<()> {
         PgTransactionFault::RollbackFailedAfterAck,
         std::future::ready(()),
     )?;
-    let (outcome, recovery) = projection_attempt(only(
+    let (outcome, recovery, cleanup) = projection_attempt(only(
         collect_batch(p.project_batch(
             crate::execution(crate::fixture_tenant(), 1),
             &Validator,
@@ -775,6 +862,7 @@ async fn unknown_rollback(f: &Fixture) -> anyhow::Result<()> {
         .await?,
     )?)?
     .into_parts();
+    assert!(cleanup.is_none());
     // The owner cannot infer rollback from this fixture's suppressed acknowledgement.
     assert_eq!(outcome.status(), Status::RollbackFailed);
     assert_eq!(
@@ -813,15 +901,7 @@ async fn unknown_commit(f: &Fixture) -> anyhow::Result<()> {
         f.state("atomic-unknown").await?,
         (1, 1, Some("succeeded".into()), "published".into())
     );
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 day' WHERE message_id='atomic-unknown'").execute(&f.owner).await?;
-    sqlx::query("SELECT * FROM rss_transactional_messaging.reclaim_published_bodies((extract(epoch FROM clock_timestamp())*1000000)::bigint,0,1024,1048576)").execute(&f.owner).await?;
-    let cold:bool=sqlx::query_scalar("SELECT payload IS NULL FROM rss_transactional_messaging.outbox WHERE message_id='atomic-unknown'").fetch_one(&f.owner).await?;
-    assert!(cold);
-    let receipt = p
-        .resolve(&pending, deadline())
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("committed fact missing"))?;
-    assert_eq!(receipt.disposition(), TerminalDisposition::Succeeded);
+    reclaimed_receipts(f, &p, &pending).await?;
     assert!(
         collect_batch(p.project_batch(
             crate::execution(crate::fixture_tenant(), 1),
@@ -835,6 +915,33 @@ async fn unknown_commit(f: &Fixture) -> anyhow::Result<()> {
     );
     Ok(())
 }
+async fn reclaimed_receipts(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    pending: &PgProjectionRecovery,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 day' WHERE message_id='atomic-unknown'").execute(&f.owner).await?;
+    sqlx::query("SELECT * FROM rss_transactional_messaging.reclaim_published_bodies((extract(epoch FROM clock_timestamp())*1000000)::bigint,0,1024,1048576)").execute(&f.owner).await?;
+    let cold:bool=sqlx::query_scalar("SELECT payload IS NULL FROM rss_transactional_messaging.outbox WHERE message_id='atomic-unknown'").fetch_one(&f.owner).await?;
+    assert!(cold);
+    let original = rss_transactional_messaging::outbox::OutboxMessage::new(
+        crate::execution(tenant(), 1),
+        &PendingMessage::new(message("atomic-unknown", "orders")?),
+    );
+    assert_eq!(
+        p.resolve_message(&original, deadline())
+            .await?
+            .map(|receipt| receipt.disposition()),
+        Some(TerminalDisposition::Succeeded)
+    );
+    let receipt = p
+        .resolve(pending, deadline())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("committed fact missing"))?;
+    assert_eq!(receipt.disposition(), TerminalDisposition::Succeeded);
+    Ok(())
+}
+
 #[allow(
     clippy::cognitive_complexity,
     reason = "Keep each sequential provider fault, its durable assertions and cleanup in one scenario."
@@ -918,7 +1025,7 @@ async fn renewal_and_expiry(f: &Fixture) -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     blocker.commit().await?;
     assert_eq!(
-        attempt_status(task.await??)?,
+        fenced_cleanup(task.await??, "atomic-expired")?,
         Status::InfrastructureTransient
     );
     assert_eq!(
@@ -1148,6 +1255,36 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
             fail: false,
         })
         .await?;
+    f.worker
+        .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
+    let error = match p
+        .project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        Err(PgError::Outbox(error)) => error,
+        _ => anyhow::bail!("expected unknown DR claim"),
+    };
+    assert!(error.recovery().is_none());
+    let goal = error
+        .attempt()
+        .error()
+        .messages()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("DR claim must retain original source"))?
+        .clone();
+    assert_eq!(goal.id.as_str(), "atomic-success");
+    assert!(
+        p.resolve_message(&goal, deadline()).await?.is_none(),
+        "historical ordinary receipt cannot confirm an unacknowledged DR claim"
+    );
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=retry_after WHERE message_id='atomic-success' AND status='publishing'")
+        .execute(&f.owner).await?;
     p.inject_next_projection_fault(PgTransactionFault::CommitPending, std::future::ready(()))?;
     let pending = uncertain_projection(only(
         collect_batch(p.project_batch(
@@ -1185,6 +1322,13 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
         TerminalDisposition::Succeeded
     );
     assert!(p.resolve(&pending, deadline()).await?.is_some());
+    assert_eq!(
+        p.resolve_message(&goal, deadline())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("DR goal receipt missing"))?
+            .disposition(),
+        TerminalDisposition::Succeeded
+    );
     let matched: bool = sqlx::query_scalar("SELECT d.status='completed' AND d.projected_group=i.consumer_group AND d.fingerprint=i.fingerprint AND o.status='published' AND o.projected_group=i.consumer_group FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq JOIN rss_transactional_messaging.inbox i ON i.tenant_id=d.tenant_id AND i.message_id=d.message_id AND i.consumer_group='projection' WHERE d.tenant_id=$1::uuid AND d.operation_id='00000000-0000-0000-0000-000000002891' AND d.message_id='atomic-success'")
         .bind(tenant().to_string()).fetch_one(&f.owner).await?;
     assert!(matched);
@@ -1408,5 +1552,47 @@ async fn mismatched_execution_preserves_valid_source(f: &Fixture) -> anyhow::Res
             (1, 1, Some("succeeded".into()), "published".into())
         );
     }
+    Ok(())
+}
+
+async fn cleanup_retains_original(f: &Fixture) -> anyhow::Result<()> {
+    f.append("cleanup-failed", "orders").await?;
+    sqlx::raw_sql("CREATE FUNCTION public.reject_projection_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cleanup fixture' USING ERRCODE='23514'; END $$; CREATE TRIGGER reject_projection_cleanup BEFORE UPDATE OF status ON rss_transactional_messaging.outbox FOR EACH ROW WHEN (OLD.message_id='cleanup-failed' AND NEW.status='pending') EXECUTE FUNCTION public.reject_projection_cleanup()")
+        .execute(&f.owner).await?;
+    let projection = f
+        .projection(Effect {
+            gate: None,
+            reject: false,
+            fail: true,
+        })
+        .await?;
+    let (outcome, recovery, cleanup) = projection_attempt(only(
+        collect_batch(projection.project_batch(
+            crate::execution(tenant(), 1),
+            &Validator,
+            NonZeroUsize::MIN,
+            deadline(),
+            Duration::from_secs(5),
+        ))
+        .await?,
+    )?)?
+    .into_parts();
+    assert_eq!(outcome.status(), Status::HandlerTransient);
+    let cleanup = cleanup.ok_or_else(|| anyhow::anyhow!("missing cleanup failure"))?;
+    assert!(cleanup.as_attempt().fold(
+        |_| false,
+        |_| false,
+        |_| true,
+        |_| false,
+        |_| false,
+        |_| false
+    ));
+    assert_eq!(cleanup.error().messages()[0].id.as_str(), "cleanup-failed");
+    assert!(projection.resolve(&recovery, deadline()).await?.is_none());
+    assert_eq!(
+        f.state("cleanup-failed").await?,
+        (0, 0, None, "publishing".into())
+    );
+    sqlx::raw_sql("DROP TRIGGER reject_projection_cleanup ON rss_transactional_messaging.outbox; DROP FUNCTION public.reject_projection_cleanup(); UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()+interval '1 day' WHERE message_id='cleanup-failed'").execute(&f.owner).await?;
     Ok(())
 }

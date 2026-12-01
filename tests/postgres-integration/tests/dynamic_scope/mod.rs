@@ -77,7 +77,8 @@ async fn roundtrip(runtime: Arc<PgRuntime>, binding: ExecutionBinding) -> anyhow
         .fold(|_| Ok(()), Err, Err, Err, Err, Err)?;
     let claim = writer
         .claim_partition_heads(binding, NonZeroUsize::MIN, deadline())
-        .await?
+        .await
+        .into_result()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing outbox claim"))?;
@@ -90,7 +91,8 @@ async fn roundtrip(runtime: Arc<PgRuntime>, binding: ExecutionBinding) -> anyhow
     );
     writer
         .settle(claim, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     let inbox = PgInboxStore::new(
         runtime.clone(),
         rss_transactional_messaging::policy::LeaseRenewalPolicy::from_ttl(Duration::from_secs(60))?,

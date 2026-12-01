@@ -12,7 +12,7 @@ columns(relation, name, type, nullable) AS (VALUES
  ('outbox_partitions','prepared_by','xid8',false), ('outbox_partitions','declared','boolean',false), ('outbox','partition_seq','bigint',true),
  ('outbox','partition_head','boolean',false), ('outbox','seq','bigint',false), ('outbox','tenant_id','uuid',false), ('outbox','message_id','text',false),
  ('outbox','domain','text',false), ('outbox','partition_key','text',true), ('outbox','envelope','jsonb',false), ('outbox','payload','bytea',true), ('outbox','body_digest','bytea',true), ('outbox','authored_evidence','bytea',true), ('outbox','body_retired','boolean',false),
- ('outbox','projected_group','text',true), ('outbox','head_digest','bytea',false), ('outbox','source_corrupt','boolean',false),
+ ('outbox','projected_group','text',true), ('outbox','attempt_id','uuid',true), ('outbox','settlement_disposition','text',true), ('outbox','head_digest','bytea',false), ('outbox','source_corrupt','boolean',false),
  ('outbox','fingerprint','bytea',false), ('outbox','status','text',false), ('outbox','retry_count','integer',false),
  ('outbox','retry_after','timestamp with time zone',false), ('outbox','lease_token','uuid',true),
  ('outbox','lease_until','timestamp with time zone',true), ('outbox','automatic_retry_deadline','timestamp with time zone',true), ('outbox','recovery_version','bigint',false)),
@@ -36,6 +36,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
  ('inbox', 'inbox_pkey', 'PRIMARY KEY (tenant_id, message_id, consumer_group)'),
  ('inbox', 'inbox_receipt_shape', 'CHECK ((((fingerprint IS NULL) AND (disposition IS NULL)) OR ((fingerprint IS NOT NULL) AND (octet_length(fingerprint) = 32) AND (disposition IS NOT NULL) AND (disposition = ANY (ARRAY[''succeeded''::text, ''rejected_permanent''::text, ''rejected_invariant''::text])))))'),
  ('inbox', 'inbox_receive_count_check', 'CHECK ((receive_count > 0))'),
+ ('outbox', 'outbox_settlement_shape', 'CHECK (((settlement_disposition IS NULL) OR ((attempt_id IS NOT NULL) AND (settlement_disposition = ANY (ARRAY[''published''::text, ''retry''::text, ''dead_letter''::text, ''source_corrupt''::text])))))'),
  ('outbox', 'outbox_head_digest_length', 'CHECK ((octet_length(head_digest) = 32))'),
  ('outbox', 'outbox_corruption_state', 'CHECK (((NOT source_corrupt) OR (status = ANY (ARRAY[''dead_letter''::text, ''resolved''::text]))))'),
  ('outbox', 'outbox_body_shape', 'CHECK ((((payload IS NULL) = body_retired) AND ((NOT body_retired) OR ((status = ''published''::text) AND (body_digest IS NOT NULL) AND (authored_evidence IS NOT NULL)))))'),
@@ -79,7 +80,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
    AND p.prosecdef AND p.proowner=(SELECT oid FROM relay_role)
    AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])),
  ('functions', pg_get_function_result(to_regprocedure('rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint)'))
-   IS NOT DISTINCT FROM 'TABLE(seq bigint, tenant_id uuid, message_id text, domain text, partition_key text, lease_token uuid, lease_until timestamp with time zone, envelope jsonb, payload bytea, fingerprint bytea, dr_operation uuid, remaining_us bigint, delivery_us bigint, source_status text)'),
+   IS NOT DISTINCT FROM 'TABLE(seq bigint, tenant_id uuid, message_id text, domain text, partition_key text, lease_token uuid, lease_until timestamp with time zone, envelope jsonb, payload bytea, fingerprint bytea, dr_operation uuid, remaining_us bigint, delivery_us bigint, source_status text, attempt_id uuid)'),
  ('functions', NOT EXISTS(SELECT FROM pg_proc p
   WHERE p.pronamespace='rss_transactional_messaging'::regnamespace AND p.proname='append_outbox'
   AND p.oid IS DISTINCT FROM to_regprocedure('rss_transactional_messaging.append_outbox(bytea,jsonb)'))),

@@ -85,7 +85,8 @@ async fn settlement_denied(
         Duration::from_secs(5),
     ))
     .await?;
-    let (outcome, _) = projection_attempt(only(batch)?)?.into_parts();
+    let (outcome, _, cleanup) = projection_attempt(only(batch)?)?.into_parts();
+    assert!(cleanup.is_none());
     assert_eq!(
         outcome.fold(|_| None, |_| None, Some, || None, || None, || None),
         Some(FailureClass::PermissionDenied)
@@ -102,6 +103,10 @@ async fn settlement_denied(
 pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
     let id = "broker-receipt";
     f.append(id, "broker-evidence").await?;
+    let original = rss_transactional_messaging::outbox::OutboxMessage::new(
+        execution(tenant(), 1),
+        &PendingMessage::new(message(id, "broker-evidence")?),
+    );
     let p = Fixture::projection_for(
         f.worker.clone(),
         Effect {
@@ -113,6 +118,7 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
         group()?,
     )
     .await?;
+    publish_without_inbox(f, &p, &original).await?;
     p.inject_next_projection_fault(
         PgTransactionFault::CommitUnknownAfterAck,
         std::future::ready(()),
@@ -127,14 +133,85 @@ pub(super) async fn broker_receipt(f: &Fixture) -> anyhow::Result<()> {
         ))
         .await?,
     )?)?;
-    receipt_matches(f, id, "broker-evidence", "projection").await?;
     assert!(p.resolve(&pending, deadline()).await?.is_some());
+    message_goal_matches(f, &p, &original).await?;
     settle_as_broker(f, id).await?;
     assert!(p.resolve(&pending, deadline()).await?.is_none());
+    assert!(p.resolve_message(&original, deadline()).await?.is_none());
     assert_eq!(
         f.state(id).await?,
         (1, 1, Some("succeeded".into()), "published".into())
     );
+    Ok(())
+}
+
+async fn publish_without_inbox(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    original: &rss_transactional_messaging::outbox::OutboxMessage,
+) -> anyhow::Result<()> {
+    let id = original.id.as_str();
+    // The installed consumer can publish through a normal relay without executing this Inbox.
+    let broker = PgOutboxStore::<()>::new(
+        f.worker.clone(),
+        MessagingDomain::parse("broker-evidence")?,
+        DeliveryBudget::new(
+            Duration::from_secs(2),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+        )?,
+    )?;
+    let claim = broker
+        .claim_partition_heads(execution(tenant(), 1), NonZeroUsize::MIN, deadline())
+        .await
+        .into_result()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("broker claim"))?;
+    broker
+        .settle(
+            claim,
+            rss_transactional_messaging::outbox::OutboxSettlement::Published(()),
+            deadline(),
+        )
+        .await
+        .into_result()?;
+    assert_eq!(f.state(id).await?, (0, 0, None, "published".into()));
+    assert!(p.resolve_message(original, deadline()).await?.is_none());
+    // Reopen only this fixture message, then execute the actual local projection.
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',retry_after=clock_timestamp() WHERE message_id=$1")
+        .bind(id).execute(&f.owner).await?;
+    Ok(())
+}
+
+async fn message_goal_matches(
+    f: &Fixture,
+    p: &PgLocalProjection<Effect, Key>,
+    original: &rss_transactional_messaging::outbox::OutboxMessage,
+) -> anyhow::Result<()> {
+    assert_eq!(
+        p.resolve_message(original, deadline())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("exact local goal"))?
+            .disposition(),
+        TerminalDisposition::Succeeded
+    );
+    let mut changed = original.clone();
+    changed.fingerprint = MessageFingerprint::from_bytes([0; 32]);
+    assert!(p.resolve_message(&changed, deadline()).await.is_err());
+    let other = Fixture::projection_for(
+        f.worker.clone(),
+        Effect {
+            gate: None,
+            reject: false,
+            fail: false,
+        },
+        original.domain.clone(),
+        ConsumerGroup::parse("other-group")?,
+    )
+    .await?;
+    assert!(other.resolve_message(original, deadline()).await?.is_none());
     Ok(())
 }
 

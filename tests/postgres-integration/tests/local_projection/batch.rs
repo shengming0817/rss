@@ -341,7 +341,8 @@ async fn above_old_limit(f: &Fixture) -> anyhow::Result<()> {
             NonZeroUsize::try_from(70usize)?,
             deadline(),
         )
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         batch.len(),
         70,
@@ -350,7 +351,8 @@ async fn above_old_limit(f: &Fixture) -> anyhow::Result<()> {
     for claim in batch {
         outbox
             .settle(claim, OutboxSettlement::Published(()), deadline())
-            .await?;
+            .await
+            .into_result()?;
     }
     Ok(())
 }
@@ -640,7 +642,8 @@ async fn mixed_unknown(f: &Fixture) -> anyhow::Result<()> {
     let mut unknown = 0;
     for item in batch {
         let id = item.message_id().as_str().to_owned();
-        let (outcome, recovery) = projection_attempt(item.into_outcome()?)?.into_parts();
+        let (outcome, recovery, cleanup) = projection_attempt(item.into_outcome()?)?.into_parts();
+        assert!(cleanup.is_none());
         match outcome.status() {
             Status::CommitUnknown => {
                 unknown += 1;

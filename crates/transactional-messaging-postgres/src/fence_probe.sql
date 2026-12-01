@@ -29,6 +29,7 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  ('dr_plans','dr_plans_tenant_id_target_operation_fkey','FOREIGN KEY (tenant_id, target_operation) REFERENCES rss_transactional_messaging.dr_plans(tenant_id, operation_id)'),
  ('dr_plans','dr_plans_tenant_id_target_operation_key','UNIQUE (tenant_id, target_operation)'),
  ('dr_members','dr_members_ordinal_check','CHECK (((ordinal >= 0) AND (ordinal <= 1023)))'),
+ ('dr_members','dr_member_settlement_shape','CHECK (((settlement_disposition IS NULL) OR ((attempt_id IS NOT NULL) AND (settlement_disposition = ANY (ARRAY[''published''::text, ''retry''::text, ''dead_letter''::text, ''source_corrupt''::text])))))'),
  ('dr_members','dr_member_block_shape','CHECK (((status = ''blocked''::text) = (block_reason IS NOT NULL)))'),
  ('dr_members','dr_member_reason','CHECK ((block_reason = ANY (ARRAY[''deadline_expired''::text, ''permanent_publish_failure''::text, ''source_corrupt''::text])))'),
  ('storage_lineage','storage_lineage_pkey','PRIMARY KEY (singleton)'),
@@ -55,6 +56,6 @@ SELECT to_regclass('rss_transactional_messaging.storage_lineage') IS NOT NULL
  ('archive_objects','archive_generation','rss_transactional_messaging.guard_archive_generation()',19,'verified')
  ) e(relation,name,function,type,column_name) LEFT JOIN pg_trigger t ON t.tgrelid=to_regclass('rss_transactional_messaging.'||e.relation) AND t.tgname=e.name
  WHERE t.oid IS NULL OR t.tgenabled<>'O' OR t.tgfoid<>to_regprocedure(e.function) OR t.tgtype<>e.type OR t.tgisinternal OR t.tgconstraint<>0 OR t.tgqual IS NOT NULL OR t.tgattr IS DISTINCT FROM CASE WHEN e.column_name='' THEN ''::int2vector ELSE (SELECT a.attnum::text::int2vector FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attname=e.column_name AND NOT a.attisdropped) END)
- AND NOT EXISTS(SELECT 1 FROM (VALUES ('dr_plans','target_operation','uuid'),('dr_plans','target_digest','bytea'),('dr_plans','evidence','jsonb'),('dr_members','projected_group','text'),('dr_members','block_reason','text')) e(relation,column_name,type_name)
+ AND NOT EXISTS(SELECT 1 FROM (VALUES ('dr_plans','target_operation','uuid'),('dr_plans','target_digest','bytea'),('dr_plans','evidence','jsonb'),('dr_members','projected_group','text'),('dr_members','attempt_id','uuid'),('dr_members','settlement_disposition','text'),('dr_members','block_reason','text')) e(relation,column_name,type_name)
  LEFT JOIN pg_attribute a ON a.attrelid=to_regclass('rss_transactional_messaging.'||e.relation) AND a.attname=e.column_name AND NOT a.attisdropped
  WHERE a.attnum IS NULL OR format_type(a.atttypid,a.atttypmod)<>e.type_name OR a.attnotnull)

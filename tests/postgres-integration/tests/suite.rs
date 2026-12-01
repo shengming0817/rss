@@ -484,7 +484,8 @@ async fn outbox_roundtrip(runtime: Arc<PgRuntime>) -> anyhow::Result<()> {
             std::num::NonZeroUsize::MIN,
             deadline(),
         )
-        .await?;
+        .await
+        .into_result()?;
     let claim = claims.into_iter().next().expect("one durable claim");
     assert_eq!(
         PgOutboxStore::<()>::message(&claim).envelope().payload(),
@@ -495,7 +496,8 @@ async fn outbox_roundtrip(runtime: Arc<PgRuntime>) -> anyhow::Result<()> {
     );
     store
         .settle(claim, OutboxSettlement::Published(()), deadline())
-        .await?;
+        .await
+        .into_result()?;
     assert_eq!(
         store
             .claim_partition_heads(
@@ -503,7 +505,8 @@ async fn outbox_roundtrip(runtime: Arc<PgRuntime>) -> anyhow::Result<()> {
                 std::num::NonZeroUsize::MIN,
                 deadline()
             )
-            .await?
+            .await
+            .into_result()?
             .into_iter()
             .count(),
         0
