@@ -27,13 +27,14 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
         )
         .await?;
     kill_staged_worker(f).await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
-    )
-    .bind(CRASH_TENANT)
-    .fetch_one(&f.admin)
-    .await?;
-    assert_eq!(count, 0);
+    let fact_count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
+        )
+        .bind(CRASH_TENANT)
+        .fetch_one(&f.admin)
+    };
+    assert_eq!(fact_count().await?, 0);
     let execution = projection.projection(
         projection
             .takeover(&scope, &model::DEFINITION, &control)
@@ -51,16 +52,14 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
     .into_result()?;
     assert_eq!(report.applied, 1);
     assert_eq!(
-        execution.checkpoint(&control).await?.position,
-        Some(rss_projection::Position::new(1)?)
+        execution
+            .checkpoint(&control)
+            .await?
+            .position
+            .map(|p| p.get()),
+        Some(1)
     );
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
-    )
-    .bind(CRASH_TENANT)
-    .fetch_one(&f.admin)
-    .await?;
-    assert_eq!(count, 1);
+    assert_eq!(fact_count().await?, 1);
     Ok(())
 }
 async fn seed_source(
