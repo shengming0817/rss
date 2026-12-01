@@ -180,13 +180,14 @@ async fn expire_waiter(f: &Fixture, queued: &Authorized<Batch>) -> anyhow::Resul
 async fn saturate_and_drain(
     f: &Fixture,
     d: &Definition,
+    cancelled: &Authorized<Batch>,
     rejected: [&Authorized<Batch>; 2],
 ) -> anyhow::Result<()> {
     let full = f.store.available_preparation();
     let cutoff = deadline()?;
     let queued = single_write(d, "queued")?;
     let occupied = f.occupy_runtime_pool().await?;
-    let mut active = Box::pin(f.store.write(&queued, cutoff));
+    let mut active = Box::pin(f.store.write(cancelled, cutoff));
     let mut waiting = Box::pin(f.store.write(&queued, cutoff));
     pending(active.as_mut()).await?;
     let phases = f.store.preparation_phases();
@@ -228,18 +229,25 @@ async fn postgres_overload_and_recovery() -> anyhow::Result<()> {
         f.store.write(&original, deadline()?).await?,
         Outcome::Unknown
     ));
-    saturate_and_drain(&f, &d, [&original, &fresh]).await?;
-    let q =
-        Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(fresh.request())?)?;
+    let cancelled = single_write(&d, "cancelled")?;
+    saturate_and_drain(&f, &d, &cancelled, [&original, &fresh]).await?;
+    f.check_original_replay(original.request()).await?;
+    for first_write in [&cancelled, &fresh] {
+        check_first_write(&f, first_write).await?;
+    }
+    assert_eq!(f.count().await?, 4);
+    Ok(())
+}
+
+async fn check_first_write(f: &Fixture, req: &Authorized<Batch>) -> anyhow::Result<()> {
+    let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(req.request())?)?;
     assert!(matches!(
         f.store.receipt(&q, deadline()?).await?,
         Lookup::NotVisible
     ));
-    f.check_original_replay(original.request()).await?;
     assert!(matches!(
-        f.store.write(&fresh, deadline()?).await?,
+        f.store.write(req, deadline()?).await?,
         Outcome::Accepted(_)
     ));
-    assert_eq!(f.count().await?, 3);
     Ok(())
 }

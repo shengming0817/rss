@@ -1,6 +1,8 @@
 //! Matched arrival schedule, in a fresh database for each load and repetition.
 use super::*;
-use rss_timeseries::measurement;
+use rss_timeseries::measurement::{self, CapacitySample, PreparationWait};
+#[path = "../../../../crates/timeseries/tests/fixtures/preparation_wait.rs"]
+mod preparation_wait;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -186,7 +188,7 @@ fn waiting_cost(report: &measurement::Report, slots: usize) -> anyhow::Result<()
             } else {
                 2
             }] += 1;
-            let parts = measurement::wait_parts(samples, w);
+            let parts = preparation_wait::wait_parts(samples, w);
             assert_eq!(parts.iter().sum::<Duration>(), w.resumed - w.queued);
             for (total, part) in totals.iter_mut().zip(parts) {
                 *total += part;

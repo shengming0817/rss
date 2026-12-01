@@ -465,9 +465,9 @@ TS_CH = "rss-timeseries-clickhouse"
 # shared publication/recovery cases for each narrow ClickHouse selection.
 PG_WRITE = ("writing::", "crash::", "security::", "queries::original_receipt_",
             "timescale::shared_atomic_", "timescale::native_unknown_", "examples::example_consumer$")
-PG_QUERY = ("queries::", "aggregation::", "lifecycle::history_page_",
+PG_QUERY = ("queries::", "aggregation::", "lifecycle::",
             "security::tenant_permissions_partitions_and_drift$", "examples::")
-PG_MAINTAIN = PG_QUERY + ("lifecycle::", "timescale::")
+PG_MAINTAIN = PG_QUERY + ("timescale::",)
 PG_TIMESCALE = ("timescale::", "examples::timescale_")
 
 CH_PUBLISH = ("crash::", "identity_conflict_", "lost_response_", "simultaneous_batches_",
@@ -492,7 +492,7 @@ def timeseries_tests(package: str, source: str) -> tuple[str, ...]:
         if source in {"maintain/prune.rs", "maintain/recompute.rs", "cursor.rs"}:
             return PG_MAINTAIN
         if source == "maintain/native.rs":
-            return PG_TIMESCALE + ("aggregation::durable_rollup_late_invalidation_and_resumable_fold$",)
+            return PG_TIMESCALE + ("lifecycle::", "aggregation::durable_rollup_late_invalidation_and_resumable_fold$",)
         if source in {"timescale/columnstore.rs", "timescale/install.rs",
                       "timescale/mod.rs", "timescale/probe.rs", "timescale/native.sql",
                       "timescale/catalog.sql", "timescale/native_catalog.sql",
@@ -506,7 +506,7 @@ def timeseries_tests(package: str, source: str) -> tuple[str, ...]:
             return CH_PUBLISH + CH_LATE + CH_PAGE
         if source == "page.rs":
             return CH_PUBLISH + CH_PAGE + CH_OWNER
-        if source in {"cursor.rs", "aggregate.rs", "aggregate/boundaries.rs",
+        if source in {"aggregate.rs", "aggregate/boundaries.rs",
                       "aggregate/raw.rs", "aggregate/objects.rs", "maintain/recompute.rs"}:
             return CH_PUBLISH + CH_PAGE + CH_LATE + CH_PRUNE
         if source == "maintain/prune.rs":

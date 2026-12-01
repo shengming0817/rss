@@ -1178,7 +1178,7 @@ async fn hold_last_ignores_pruned_history_outside_its_contribution_window() -> a
     def.metric = Metric::Bool;
     let d = Definition::new(def)?;
     f.register(&d).await?;
-    let point = |name: &str, at: i64| -> anyhow::Result<Sample> {
+    let point = |name: &str, at: i64, value: bool| -> anyhow::Result<Sample> {
         Ok(Sample::new(SampleInput {
             stream: Stream::new(d.spec().scope.clone(), id("sensor")?, id("generation")?),
             series: Series::new(
@@ -1191,10 +1191,13 @@ async fn hold_last_ignores_pruned_history_outside_its_contribution_window() -> a
             sequence: at as u64,
             observed_at: Timestamp::new(at)?,
             interval: None,
-            reading: Reading::Valid(Value::Bool(true)),
+            reading: Reading::Valid(Value::Bool(value)),
         })?)
     };
-    let b = batch("seed", vec![point("old", 10)?, point("current", 105)?])?;
+    let b = batch(
+        "seed",
+        vec![point("old", 10, true)?, point("current", 105, true)?],
+    )?;
     confirmed(f.write(&b).await?)?;
     let spec = SummarySpec::new(
         b.stream().clone(),
@@ -1228,6 +1231,40 @@ async fn hold_last_ignores_pruned_history_outside_its_contribution_window() -> a
         serde_json::to_value(raw.buckets)?,
         serde_json::to_value(cached.buckets)?
     );
+    confirmed(
+        f.write(&batch(
+            "edge",
+            vec![point("previous", 90, false)?, point("start", 100, true)?],
+        )?)
+        .await?,
+    )?;
+    let transitions = authorized(
+        q.request().spec().clone(),
+        window(100, 200)?,
+        10,
+        AggregateOp::Transitions,
+    )?;
+    for cached in [false, true] {
+        if cached {
+            recompute(&f, "edge-cache", &transitions).await?;
+        }
+        let page = f.store.aggregate(&transitions, None, deadline()?).await?;
+        assert_eq!(page.refreshed_through.is_some(), cached);
+        let AggregateValue::Transitions(events) = &page.buckets[0].value else {
+            anyhow::bail!("missing transitions");
+        };
+        let [event] = events.as_slice() else {
+            anyhow::bail!("expected only the transition at the window start");
+        };
+        assert_eq!(
+            (event.at, &event.from, &event.to),
+            (
+                Timestamp::new(100)?,
+                &StateValue::Bool(false),
+                &StateValue::Bool(true)
+            )
+        );
+    }
     Ok(())
 }
 
