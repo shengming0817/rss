@@ -1,5 +1,5 @@
 //! Static trusted effect composition, with private ACK-only commit evidence.
-use crate::{PgInboxClaim, PgRuntime, PgTransaction, transaction::stage};
+use crate::{PgError, PgInboxClaim, PgRuntime, PgTransaction, transaction::stage};
 use rss_redact::RedactedSource;
 use rss_request_context::{Clock, Deadline};
 use rss_transactional_messaging::{
@@ -21,6 +21,9 @@ pub enum PgConsumerEffectFailure {
     /// Infrastructure failure is not a local handler retry.
     #[error("consumer infrastructure failure")]
     Infrastructure(#[source] RedactedSource),
+    /// An internal invariant failed. This requires rollback and grants no Reject authority.
+    #[error("consumer invariant failure")]
+    Invariant(#[source] RedactedSource),
     /// The database denied an operation under the deployment grants.
     #[error("consumer database permission denied")]
     PermissionDenied(#[source] RedactedSource),
@@ -32,15 +35,19 @@ impl PgConsumerEffectFailure {
     }
     /// Preserve an infrastructure diagnostic without exposing its display text.
     pub fn infrastructure<E: std::error::Error + Send + Sync + 'static>(source: E) -> Self {
-        if infrastructure_class(&source) == FailureClass::PermissionDenied {
-            Self::PermissionDenied(RedactedSource::new(source))
-        } else {
-            Self::Infrastructure(RedactedSource::new(source))
+        let class = infrastructure_class(&source);
+        let source = RedactedSource::new(source);
+        match class {
+            FailureClass::Transient => Self::HandlerTransient(source),
+            FailureClass::Permanent => Self::Invariant(source),
+            FailureClass::PermissionDenied => Self::PermissionDenied(source),
+            FailureClass::Infrastructure => Self::Infrastructure(source),
         }
     }
     fn class(&self) -> FailureClass {
         match self {
             Self::HandlerTransient(_) => FailureClass::Transient,
+            Self::Invariant(_) => FailureClass::Permanent,
             Self::Infrastructure(_) => FailureClass::Infrastructure,
             Self::PermissionDenied(_) => FailureClass::PermissionDenied,
         }
@@ -49,6 +56,11 @@ impl PgConsumerEffectFailure {
 
 // Classify known provider errors while their type and SQLSTATE are still available.
 pub(crate) fn infrastructure_class(source: &(dyn std::error::Error + 'static)) -> FailureClass {
+    match source.downcast_ref::<PgError>() {
+        Some(PgError::ResourceBusy) => return FailureClass::Transient,
+        Some(PgError::EffectInvariant) => return FailureClass::Permanent,
+        _ => {}
+    }
     if matches!(
         source.downcast_ref::<crate::PgError>(),
         Some(crate::PgError::PermissionDenied(_))
@@ -73,7 +85,36 @@ pub trait PgConsumerEffect<P>: Send + Sync {
         message: &MessageEnvelope<P>,
         deadline: OperationDeadline,
     ) -> impl Future<Output = Result<TerminalDisposition, PgConsumerEffectFailure>> + Send;
+
+    /// Finish a successful local publication on the same transaction after both terminal writes.
+    /// Only database effects covered by this transaction belong here. The callback has no commit
+    /// authority. It must be idempotent because a new source claim can match an existing Inbox
+    /// receipt. An error aborts the publication. Ordinary broker consumption and rejection skip it.
+    fn after_local_publish(
+        &self,
+        _transaction: &mut PgTransaction<'_>,
+        _message: &MessageEnvelope<P>,
+    ) -> impl Future<Output = Result<(), PgError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
+
+pub(crate) async fn finish_local_publish<P: Sync, H: PgConsumerEffect<P>>(
+    effect: &H,
+    tx: &mut PgTransaction<'_>,
+    message: &MessageEnvelope<P>,
+) -> Result<(), PgError> {
+    effect.after_local_publish(tx, message).await?;
+    tx.check_scope()?;
+    // PostgreSQL accepts COMMIT on an aborted transaction as ROLLBACK. Require an
+    // live transaction before passing the callback's success to commit.
+    // This savepoint disappears with the immediately following transaction settlement.
+    sqlx::query("SAVEPOINT rss_tmsg_publication_complete")
+        .execute(&mut *tx.connection)
+        .await?;
+    Ok(())
+}
+
 /// Consumer transaction composition. Application code does not receive this proof's constructor.
 pub struct PgConsumerTx<H, M = ReceiptOnly> {
     runtime: Arc<PgRuntime>,
@@ -206,6 +247,20 @@ pub(crate) async fn execute_transaction<
                 .settle_local_in(&mut tx, source, disposition, claim.identity.group())
                 .await
                 .map_err(PgConsumerEffectFailure::infrastructure)?;
+            if disposition == TerminalDisposition::Succeeded
+                && let Err(error) = finish_local_publish(effect, &mut tx, message).await
+            {
+                if error.kind()
+                    == rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost
+                {
+                    return Ok(None);
+                }
+                return Err(PgConsumerEffectFailure::infrastructure(error));
+            }
+        }
+        if disposition.is_some() {
+            tx.check_commit()
+                .map_err(PgConsumerEffectFailure::infrastructure)?;
         }
         Ok(disposition)
     })
@@ -217,11 +272,6 @@ pub(crate) async fn execute_transaction<
             return TransactionOutcome::commit_unknown();
         }
     };
-    let body = body.and_then(|disposition| {
-        tx.check_commit()
-            .map_err(PgConsumerEffectFailure::infrastructure)?;
-        Ok(disposition)
-    });
     if cutoff.remaining(timer.now()).unwrap_or_default().is_zero() {
         return TransactionOutcome::commit_unknown();
     }

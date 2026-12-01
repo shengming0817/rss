@@ -184,6 +184,11 @@ async fn windows(f: &Fixture, p: &PgLocalProjection<Effect, Key>) -> anyhow::Res
 
 async fn delivery_expired(f: &Fixture, p: &PgLocalProjection<Effect, Key>) -> anyhow::Result<()> {
     f.append("lease-delivery-expired", "orders").await?;
+    let goal = rss_transactional_messaging::outbox::OutboxMessage::new(
+        execution(tenant(), 1),
+        &PendingMessage::new(message("lease-delivery-expired", "orders")?),
+    );
+    assert!(!p.source_isolated(&goal, deadline()).await?);
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp() WHERE message_id='lease-delivery-expired'").execute(&f.owner).await?;
     p.inject_next_projection_fault(
         PgTransactionFault::CommitUnknownAfterAck,
@@ -194,6 +199,11 @@ async fn delivery_expired(f: &Fixture, p: &PgLocalProjection<Effect, Key>) -> an
         f.state("lease-delivery-expired").await?,
         (0, 0, None, "dead_letter".into())
     );
+    assert!(p.source_isolated(&goal, deadline()).await?);
+    let mut wrong = goal;
+    wrong.fingerprint =
+        rss_transactional_messaging::message::MessageFingerprint::from_bytes([71; 32]);
+    assert!(p.source_isolated(&wrong, deadline()).await.is_err());
     // The later dead-letter discovery scenario starts with a clean domain.
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='resolved' WHERE message_id='lease-delivery-expired'").execute(&f.owner).await?;
     Ok(())

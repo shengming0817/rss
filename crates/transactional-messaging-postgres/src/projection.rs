@@ -366,7 +366,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                     .validate_terminal(receipt)
                     .map_err(|_| PgError::invariant())?;
                 return self
-                    .finish_existing(&source, binding.receipt_intent(), cutoff)
+                    .finish_existing(source, binding.receipt_intent(), cutoff)
                     .await;
             }
         };
@@ -400,7 +400,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         )
         .await;
         let cleanup = self
-            .release_after_rollback(outcome.status(), claim, source, cutoff)
+            .release_after_rollback(outcome.status(), Some(claim), source, cutoff)
             .await;
         Ok(PgProjectionOutcome::Attempt(Box::new(
             PgProjectionAttempt {
@@ -487,6 +487,31 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         self.outbox.resolve_settlement(recovery, deadline).await
     }
 
+    /// Confirm the exact source was isolated independently of a consumer transaction, possibly
+    /// by a later host. The binding selects its DR member. This does not settle the original
+    /// attempt or authorize any further effect.
+    pub async fn source_isolated(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        deadline: OperationDeadline,
+    ) -> Result<bool, PgError> {
+        crate::transaction::settled(
+            self.runtime
+                .local_tx_with_context(
+                    message.binding,
+                    deadline,
+                    (self.outbox.writer(), message),
+                    |(writer, message), tx| {
+                        Box::pin(async move {
+                            Ok(writer.source_disposition(tx, message).await?
+                    == Some(rss_transactional_messaging::outbox::OutboxDisposition::DeadLetter))
+                        })
+                    },
+                )
+                .await,
+        )
+    }
+
     /// Read a delivery goal after an uncertain claim or Retry settlement.
     /// Both the exact source and this projection's terminal Inbox must match in one SQL
     /// snapshot. Ordinary relay publication is insufficient. This grants no retry authority
@@ -539,7 +564,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
     async fn release_after_rollback(
         &self,
         status: rss_transactional_messaging::observability::TransactionalMessagingTransactionStatus,
-        claim: crate::PgInboxClaim,
+        claim: Option<crate::PgInboxClaim>,
         source: PgOutboxClaim,
         cutoff: Deadline,
     ) -> Option<LocalTxFailure<OutboxFailure>> {
@@ -554,13 +579,15 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             return None;
         }
         // Confirmed rollback permits retry; expired authority is left to durable recovery.
-        log_cleanup(
-            self.inbox
-                .release(claim, remaining(self, cutoff))
-                .await
-                .map_err(pg),
-            "projection_inbox_release",
-        );
+        if let Some(claim) = claim {
+            log_cleanup(
+                self.inbox
+                    .release(claim, remaining(self, cutoff))
+                    .await
+                    .map_err(pg),
+                "projection_inbox_release",
+            );
+        }
         self.outbox
             .settle(source, OutboxSettlement::Retry, remaining(self, cutoff))
             .await
@@ -570,7 +597,7 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
 
     async fn finish_existing(
         &self,
-        source: &PgOutboxClaim,
+        source: PgOutboxClaim,
         intent: ReceiptIntent,
         cutoff: Deadline,
     ) -> Result<PgProjectionOutcome, PgError> {
@@ -578,8 +605,9 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         let fingerprint = intent.fingerprint();
         #[cfg(feature = "integration")]
         let injection = self.take_projection_fault()?;
+        let mut publication_failed = false;
         let attempt = self.runtime.transaction_until(source.binding, cutoff,
-            (self, source, identity, fingerprint), true, #[cfg(feature = "integration")] injection, |(owner, source, identity, fingerprint), tx| Box::pin(async move {
+            (self, &source, identity, fingerprint, &mut publication_failed), true, #[cfg(feature = "integration")] injection, |(owner, source, identity, fingerprint, failed), tx| Box::pin(async move {
                 let row = sqlx::query("SELECT contract,fingerprint,disposition FROM rss_transactional_messaging.inbox WHERE tenant_id=$1::uuid AND message_id=$2 AND consumer_group=$3 FOR UPDATE")
                     .bind(identity.tenant_id().to_string()).bind(identity.message_id().as_str()).bind(identity.group().as_str())
                     .fetch_one(&mut *tx.connection).await?;
@@ -587,6 +615,12 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 if !receipt.matches(identity, *fingerprint) { return Err(PgError::invariant()); }
                 let disposition = receipt.disposition();
                 owner.outbox.settle_local_in(tx, source, disposition, identity.group()).await?;
+                if disposition == TerminalDisposition::Succeeded
+                    && let Err(error) = crate::consumer::finish_local_publish(&owner.effect, tx, PgOutboxStore::<()>::message(source).envelope()).await
+                {
+                    **failed = true;
+                    return Err(error);
+                }
                 Ok(disposition)
             })).await;
         let recovery = PgProjectionRecovery {
@@ -605,11 +639,17 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
             |_| TransactionOutcome::commit_unknown(),
             |_| TransactionOutcome::fenced(),
         );
+        let cleanup = if publication_failed {
+            self.release_after_rollback(outcome.status(), None, source, cutoff)
+                .await
+        } else {
+            None
+        };
         Ok(PgProjectionOutcome::Attempt(Box::new(
             PgProjectionAttempt {
                 outcome,
                 recovery,
-                cleanup: None,
+                cleanup,
             },
         )))
     }
@@ -721,6 +761,16 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgConsumerEffect<Vec<u
                 Err(PgConsumerEffectFailure::infrastructure(PgError::lost()))
             },
         }
+    }
+    async fn after_local_publish(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        message: &MessageEnvelope<Vec<u8>>,
+    ) -> Result<(), PgError> {
+        self.projection
+            .effect
+            .after_local_publish(tx, message)
+            .await
     }
 }
 /// Both durations use the same conservative origin, taken before the first DB sample.

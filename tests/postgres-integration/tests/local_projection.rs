@@ -1,4 +1,6 @@
 //! Real PostgreSQL proof of local effect + Inbox + Outbox atomic settlement.
+#[path = "local_projection/after_publish.rs"]
+mod after_publish;
 #[path = "local_projection/batch.rs"]
 mod batch;
 #[path = "local_projection/claim_progress.rs"]
@@ -257,12 +259,12 @@ impl Fixture {
     ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
         Self::projection_for(runtime, effect, domain()?, group()?).await
     }
-    async fn projection_for(
+    async fn projection_for<H: PgConsumerEffect<Vec<u8>>>(
         runtime: Arc<PgRuntime>,
-        effect: Effect,
+        effect: H,
         domain: MessagingDomain,
         group: ConsumerGroup,
-    ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
+    ) -> anyhow::Result<Arc<PgLocalProjection<H, Key>>> {
         let capture = PgRecoveryCapture::new(runtime, Arc::new(Key(1)), deadline()).await?;
         Ok(Arc::new(PgLocalProjection::new(
             capture,
@@ -494,6 +496,7 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
         Box::pin(scale::worker_continuation(f)).await?;
         Box::pin(leases::run(f)).await?;
         Box::pin(batch::run(f)).await?;
+        Box::pin(after_publish::run(f)).await?;
         Box::pin(success_and_duplicate(f)).await?;
         Box::pin(service_identity::multiple_domains(f)).await?;
         Box::pin(service_identity::broker_receipt(f)).await?;
@@ -1248,13 +1251,16 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
         sqlx::query("INSERT INTO rss_transactional_messaging.dr_members(tenant_id,operation_id,ordinal,message_id,consumer_group,fingerprint,outbox_seq,status) SELECT tenant_id,'00000000-0000-0000-0000-000000002891',$2,message_id,'',fingerprint,seq,'pending' FROM rss_transactional_messaging.outbox WHERE message_id=$1")
             .bind(id).bind(ordinal).execute(&f.owner).await?;
     }
-    let p = f
-        .projection(Effect {
-            gate: None,
-            reject: false,
-            fail: false,
-        })
-        .await?;
+    let p = Fixture::projection_for(
+        f.worker.clone(),
+        after_publish::EffectWithPublication {
+            fail: Arc::default(),
+            dr: true,
+        },
+        domain()?,
+        group()?,
+    )
+    .await?;
     f.worker
         .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
     let error = match p
@@ -1332,6 +1338,12 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     let matched: bool = sqlx::query_scalar("SELECT d.status='completed' AND d.projected_group=i.consumer_group AND d.fingerprint=i.fingerprint AND o.status='published' AND o.projected_group=i.consumer_group FROM rss_transactional_messaging.dr_members d JOIN rss_transactional_messaging.outbox o ON o.tenant_id=d.tenant_id AND o.seq=d.outbox_seq JOIN rss_transactional_messaging.inbox i ON i.tenant_id=d.tenant_id AND i.message_id=d.message_id AND i.consumer_group='projection' WHERE d.tenant_id=$1::uuid AND d.operation_id='00000000-0000-0000-0000-000000002891' AND d.message_id='atomic-success'")
         .bind(tenant().to_string()).fetch_one(&f.owner).await?;
     assert!(matched);
+    let dependent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM public.effect_b WHERE id='dr:atomic-success')",
+    )
+    .fetch_one(&f.owner)
+    .await?;
+    assert!(dependent);
 
     let p = f
         .projection(Effect {
@@ -1372,6 +1384,11 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     .fetch_one(&f.owner)
     .await?;
     assert_eq!(state, "blocked");
+    let isolated_goal = rss_transactional_messaging::outbox::OutboxMessage::new(
+        execution(tenant(), 1),
+        &PendingMessage::new(message("dr-rejected", "orders")?),
+    );
+    assert!(!p.source_isolated(&isolated_goal, deadline()).await?);
     // A new attempt sees the historical Inbox rejection but loses its settlement ACK.
     // The next scan expires that member without performing local settlement.
     sqlx::query("UPDATE rss_transactional_messaging.dr_members SET status='pending',block_reason=NULL WHERE message_id='dr-rejected'").execute(&f.owner).await?;
@@ -1418,6 +1435,7 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     )?;
     assert!(matches!(item, PgProjectionOutcome::SourceCorrupt));
     let reason: String = sqlx::query_scalar("SELECT block_reason FROM rss_transactional_messaging.dr_members WHERE message_id='dr-rejected' AND status='blocked'").fetch_one(&f.owner).await?;
+    assert!(p.source_isolated(&isolated_goal, deadline()).await?);
     assert_eq!(reason, "source_corrupt");
     assert_eq!(f.state("dr-rejected").await?.3, "published");
     assert!(p.resolve(&pending, deadline()).await?.is_none());

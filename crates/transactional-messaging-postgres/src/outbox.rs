@@ -77,6 +77,14 @@ impl PgOutboxWriter {
         tx: &mut PgTransaction<'_>,
         message: &OutboxMessage,
     ) -> Result<bool, PgError> {
+        Ok(self.source_disposition(tx, message).await? == Some(OutboxDisposition::Published))
+    }
+
+    pub(crate) async fn source_disposition(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        message: &OutboxMessage,
+    ) -> Result<Option<OutboxDisposition>, PgError> {
         self.validate_transaction(tx)?;
         if *tx.binding() != message.binding || self.domain != message.domain {
             return Err(PgError::invariant());
@@ -89,26 +97,28 @@ impl PgOutboxWriter {
             .bind(message.binding.tenant().to_string()).bind(message.id.as_str())
             .fetch_optional(&mut *tx.connection).await?;
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(None);
         };
         if row.try_get::<&str, _>("domain")? != message.domain.as_str()
             || fingerprint(row.try_get("fingerprint")?)? != message.fingerprint
         {
             return Err(PgError::invariant());
         }
-        if row.try_get::<bool, _>("source_corrupt")? {
-            return Ok(false);
-        }
-        match row.try_get::<Option<&str>, _>("dr_status")? {
+        let corrupt = row.try_get::<bool, _>("source_corrupt")?;
+        let (state, group) = match row.try_get::<Option<&str>, _>("dr_status")? {
             Some(status) => {
                 if fingerprint(row.try_get("dr_fingerprint")?)? != message.fingerprint {
                     return Err(PgError::invariant());
                 }
-                Ok(status == "completed" && row.try_get::<Option<&str>, _>("dr_group")?.is_none())
+                (status, row.try_get::<Option<&str>, _>("dr_group")?)
             }
-            None => Ok(row.try_get::<&str, _>("status")? == "published"
-                && row.try_get::<Option<&str>, _>("projected_group")?.is_none()),
-        }
+            None => (row.try_get("status")?, row.try_get("projected_group")?),
+        };
+        Ok(match (group, state) {
+            (None, "dead_letter" | "blocked") => Some(OutboxDisposition::DeadLetter),
+            (None, "published" | "completed") if !corrupt => Some(OutboxDisposition::Published),
+            _ => None,
+        })
     }
 
     /// Verify each exact dispatch in the borrowed transaction, in request order.
