@@ -157,6 +157,20 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(plan['deep'])
         self.assertEqual(plan['filter'], 'test(only_this)')
 
+    def test_full_keeps_coverage_and_selects_outbox_scale_by_impact(self):
+        for fallback, reasons, expression in [
+            (False, ["package-change"], "default()"),
+            (False, ["outbox-scale", "package-change"], "all()"),
+            (True, ["unknown-path"], "all()"),
+        ]:
+            impact = {"full": fallback, "packages": [] if fallback else ["postgres-integration"],
+                      "filter": "all()", "pg_inputs": [], "reasons": reasons}
+            with self.subTest(reasons=reasons), patch.dict(os.environ, {"CI_FULL": "1", "CI_FILTER": "all()"}), \
+                 patch.object(pipeline, "run", side_effect=[json.dumps(impact), "sha"]):
+                plan = pipeline.selection()
+                self.assertTrue(plan["full"] and plan["coverage"])
+                self.assertEqual(plan["filter"], expression)
+
     def test_explicit_filter_with_no_matches_fails(self):
         with patch.dict(os.environ, {'CARGO_TARGET_DIR': str(self.root / 'target')}), \
              patch.object(pipeline, 'run', return_value=''), \

@@ -1,7 +1,7 @@
 use super::support::*;
 #[path = "../../fixtures/message_fence.rs"]
 mod fence_fixture;
-use rss_examples::webhook::{Emitter, Timer};
+use crate::scenario::{Emitter, Timer};
 use rss_transactional_messaging::policy::DeliveryBudget;
 use rss_transactional_messaging::{message::*, outbox::*, transport::Publisher};
 use rss_transactional_messaging_postgres::{
@@ -203,13 +203,13 @@ async fn pg_scenario() -> anyhow::Result<()> {
     let original:String=sqlx::query_scalar("SELECT automatic_retry_deadline::text FROM rss_transactional_messaging.outbox WHERE message_id='unknown'").fetch_one(&database.owner).await?;
     // Recreate every publisher/runtime/store owner: retry comes from PG, not memory.
     database.runtime.close().await;
-    let input: rss_examples::webhook::Input =
+    let input: crate::scenario::Input =
         serde_json::from_value(database.input(&receiver, "unused"))?;
-    let restarted = rss_examples::webhook::runtime(&input.pg).await?;
+    let restarted = crate::scenario::runtime(&input).await?;
     let store = PgOutboxStore::<WebhookPublishReceipt>::new(
         restarted.clone(),
         MessagingDomain::parse("webhook-example")?,
-        rss_examples::webhook::budget()?,
+        crate::scenario::budget()?,
     )?;
     database.ready("unknown").await?;
     *receiver.mode.lock().await = response(204);
@@ -297,7 +297,7 @@ async fn pg_scenario() -> anyhow::Result<()> {
     // Current authorization is consulted again; denial is known before any send.
     let mut revoked = receiver.endpoint.clone();
     revoked.tenant = "f47ac10b-58cc-4372-a567-0e02b2c3d478".into();
-    let revoked = WebhookPublisher::new(revoked, Timer, Timer, rss_examples::webhook::limits()?);
+    let revoked = WebhookPublisher::new(revoked, Timer, Timer, crate::scenario::limits()?);
     let before = receiver
         .connections
         .load(std::sync::atomic::Ordering::SeqCst);
@@ -429,10 +429,7 @@ async fn expiry_and_redrive(
         ),
         Timer,
         fence_fixture::storage(),
-        Arc::new(rss_examples::ephemeral::EphemeralKey::from_bytes(
-            &[1; 32],
-            "webhook-fixture",
-        )?),
+        Arc::new(crate::recovery_fixture::Key(1)),
     )
     .await?;
     let tenant = TenantId::parse(TENANT)?;
@@ -526,7 +523,7 @@ async fn clock_recovery() -> anyhow::Result<()> {
         receiver.endpoint.clone(),
         Timer,
         RecoveringClock(seconds.clone()),
-        rss_examples::webhook::limits()?,
+        crate::scenario::limits()?,
     );
     let pending = message("clock-recovery")?;
     let outcome = publisher.publish(pending.envelope(), deadline()).await;

@@ -318,13 +318,13 @@ async fn concurrent_heads(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 async fn above_old_limit(f: &Fixture) -> anyhow::Result<()> {
-    append(
-        f,
-        (0..70)
-            .map(|n| (format!("wide-{n}"), format!("wide-{n}")))
-            .collect(),
-    )
-    .await?;
+    let mut entries: Vec<_> = (0..71)
+        .map(|n| (format!("wide-{n}"), format!("wide-{n}")))
+        .collect();
+    entries.extend(["hot-next", "hot-last"].map(|id| (id.to_owned(), "wide-0".to_owned())));
+    let mut remaining: std::collections::HashSet<_> =
+        entries.iter().map(|(id, _)| id.clone()).collect();
+    append(f, entries).await?;
     let outbox = PgOutboxStore::<()>::new(
         f.worker.clone(),
         domain()?,
@@ -334,26 +334,51 @@ async fn above_old_limit(f: &Fixture) -> anyhow::Result<()> {
             Duration::from_secs(1),
             Duration::from_secs(1),
         )?,
-    )?;
-    let batch = outbox
-        .claim_partition_heads(
-            crate::execution(crate::fixture_tenant(), 1),
-            NonZeroUsize::try_from(70usize)?,
-            deadline(),
-        )
-        .await
-        .into_result()?;
-    assert_eq!(
-        batch.len(),
-        70,
-        "one provider call must accept a caller capacity above 64"
-    );
-    for claim in batch {
-        outbox
-            .settle(claim, OutboxSettlement::Published(()), deadline())
+    )?
+    .with_scan_budget(PgOutboxScanBudget::new(70)?);
+    let mut hot = Vec::new();
+    for page in 0..5 {
+        let batch = outbox
+            .claim_partition_heads(
+                crate::execution(tenant(), 1),
+                70usize.try_into()?,
+                deadline(),
+            )
             .await
             .into_result()?;
+        if page == 0 {
+            assert_eq!(batch.len(), 70, "one claim fills capacity above 64");
+        }
+        if batch.is_empty()
+            && batch.scan_progress()
+                == rss_transactional_messaging::outbox::OutboxScanProgress::Complete
+        {
+            break;
+        }
+        for claim in batch {
+            let message = PgOutboxStore::<()>::message(&claim);
+            let id = message.message_id().as_str();
+            assert!(remaining.remove(id), "duplicate or unexpected claim {id}");
+            if message
+                .partition()
+                .is_some_and(|p| p.key().as_str() == "wide-0")
+            {
+                hot.push(id.to_owned());
+            }
+            if id == "hot-last" {
+                assert!(
+                    remaining.is_empty(),
+                    "cold heads must settle while the hot partition still has backlog"
+                );
+            }
+            outbox
+                .settle(claim, OutboxSettlement::Published(()), deadline())
+                .await
+                .into_result()?;
+        }
     }
+    assert_eq!(hot, ["wide-0", "hot-next", "hot-last"]);
+    assert!(remaining.is_empty(), "unsettled messages: {remaining:?}");
     Ok(())
 }
 #[allow(
@@ -403,21 +428,8 @@ pub(super) async fn history_and_policy(f: &Fixture) -> anyhow::Result<()> {
         .bind("orders")
         .fetch_one(&mut *connection)
         .await?;
-    fn examined_outbox(plan: &serde_json::Value) -> f64 {
-        let own = if plan["Relation Name"] == "outbox" {
-            (plan["Actual Rows"].as_f64().unwrap_or(0.0)
-                + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0))
-                * plan["Actual Loops"].as_f64().unwrap_or(1.0)
-        } else {
-            0.0
-        };
-        own + plan["Plans"]
-            .as_array()
-            .map(|children| children.iter().map(examined_outbox).sum::<f64>())
-            .unwrap_or(0.0)
-    }
     assert!(
-        examined_outbox(&plan[0]["Plan"]) < 1500.0,
+        scale::examined(&plan[0]["Plan"]) < 1500.0,
         "candidate query must not traverse the terminal history: {plan}"
     );
     println!("installed candidate plan: {plan}");

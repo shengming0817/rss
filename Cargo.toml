@@ -62,6 +62,7 @@ members = [
   "crates/transactional-messaging-kafka",
   "tests/kafka-integration",
   "tests/amqp-integration",
+  "tests/observation-postgres-integration",
   "tests/postgres-integration",
 ]
 

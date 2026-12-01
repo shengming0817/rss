@@ -34,3 +34,6 @@ pub enum TestkitError {
 
 #[cfg(feature = "containers")]
 pub mod example_process;
+
+#[cfg(feature = "containers")]
+pub mod rss_probe;

@@ -1,6 +1,7 @@
 # RSS cargo-nextest 配置。进程隔离为 nextest 原生（每测试独立进程），无需配置键。
 # 配合 reconcile L4 / saga 状态机 / projection 的幂等性守卫（见 docs/rules/）。
 [profile.default]
+default-filter = 'not (package(=postgres-integration) & binary(=local_projection) & test(/^outbox_partition_head_scale($|_)/))'
 # trybuild discovers the exact compiled feature set from Cargo fingerprint metadata.
 archive.include = [{ path = "debug/.fingerprint", relative-to = "target", on-missing = "error" }]
 retries = 0
@@ -9,8 +10,8 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 leak-timeout = "200ms"
 
 [[profile.default.overrides]]
-filter = 'package(=postgres-integration) & binary(=local_projection) & test(=outbox_partition_head_scale)'
-# This scenario seeds 45k records and completely drains two real consumer runs.
+filter = 'package(=postgres-integration) & binary(=local_projection) & test(/^outbox_partition_head_scale($|_)/)'
+# Explicit PG scale experiments include two full drains and nested server plan measurements.
 # Its own 1200s bound must fire before nextest terminates the process and fixture cleanup.
 slow-timeout = { period = "60s", terminate-after = 21 }
 
