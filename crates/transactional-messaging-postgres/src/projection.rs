@@ -587,6 +587,9 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
                 if !receipt.matches(identity, *fingerprint) { return Err(PgError::invariant()); }
                 let disposition = receipt.disposition();
                 owner.outbox.settle_local_in(tx, source, disposition, identity.group()).await?;
+                if disposition == TerminalDisposition::Succeeded {
+                    owner.effect.after_local_publish(tx, PgOutboxStore::<()>::message(source).envelope()).await?;
+                }
                 Ok(disposition)
             })).await;
         let recovery = PgProjectionRecovery {
@@ -721,6 +724,16 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgConsumerEffect<Vec<u
                 Err(PgConsumerEffectFailure::infrastructure(PgError::lost()))
             },
         }
+    }
+    async fn after_local_publish(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        message: &MessageEnvelope<Vec<u8>>,
+    ) -> Result<(), PgError> {
+        self.projection
+            .effect
+            .after_local_publish(tx, message)
+            .await
     }
 }
 /// Both durations use the same conservative origin, taken before the first DB sample.

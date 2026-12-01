@@ -574,6 +574,12 @@ Hosts own bounded concurrency, cancellation, notification hints, `next_wakeup` w
 periodic recovery scans. No worker is spawned by this adapter. Dead letters remain visible via
 `has_dead_letters` and the existing recovery owner; delivery expiry never silently deletes them.
 
+A local effect can implement `PgConsumerEffect::after_local_publish` to update a dependent
+record using the staged publication. The callback borrows the original transaction after the
+successful Inbox and source writes. Returning an error rolls back the transaction. Use an
+idempotent update keyed by the original message because a later source claim may settle from
+an existing Inbox receipt. Acknowledged commit or an exact durable readback establishes success.
+
 ### Broker relay/consumer grants
 
 For relay and Inbox operations, the migration owner calls `grant_consumer(connection, role)`

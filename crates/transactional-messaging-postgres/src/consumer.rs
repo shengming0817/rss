@@ -1,5 +1,5 @@
 //! Static trusted effect composition, with private ACK-only commit evidence.
-use crate::{PgInboxClaim, PgRuntime, PgTransaction, transaction::stage};
+use crate::{PgError, PgInboxClaim, PgRuntime, PgTransaction, transaction::stage};
 use rss_redact::RedactedSource;
 use rss_request_context::{Clock, Deadline};
 use rss_transactional_messaging::{
@@ -73,6 +73,18 @@ pub trait PgConsumerEffect<P>: Send + Sync {
         message: &MessageEnvelope<P>,
         deadline: OperationDeadline,
     ) -> impl Future<Output = Result<TerminalDisposition, PgConsumerEffectFailure>> + Send;
+
+    /// Finish a successful local publication on the same transaction after both terminal writes.
+    /// Only database effects covered by this transaction belong here. The callback has no commit
+    /// authority. It must be idempotent because a new source claim can match an existing Inbox
+    /// receipt. An error aborts the publication. Ordinary broker consumption and rejection skip it.
+    fn after_local_publish(
+        &self,
+        _transaction: &mut PgTransaction<'_>,
+        _message: &MessageEnvelope<P>,
+    ) -> impl Future<Output = Result<(), PgError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 /// Consumer transaction composition. Application code does not receive this proof's constructor.
 pub struct PgConsumerTx<H, M = ReceiptOnly> {
@@ -206,6 +218,12 @@ pub(crate) async fn execute_transaction<
                 .settle_local_in(&mut tx, source, disposition, claim.identity.group())
                 .await
                 .map_err(PgConsumerEffectFailure::infrastructure)?;
+            if disposition == TerminalDisposition::Succeeded {
+                effect
+                    .after_local_publish(&mut tx, message)
+                    .await
+                    .map_err(PgConsumerEffectFailure::infrastructure)?;
+            }
         }
         Ok(disposition)
     })

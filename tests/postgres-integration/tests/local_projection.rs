@@ -1,4 +1,6 @@
 //! Real PostgreSQL proof of local effect + Inbox + Outbox atomic settlement.
+#[path = "local_projection/after_publish.rs"]
+mod after_publish;
 #[path = "local_projection/batch.rs"]
 mod batch;
 #[path = "local_projection/claim_progress.rs"]
@@ -257,12 +259,12 @@ impl Fixture {
     ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
         Self::projection_for(runtime, effect, domain()?, group()?).await
     }
-    async fn projection_for(
+    async fn projection_for<H: PgConsumerEffect<Vec<u8>>>(
         runtime: Arc<PgRuntime>,
-        effect: Effect,
+        effect: H,
         domain: MessagingDomain,
         group: ConsumerGroup,
-    ) -> anyhow::Result<Arc<PgLocalProjection<Effect, Key>>> {
+    ) -> anyhow::Result<Arc<PgLocalProjection<H, Key>>> {
         let capture = PgRecoveryCapture::new(runtime, Arc::new(Key(1)), deadline()).await?;
         Ok(Arc::new(PgLocalProjection::new(
             capture,
@@ -494,6 +496,7 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
         Box::pin(scale::worker_continuation(f)).await?;
         Box::pin(leases::run(f)).await?;
         Box::pin(batch::run(f)).await?;
+        Box::pin(after_publish::run(f)).await?;
         Box::pin(success_and_duplicate(f)).await?;
         Box::pin(service_identity::multiple_domains(f)).await?;
         Box::pin(service_identity::broker_receipt(f)).await?;
