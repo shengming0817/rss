@@ -288,9 +288,18 @@ impl Fixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_projection_atomicity_scope_and_recovery() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false, false))).await??;
-    if std::env::var_os("RSS_LOCAL_PROJECTION_EXAMPLE").is_none() {
-        tokio::time::timeout(Duration::from_secs(180), Box::pin(run(false, true))).await??;
+    let candidate = std::env::var("RSS_LOCAL_PROJECTION_EXAMPLE").ok();
+    tokio::time::timeout(
+        Duration::from_secs(180),
+        Box::pin(run(false, candidate.as_deref(), source_scenarios)),
+    )
+    .await??;
+    if candidate.is_none() {
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            Box::pin(run(true, None, source_scenarios)),
+        )
+        .await??;
     }
     Ok(())
 }
@@ -298,7 +307,11 @@ async fn local_projection_atomicity_scope_and_recovery() -> anyhow::Result<()> {
     clippy::cognitive_complexity,
     reason = "Keep each sequential provider fault, its durable assertions and cleanup in one scenario."
 )]
-async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
+async fn run(
+    latin1: bool,
+    candidate: Option<&str>,
+    scenario: impl AsyncFnOnce(&Fixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let network = testkit::bridge_network("local-projection").await?;
     let pg = testkit::postgres_tls(
         testkit::NetworkAttachment {
@@ -360,8 +373,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         }
     );
     sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
-    let candidate = std::env::var("RSS_LOCAL_PROJECTION_EXAMPLE").ok();
-    if let Some(binary) = &candidate {
+    if let Some(binary) = candidate {
         let mut input =
             testkit::example_process::pg_input(&pg, &params.username, &tenant().to_string());
         input["install"] = true.into();
@@ -430,7 +442,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         }
         let input =
             testkit::example_process::pg_input(&pg, "projection_worker", &tenant().to_string());
-        testkit::example_process::run_binary(&binary, &input, Duration::from_secs(60)).await?;
+        testkit::example_process::run_binary(binary, &input, Duration::from_secs(60)).await?;
         for (id, domain, group) in [
             ("candidate-success", "orders", "projection"),
             ("candidate-unknown", "billing", "billing-projection"),
@@ -444,7 +456,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
         }
         eprintln!("external-provider-consumer PASS {binary}");
     } else {
-        Box::pin(source_scenarios(&f, scale_only)).await?;
+        Box::pin(scenario(&f)).await?;
     }
     f.worker.close().await;
     f.producer.close().await;
@@ -457,7 +469,7 @@ async fn run(scale_only: bool, latin1: bool) -> anyhow::Result<()> {
     clippy::cognitive_complexity,
     reason = "Drive the ordered, independently boxed real-provider scenarios from one fixture."
 )]
-async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
+async fn source_scenarios(f: &Fixture) -> anyhow::Result<()> {
     for id in ["existing-pending", "existing-published"] {
         let message = message(id, "orders")?;
         sqlx::query("SELECT rss_transactional_messaging.append_outbox($1,$2)")
@@ -487,34 +499,29 @@ async fn source_scenarios(f: &Fixture, scale_only: bool) -> anyhow::Result<()> {
     committed_projection(only(items)?)?;
     assert_eq!(f.state("existing-published").await?.3, "published");
     drop(projection);
-    if scale_only {
-        Box::pin(batch::history_and_policy(f)).await?;
-        Box::pin(scale::run(f)).await?;
-    } else {
-        Box::pin(claim_progress::run(f)).await?;
-        Box::pin(scale::bounded_windows(f)).await?;
-        Box::pin(scale::worker_continuation(f)).await?;
-        Box::pin(leases::run(f)).await?;
-        Box::pin(batch::run(f)).await?;
-        Box::pin(after_publish::run(f)).await?;
-        Box::pin(success_and_duplicate(f)).await?;
-        Box::pin(service_identity::multiple_domains(f)).await?;
-        Box::pin(service_identity::broker_receipt(f)).await?;
-        Box::pin(mismatched_execution_preserves_valid_source(f)).await?;
-        Box::pin(ingress_rejection(f)).await?;
-        Box::pin(batch::corrupt_heads(f)).await?;
-        Box::pin(rejected_and_failed(f)).await?;
-        Box::pin(redrive_unknown(f)).await?;
-        Box::pin(unknown_commit(f)).await?;
-        Box::pin(unknown_rollback(f)).await?;
-        Box::pin(cleanup_retains_original(f)).await?;
-        Box::pin(renewal_and_expiry(f)).await?;
-        Box::pin(cancellation_and_restart(f)).await?;
-        Box::pin(pool_capacity(f)).await?;
-        Box::pin(drifted_dr_output(f)).await?;
-        Box::pin(batch::head_admission(f)).await?;
-        Box::pin(dr_recovery(f)).await?;
-    }
+    Box::pin(claim_progress::run(f, 272)).await?;
+    Box::pin(scale::bounded_windows(f)).await?;
+    Box::pin(scale::worker_continuation(f)).await?;
+    Box::pin(leases::run(f)).await?;
+    Box::pin(batch::run(f)).await?;
+    Box::pin(after_publish::run(f)).await?;
+    Box::pin(success_and_duplicate(f)).await?;
+    Box::pin(service_identity::multiple_domains(f)).await?;
+    Box::pin(service_identity::broker_receipt(f)).await?;
+    Box::pin(mismatched_execution_preserves_valid_source(f)).await?;
+    Box::pin(ingress_rejection(f)).await?;
+    Box::pin(batch::corrupt_heads(f)).await?;
+    Box::pin(rejected_and_failed(f)).await?;
+    Box::pin(redrive_unknown(f)).await?;
+    Box::pin(unknown_commit(f)).await?;
+    Box::pin(unknown_rollback(f)).await?;
+    Box::pin(cleanup_retains_original(f)).await?;
+    Box::pin(renewal_and_expiry(f)).await?;
+    Box::pin(cancellation_and_restart(f)).await?;
+    Box::pin(pool_capacity(f)).await?;
+    Box::pin(drifted_dr_output(f)).await?;
+    Box::pin(batch::head_admission(f)).await?;
+    Box::pin(dr_recovery(f)).await?;
     Ok(())
 }
 #[allow(
@@ -1476,8 +1483,37 @@ fn only(mut batch: Vec<PgProjectionItem>) -> Result<PgProjectionOutcome, PgError
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbox_partition_head_scale() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(1200), Box::pin(run(true, false))).await??;
-    Ok(())
+    scale_experiment(scale::full_drain).await
+}
+
+#[tokio::test]
+async fn outbox_partition_head_plans() -> anyhow::Result<()> {
+    Box::pin(run(false, None, scale::head_plans)).await
+}
+
+#[tokio::test]
+async fn outbox_partition_head_scale_profile() -> anyhow::Result<()> {
+    scale_experiment(scale::profile_populations).await
+}
+
+#[tokio::test]
+async fn outbox_partition_head_scale_sparse_due() -> anyhow::Result<()> {
+    scale_experiment(scale::sparse_due).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbox_partition_head_scale_long_prefix() -> anyhow::Result<()> {
+    scale_experiment(async |f| claim_progress::run(f, 10_000).await).await
+}
+
+async fn scale_experiment(
+    scenario: impl AsyncFnOnce(&Fixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(1200),
+        Box::pin(run(false, None, scenario)),
+    )
+    .await?
 }
 
 #[allow(clippy::expect_used)] // reason: explicit fixture coordinates are validated before exercising the provider.

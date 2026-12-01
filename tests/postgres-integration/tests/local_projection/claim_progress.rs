@@ -149,7 +149,7 @@ async fn reset_tail(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
+pub(super) async fn run(f: &Fixture, prefix: usize) -> anyhow::Result<()> {
     let store = Arc::new(PgOutboxStore::<()>::new(
         f.worker.clone(),
         domain()?,
@@ -161,13 +161,17 @@ pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
         )?,
     )?);
     all_leased(f, store.clone()).await?;
-    lease_prefix(f, 128, 10_000).await?;
+    lease_prefix(f, 128, prefix).await?;
     scale::install_explain(f).await?;
-    scale::explain(f, "10,000 live leases in the current generation").await?;
+    scale::explain(
+        f,
+        &format!("{prefix} live leases in the current generation"),
+    )
+    .await?;
     let original = snapshot(f).await?;
     current_generation(f, &store).await?;
-    mixed_generation(f, store.clone()).await?;
-    late_generation(f, &store).await?;
+    mixed_generation(f, store.clone(), prefix / 128 + 1).await?;
+    late_generation(f, &store, prefix / 128 + 3).await?;
     assert_eq!(snapshot(f).await?, original);
     sqlx::query("DELETE FROM rss_transactional_messaging.outbox WHERE message_id LIKE 'live-prefix-%' OR message_id LIKE 'eligible-tail-%' OR message_id LIKE 'future-history-%'").execute(&f.owner).await?;
     Ok(())
@@ -196,7 +200,11 @@ async fn all_leased(f: &Fixture, store: Arc<PgOutboxStore<()>>) -> anyhow::Resul
     idle_worker(store).await
 }
 
-async fn mixed_generation(f: &Fixture, store: Arc<PgOutboxStore<()>>) -> anyhow::Result<()> {
+async fn mixed_generation(
+    f: &Fixture,
+    store: Arc<PgOutboxStore<()>>,
+    first_tail_page: usize,
+) -> anyhow::Result<()> {
     append(f, "future-history", 0, 1).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='publishing',lease_token=gen_random_uuid(),lease_until=clock_timestamp()+interval '1 hour',retry_after=clock_timestamp()+interval '1 day' WHERE message_id='future-history-0'").execute(&f.owner).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET claim_lineage=decode(repeat('03',16),'hex') WHERE message_id='future-history-0'").execute(&f.owner).await?;
@@ -211,18 +219,31 @@ async fn mixed_generation(f: &Fixture, store: Arc<PgOutboxStore<()>>) -> anyhow:
     let mut source_lock = f.owner.begin().await?;
     sqlx::query("SELECT seq FROM rss_transactional_messaging.outbox WHERE message_id='future-history-0' FOR UPDATE").execute(&mut *source_lock).await?;
     contended_progress(f, &store).await?;
-    tail(&store, &[(79, 32), (80, 32), (81, 1)], 65).await?;
+    tail(
+        &store,
+        &[
+            (first_tail_page, 32),
+            (first_tail_page + 1, 32),
+            (first_tail_page + 2, 1),
+        ],
+        65,
+    )
+    .await?;
     source_lock.rollback().await?;
     Ok(())
 }
 
 // More distinct generations than the fixed index-probe budget. A due generation
 // outside the probe must still be discovered; speculative empty pages are paced.
-async fn late_generation(f: &Fixture, store: &PgOutboxStore<()>) -> anyhow::Result<()> {
+async fn late_generation(
+    f: &Fixture,
+    store: &PgOutboxStore<()>,
+    max_pages: usize,
+) -> anyhow::Result<()> {
     append(f, "future-history", 1, 7).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='publishing',lease_token=gen_random_uuid(),lease_until=statement_timestamp()+interval '1 hour',retry_after=statement_timestamp()+interval '1 day',automatic_retry_deadline=statement_timestamp()+interval '1 day' WHERE message_id LIKE 'future-history-%'").execute(&f.owner).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET claim_epoch=2+split_part(message_id,'-',3)::bigint, retry_after=CASE WHEN message_id='future-history-6' THEN statement_timestamp()-interval '1 minute' ELSE retry_after END WHERE message_id LIKE 'future-history-%'").execute(&f.owner).await?;
-    for call in 1..=81 {
+    for call in 1..=max_pages {
         let batch = store
             .claim_partition_heads(
                 crate::execution(tenant(), 1),
