@@ -114,7 +114,7 @@ class PipelineTests(unittest.TestCase):
             profile.parent.mkdir()
             profile.write_bytes(b'profile')
             pipeline.write(folder / 'result.json', {'group': group, 'manifest': pipeline.sha(self.bundle / 'manifest.json'),
-                'exit': 0, 'execution_error': None, 'profile_error': False, 'tests': ['test'], 'profiles': {'test.profraw': pipeline.sha(profile)}})
+                'exit': 0, 'execution_error': None, 'profile_error': False, 'profiles': {'test.profraw': pipeline.sha(profile)}})
 
     def report(self):
         calls = []
@@ -129,7 +129,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_explicit_filter_overrides_empty_affected_selection(self):
         with patch.dict(os.environ, {'CI_FULL': '0', 'CI_FILTER': 'test(only_this)'}), \
-             patch.object(pipeline, 'run', side_effect=[json.dumps({'full': False, 'packages': [], 'reasons': []}), 'sha']):
+             patch.object(pipeline, 'run', return_value='sha'):
             plan = pipeline.selection()
         self.assertTrue(pipeline.active(plan))
         self.assertFalse(plan['coverage'])
@@ -141,7 +141,7 @@ class PipelineTests(unittest.TestCase):
              patch.object(pipeline, 'run', return_value=''), \
              patch.object(pipeline, 'inventory', return_value=[]):
             with self.assertRaisesRegex(ValueError, 'matched no runnable tests'):
-                pipeline.build(self.plan | {'coverage': False, 'filter': 'test(typo)'})
+                pipeline.build(self.plan | {'coverage': False, 'filter': 'test(typo)', 'reasons': ['explicit-filter']})
 
     def test_consumer_prepares_downloads_and_records_fetch_failure(self):
         for fetched in (0, 17):
@@ -244,7 +244,7 @@ class PipelineTests(unittest.TestCase):
         self.results()
         path = self.root / 'results/kafka/result.json'
         good = json.loads(path.read_text())
-        for key, value in [('tests', []), ('manifest', 'other-sha'), ('profiles', {}), ('profiles', []), ('profiles', 'corrupt'), ('exit', '0'), ('profiles', {'../../escape.profraw': 'digest'})]:
+        for key, value in [('group', 'other-group'), ('manifest', 'other-sha'), ('profiles', {}), ('profiles', []), ('profiles', 'corrupt'), ('exit', '0'), ('profiles', {'../../escape.profraw': 'digest'})]:
             with self.subTest(key=key, value=value):
                 pipeline.write(path, good | {key: value})
                 self.assertNotEqual(self.report(), 0)

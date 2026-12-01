@@ -41,7 +41,7 @@ class MakeTests(unittest.TestCase):
         self.env = os.environ | {"PATH": f"{self.bin}:{os.environ['PATH']}",
                                  "RSS_COMPILER_CACHE": "off", "RSS_TARGET_POOL_N": "off",
                                  "COMMAND_LOG": str(self.log),
-                                 "DECISION": json.dumps({"full": False, "packages": ["rss-contract"], "reasons": []})}
+                                 "DECISION": json.dumps({"full": False, "packages": ["rss-contract"], "reasons": [], "filter": "all()"})}
         # Each fixture is an independent Make invocation, not a recursive parent build.
         for key in ('CARGO_TARGET_DIR', 'MAKEFLAGS', 'MFLAGS', 'MAKELEVEL', 'CI_FULL',
                     'CI_PART', 'CI_PACKAGES', 'CI_BASE', 'CI_HEAD', 'CI_PLAN', 'CI_ARTIFACTS', 'CI_FILTER'):
@@ -68,7 +68,7 @@ class MakeTests(unittest.TestCase):
     def test_scope_and_depth_are_independent(self):
         for target, decision, deep, packages in [
             ("ci", self.env['DECISION'], False, '-p rss-contract'),
-            ("ci", '{"full":true,"packages":[],"reasons":["global"]}', False, '--workspace'),
+            ("ci", '{"full":true,"packages":[],"reasons":["global"],"filter":"all()"}', False, '--workspace'),
             ("ci-full", self.env['DECISION'], True, '--workspace'),
             ("ci", 'invalid json', False, '--workspace'),
         ]:
@@ -124,7 +124,7 @@ class MakeTests(unittest.TestCase):
         result, commands = self.run_make("typo")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(commands)
-        result, commands = self.run_make("all", DECISION='{"full": false, "packages": [], "reasons": []}')
+        result, commands = self.run_make("all", DECISION='{"full": false, "packages": [], "reasons": [], "filter": "all()"}')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(commands)
 

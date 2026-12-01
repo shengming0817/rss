@@ -113,23 +113,26 @@ def sha(path):
 
 def selection():
     full = os.environ.get('CI_FULL') == '1'
-    if full:
-        d = {'full': True, 'packages': [], 'reasons': ['explicit-full']}
+    requested = os.environ.get('CI_FILTER', 'all()')
+    if requested != 'all()':
+        d = {'full': True, 'packages': [], 'reasons': ['explicit-filter'], 'filter': requested}
+    elif full:
+        d = {'full': True, 'packages': [], 'reasons': ['explicit-full'], 'filter': 'all()'}
     else:
         try:
             d = json.loads(run(['python3', 'hack/ci-impact.py', '--base', os.environ.get('CI_BASE', 'origin/develop'), '--head', os.environ.get('CI_HEAD', 'HEAD')], capture=True))
-            assert set(d) == {'full', 'packages', 'reasons'}
+            assert set(d) == {'full', 'packages', 'reasons', 'filter'}
             assert type(d['full']) is bool and type(d['packages']) is list and type(d['reasons']) is list
+            assert isinstance(d['filter'], str) and d['filter']
             assert all(type(p) is str and re.fullmatch(r'[A-Za-z0-9_-]+', p) for p in d['packages'])
             assert d['packages'] == sorted(set(d['packages']))
             assert all(type(r) is str and r for r in d['reasons'])
-            assert not d['full'] or (not d['packages'] and d['reasons'])
+            assert not d['full'] or (not d['packages'] and d['reasons'] and d['filter'] == 'all()')
         except (AssertionError, ValueError, TypeError, RuntimeError):
-            d = {'full': True, 'packages': [], 'reasons': ['invalid-selection']}
-    expression = os.environ.get('CI_FILTER', 'all()')
-    if expression != 'all()':
-        d = {'full': True, 'packages': [], 'reasons': ['explicit-filter']}
-    return d | {'filter': expression, 'coverage': d['full'] and expression == 'all()', 'deep': full, 'sha': run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip(),
+            d = {'full': True, 'packages': [], 'reasons': ['invalid-selection'], 'filter': 'all()'}
+        if d['full']:
+            print('ci: workspace fallback: ' + ', '.join(d['reasons']), file=sys.stderr)
+    return d | {'coverage': d['full'] and d['filter'] == 'all()', 'deep': full, 'sha': run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip(),
                 'base': os.environ.get('CI_BASE', 'origin/develop')}
 
 
@@ -210,7 +213,7 @@ def build(plan):
         shutil.rmtree(extracted)
     extracted.mkdir()
     all_tests = inventory(['--archive-file', str(archive), '--extract-to', str(extracted), '--workspace-remap', str(ROOT)], selected)
-    if plan['filter'] != 'all()' and not all_tests:
+    if plan['reasons'] == ['explicit-filter'] and not all_tests:
         raise ValueError('explicit CI_FILTER matched no runnable tests')
     groups = {}
     for group, expression in GROUPS.items():
@@ -304,7 +307,7 @@ def execute(plan, group):
         profile_error = True
     write(output / 'result.json', {'group': group, 'manifest': sha(bundle / 'manifest.json'),
                                   'exit': code, 'execution_error': execution_error,
-                                  'profile_error': profile_error, 'tests': chosen['tests'],
+                                  'profile_error': profile_error,
                                   'seconds': time.monotonic()-start, 'profiles': digests})
     if execution_error == 'cancelled':
         raise KeyboardInterrupt
@@ -393,7 +396,7 @@ def coverage(plan):
                 raise ValueError('invalid test result schema')
             if not all(isinstance(name, str) and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) for name, digest in result['profiles'].items()):
                 raise ValueError('invalid profile manifest')
-            if result['group'] != group or result['manifest'] != sha(bundle / 'manifest.json') or result['tests'] != chosen['tests']:
+            if result['group'] != group or result['manifest'] != sha(bundle / 'manifest.json'):
                 raise ValueError('test result identity mismatch')
             if result['exit'] != 0 or result['execution_error'] is not None or result['profile_error']:
                 status = 1
