@@ -21,8 +21,8 @@ mod cases {
     pub mod transactions;
     pub mod web_credentials;
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn identity_postgres() -> anyhow::Result<()> {
+
+async fn postgres() -> anyhow::Result<(testkit::BridgeNetwork, testkit::PgTlsFixture)> {
     let network = testkit::bridge_network("identity-postgres").await?;
     let pg = testkit::postgres_tls(
         testkit::NetworkAttachment {
@@ -32,6 +32,12 @@ async fn identity_postgres() -> anyhow::Result<()> {
         testkit::PgTlsServerIdentity::MatchingHost,
     )
     .await?;
+    Ok((network, pg))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_roles_sessions_and_transactions() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::roles::roles(&f).await?;
@@ -47,27 +53,63 @@ async fn identity_postgres() -> anyhow::Result<()> {
     cases::federation::session_summary(&f).await?;
     cases::platform_page::run(&f).await?;
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_federated_credential_maintenance() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::federation::credential_maintenance(&f).await?;
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_step_up_and_provisioning() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::federation::step_up(&f).await?;
     cases::provisioning::provisioning(&f, false).await?;
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_federation_cost() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::federation_cost::run(&f).await?;
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_account_directory() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::account_directory::run(&f).await?;
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_capacity() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
-    Box::pin(cases::capacity::run(&f)).await?;
+    cases::capacity::run(&f).await?;
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_ledger_audit_and_provisioning() -> anyhow::Result<()> {
+    let (_network, pg) = postgres().await?;
     let ledger = Integrity::Ledger(Arc::new(Authenticator::new(
         KeyId::parse("identity-fixture")?,
         vec![7; 32],
@@ -82,15 +124,7 @@ async fn identity_postgres() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_shared_logins() -> anyhow::Result<()> {
-    let network = testkit::bridge_network("identity-logins").await?;
-    let pg = testkit::postgres_tls(
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "identity-pg",
-        },
-        testkit::PgTlsServerIdentity::MatchingHost,
-    )
-    .await?;
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::shared_logins::run(&f).await?;
@@ -100,15 +134,7 @@ async fn identity_shared_logins() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_profile_receipts() -> anyhow::Result<()> {
-    let network = testkit::bridge_network("identity-receipts").await?;
-    let pg = testkit::postgres_tls(
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "identity-pg",
-        },
-        testkit::PgTlsServerIdentity::MatchingHost,
-    )
-    .await?;
+    let (_network, pg) = postgres().await?;
     use cases::receipts::*;
     admission_after_quota_changes_and_concurrent_reclamation(&pg).await?;
     receipt_visibility_expiry_and_uncertain_writes(&pg).await?;
@@ -120,15 +146,7 @@ async fn identity_profile_receipts() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_session_locks() -> anyhow::Result<()> {
-    let network = testkit::bridge_network("identity-locks").await?;
-    let pg = testkit::postgres_tls(
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "identity-pg",
-        },
-        testkit::PgTlsServerIdentity::MatchingHost,
-    )
-    .await?;
+    let (_network, pg) = postgres().await?;
     let f = support::Fixture::new(&pg, Integrity::Plain).await?;
     f.bootstrap().await?;
     cases::locks::run(&f).await?;
