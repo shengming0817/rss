@@ -46,6 +46,7 @@
 - 普通 PR 验证改动所属 Cargo 包、其仓内反向依赖及必要 T2。移动文件覆盖旧、新路径的使用方，复制文件按新增目标选择。
 - 包级闭包内按各集成包实际启用的依赖选必要 T2。Webhook 私有实现运行签名 HTTPS、实际对端与 PG 发布终态；消息 PG 事务和安装 SQL 运行实际消费包的完整入口。共用容器驱动的混合包保留全部 T2。
 - Outbox PG 的跨窗口结算和实际执行计划属于常规证明。完整清空、领取 profile、稀疏到期和长租约前缀由领取、索引、扫描预算、PG fixture 镜像或专项输入改动触发。测量输出随成功测试显示，使用 `NEXTEST_SUCCESS_OUTPUT=final make ci CI_PART=tests CI_FILTER='binary(=local_projection) and test(/^outbox_partition_head_scale/)'` 复跑整组，或按精确测试名选择其中一项。
+- 时序 adapter 的已知私有输入按真实接缝细选。PG 覆盖写入恢复、查询聚合、维护与 Timescale profile；ClickHouse 保留双库发布恢复，并按读页版本、迟到写、旧许可撤销、物理清理与共享容量选取专项。共享输入或无法细分时运行相关整包。
 - 通用 PG 套件的共享 fixture 依据本次归档编译时 rustc 记录的源文件选择目标，覆盖直接和间接引用；缺少归属证据时运行整包。归档 manifest 列出本次可运行的测试。
 - 成员 manifest 归所属包。新增 workspace 成员及专用锁记录时选择新增包；共享依赖声明或锁定解析改变时纳入实际受影响的已有包。
   独立消费验证由对应能力持有。共享 fixture 按变更前后引用它的测试包选择。

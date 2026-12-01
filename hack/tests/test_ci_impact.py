@@ -818,6 +818,43 @@ pub use cases::shared::Original;
         _, driver, inputs = select(("M", webhook), ("M", pg_image), scale=True)
         self.assertEqual((driver, inputs), ("all()", ()))
 
+    def test_timeseries_provider_scopes_follow_private_and_shared_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        pg = "crates/timeseries-postgres/src/"
+        ch = "crates/timeseries-clickhouse/src/"
+
+        def selected(*changes):
+            with patch.object(impact, "changed_paths", return_value=changes):
+                _, _, _, expression, _ = impact.select(RSS_ROOT, "HEAD", "HEAD")
+            return expression
+
+        write = selected(("M", pg + "prepare.rs"))
+        self.assertIn("package(=timeseries-postgres-integration) and test(", write)
+        self.assertIn("timescale::native_unknown_", write)
+        self.assertNotIn("aggregation::", write)
+        self.assertNotIn("timeseries-clickhouse-integration", write)
+        native = selected(("M", pg + "maintain/native.rs"))
+        self.assertIn("examples::timescale_", native)
+        self.assertIn("lifecycle::", native)
+        self.assertNotIn("writing::", native)
+        self.assertIn("aggregation::durable_rollup_late_invalidation_and_resumable_fold", native)
+        for source in ("read.rs", "cursor.rs"):
+            self.assertIn("security::tenant_permissions_partitions_and_drift", selected(("M", pg + source)))
+        # The encoder feeds typed reads and mixed-batch invalidation; CH read
+        # predicates are shared with delete/recompute. Both need the whole suite.
+        self.assertIn("lifecycle::", selected(("M", pg + "read.rs")))
+        for path in (pg + "write/encoding.rs", ch + "read.rs", ch + "cursor.rs"):
+            self.assertEqual(selected(("M", path)), "all()")
+
+        moved = selected(("D", ch + "page.rs"), ("A", ch + "write/publication.rs"))
+        self.assertIn("package(=timeseries-clickhouse-integration) and test(", moved)
+        for prefix in ("crash::", "regressions::(pages", "transport::", "lifecycle::"):
+            self.assertIn(prefix, moved)
+        shared = selected(("M", ch + "page.rs"), ("M", ch + "control.rs"))
+        self.assertEqual(shared, "all()")
+
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")
         _, added = self.repo.select(head=head)

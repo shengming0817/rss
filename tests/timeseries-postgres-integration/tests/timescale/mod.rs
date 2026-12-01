@@ -5,12 +5,12 @@ use rss_timeseries_postgres::{
     StorageProfile, StoreConnections,
     timescale::{DedicatedTenant, Hypertable, StorageFormat},
 };
-pub(super) fn shared() -> anyhow::Result<StorageProfile> {
+fn shared() -> anyhow::Result<StorageProfile> {
     Ok(StorageProfile::TimescaleSharedRls(Hypertable::new(
         NonZeroU64::new(100).ok_or(Error::InvalidInput)?,
     )?))
 }
-pub(super) fn dedicated() -> anyhow::Result<StorageProfile> {
+fn dedicated() -> anyhow::Result<StorageProfile> {
     Ok(StorageProfile::TimescaleDedicatedTenant(
         DedicatedTenant::new(
             TenantId::parse(TENANT)?,
@@ -37,6 +37,32 @@ async fn reopen(f: &Fixture) -> anyhow::Result<PgStore<Timer>> {
     .await
     .context("Timescale readmission")
 }
+async fn single_slot(name: &str, profile: StorageProfile) -> anyhow::Result<Fixture> {
+    let mut caps = limits()?;
+    caps.max_prepare_batches = NonZeroU32::MIN;
+    caps.max_prepare_waiters = 0;
+    Fixture::with_limits(name, profile, caps).await
+}
+
+async fn check_write_admission(f: &Fixture, d: &Definition, b: &Batch) -> anyhow::Result<()> {
+    // Encoding yields before a transaction for this multi-chunk batch.
+    let holder = batch(
+        "holder",
+        (0..64)
+            .map(|i| sample(d, &format!("held-{i}"), i, 1))
+            .collect::<anyhow::Result<_>>()?,
+    )?;
+    let mut held = Box::pin(f.write(&holder));
+    tokio::select! { biased;
+        r = &mut held => anyhow::bail!("holder completed during preparation: {r:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(f.write(b).await.err(), Some(Error::Overloaded));
+    drop(held);
+    f.store.inject_next_fault(Fault::CommitAckLost);
+    assert!(matches!(f.write(b).await?, Outcome::Unknown));
+    f.check_original_replay(b).await
+}
 async fn refresh(f: &Fixture, d: &Definition, name: &str, hi: i64) -> anyhow::Result<()> {
     complete(
         &f.store,
@@ -54,16 +80,14 @@ async fn refresh(f: &Fixture, d: &Definition, name: &str, hi: i64) -> anyhow::Re
 }
 #[tokio::test]
 async fn shared_atomic_replay_isolation_and_catalog_readmission() -> anyhow::Result<()> {
-    let f = Fixture::on_profile("ts-shared", shared()?).await?;
+    let f = single_slot("ts-shared", shared()?).await?;
     let d = definition(TENANT)?;
     f.register(&d).await.context("register definition")?;
     let b = batch(
         "cross-chunk",
         vec![sample(&d, "early", 1, 10)?, sample(&d, "later", 101, 20)?],
     )?;
-    f.store.inject_next_fault(Fault::CommitAckLost);
-    assert!(matches!(f.write(&b).await?, Outcome::Unknown));
-    assert!(matches!(f.write(&b).await?, Outcome::Replay(_)));
+    check_write_admission(&f, &d, &b).await?;
     assert_eq!(f.count().await?, 2);
     let fresh = reopen(&f).await?;
     let chunk:String=sqlx::query_scalar("SELECT format('%I.%I',chunk_schema,chunk_name) FROM timescaledb_information.chunks WHERE hypertable_schema='rss_timeseries' ORDER BY chunk_name LIMIT 1").fetch_one(&f.admin).await?;
@@ -290,11 +314,11 @@ async fn native_refresh_late_delete_restore_columnstore_and_retention() -> anyho
 }
 #[tokio::test]
 async fn native_unknown_checkpoint_revision_and_fixed_tenant() -> anyhow::Result<()> {
-    let f = Fixture::on_profile("ts-native-recovery", dedicated()?).await?;
+    let f = single_slot("ts-native-recovery", dedicated()?).await?;
     let d = definition(TENANT)?;
     f.register(&d).await.context("register definition")?;
-    f.write(&batch("initial", vec![sample(&d, "a", 1, u64::MAX)?])?)
-        .await?;
+    let b = batch("initial", vec![sample(&d, "a", 1, u64::MAX)?])?;
+    check_write_admission(&f, &d, &b).await?;
     let r = plan(
         "recompute",
         MaintenanceAction::Recompute {
