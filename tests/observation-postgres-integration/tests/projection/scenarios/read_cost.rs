@@ -5,35 +5,49 @@ use sqlx::postgres::PgPoolOptions;
 use std::sync::atomic::Ordering::Relaxed;
 use tokio_util::sync::CancellationToken;
 
-#[tokio::test]
-async fn small_page_cost() -> anyhow::Result<()> {
-    measure("small").await
-}
-#[tokio::test]
-async fn large_page_cost() -> anyhow::Result<()> {
-    measure("large").await
-}
-#[tokio::test]
-async fn mixed_page_cost() -> anyhow::Result<()> {
-    measure("mixed").await
+// The source pages an entire tenant journal. Each shape starts at position one.
+const CASES: [(&str, &str); 3] = [
+    ("small", "00000000-0000-0000-0000-000000000001"),
+    ("large", "00000000-0000-0000-0000-000000000002"),
+    ("mixed", "00000000-0000-0000-0000-000000000003"),
+];
+
+// Opt-in RSS peaks require a fresh process for exactly one shape.
+fn cases() -> anyhow::Result<&'static [(&'static str, &'static str)]> {
+    if std::env::var_os("RSS_OBSERVATION_RSS").is_none() {
+        return Ok(&CASES);
+    }
+    let shape = std::env::var("RSS_OBS_SHAPE").map_err(|_| {
+        anyhow::anyhow!("set RSS_OBS_SHAPE to small, large or mixed for RSS sampling")
+    })?;
+    let case = CASES
+        .iter()
+        .find(|(name, _)| *name == shape)
+        .ok_or_else(|| anyhow::anyhow!("unknown RSS_OBS_SHAPE: {shape}"))?;
+    Ok(std::slice::from_ref(case))
 }
 
-#[tokio::test]
-async fn small_reference_page_cost() -> anyhow::Result<()> {
-    measure_references("small").await
-}
-#[tokio::test]
-async fn large_reference_page_cost() -> anyhow::Result<()> {
-    measure_references("large").await
-}
-#[tokio::test]
-async fn mixed_reference_page_cost() -> anyhow::Result<()> {
-    measure_references("mixed").await
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_page_cost() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    for &(shape, tenant) in cases()? {
+        measure(&f, tenant, shape).await?;
+    }
+    Ok(())
 }
 
-pub(super) async fn seed_page(f: &Fixture, shape: &str) -> anyhow::Result<Vec<u32>> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_page_cost() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    for &(shape, tenant) in cases()? {
+        measure_references(&f, tenant, shape).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn seed_page(f: &Fixture, tenant: &str, shape: &str) -> anyhow::Result<Vec<u32>> {
     let store = f.store().await?;
-    let stream = scope(TENANT, "read-cost", "r", "s", "e")?;
+    let stream = scope(tenant, "read-cost", "r", "s", "e")?;
     activate(&store, &stream, None).await?;
     let mut sizes = Vec::new();
     for i in 0..8 {
@@ -66,9 +80,8 @@ pub(super) async fn seed_page(f: &Fixture, shape: &str) -> anyhow::Result<Vec<u3
     Ok(sizes)
 }
 
-async fn measure_references(shape: &str) -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
-    let sizes = seed_page(&f, shape).await?;
+async fn measure_references(f: &Fixture, tenant: &str, shape: &str) -> anyhow::Result<()> {
+    let sizes = seed_page(f, tenant, shape).await?;
     let store = f.store().await?;
     let max = Batch::MAX_ENCODED_BYTES;
     // Large: the first two exactly fit. Mixed: a later small report could fit
@@ -78,7 +91,7 @@ async fn measure_references(shape: &str) -> anyhow::Result<()> {
     } else {
         max
     };
-    let source = f.reference_source(store, TENANT, budget)?;
+    let source = f.reference_source(store, tenant, budget)?;
     let clock = ProjectionClock(rss_observation::Clock::now(&Clock));
     let stop = CancellationToken::new();
     let control = Control::new(&clock, Duration::from_secs(180), &stop);
@@ -125,9 +138,8 @@ async fn measure_references(shape: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn measure(shape: &str) -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
-    let sizes = seed_page(&f, shape).await?;
+async fn measure(f: &Fixture, tenant: &str, shape: &str) -> anyhow::Result<()> {
+    let sizes = seed_page(f, tenant, shape).await?;
     let bytes: u32 = sizes.iter().sum();
     let pool = PgPoolOptions::new()
         .max_connections(1)
@@ -136,7 +148,7 @@ async fn measure(shape: &str) -> anyhow::Result<()> {
     let source = Arc::new(
         f.reference_source(
             Arc::new(ObsStore::new(pool.clone(), Clock, deadline()).await?),
-            TENANT,
+            tenant,
             bytes.max(Batch::MAX_ENCODED_BYTES),
         )?
         .into_local(),
@@ -160,7 +172,7 @@ async fn measure(shape: &str) -> anyhow::Result<()> {
         exec.checkpoint(&control).await?.position,
         Some(Position::new(8)?)
     );
-    assert_facts(&f, shape).await?;
+    assert_facts(f, tenant, shape).await?;
     assert_cost(shape, u64::from(bytes), &sql, &profile);
     Ok(())
 }
@@ -199,9 +211,9 @@ fn totals(work: &ReadWork) -> [u64; 5] {
     ]
 }
 
-async fn assert_facts(f: &Fixture, shape: &str) -> anyhow::Result<()> {
+async fn assert_facts(f: &Fixture, tenant: &str, shape: &str) -> anyhow::Result<()> {
     let expected_len = if shape == "large" { 65_000 } else { 1 };
-    let facts = values(f, shape, "cost").await?;
+    let facts = values(f, tenant, shape, "cost").await?;
     assert_eq!(facts.len(), 16);
     assert!(
         facts
@@ -222,40 +234,49 @@ async fn profiled<F: Future>(
     }
     let (sender, boundary) = std::sync::mpsc::channel();
     let profile = Arc::new(ReadProfile::with_page_end(move || {
-        let _ = sender.send(rss_kib());
+        // Keep the page alive until its boundary sample has completed.
+        let sample =
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rss_kib()));
+        let _ = sender.send(sample);
     }));
-    let initial = rss_kib()?;
+    let initial = rss_kib().await?;
     let sampler = profile.clone();
     let stop = CancellationToken::new();
     let signal = stop.clone().drop_guard();
-    let thread = std::thread::spawn(move || sample_peaks(initial, &sampler, &stop));
+    let task = tokio::spawn(sample_peaks(initial, sampler, stop));
     let result = profile.run(work).await;
     drop(signal);
-    let mut peaks = thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("RSS sampler failed"))??;
+    let mut peaks = task.await??;
     for bytes in boundary.try_iter() {
         peaks[0] = peaks[0].max(bytes?);
     }
-    peaks[1] = peaks[1].max(rss_kib()?);
+    peaks[1] = peaks[1].max(rss_kib().await?);
     println!("observation_rss shape={shape} initial_kib={initial} phase_peak_kib={peaks:?}");
     Ok((result, profile))
 }
 
-fn sample_peaks(
+async fn rss_kib() -> anyhow::Result<u64> {
+    testkit::rss_probe::sample_rss_kib(std::future::pending())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("uninterruptible RSS sample was cancelled"))
+}
+
+async fn sample_peaks(
     initial: u64,
-    profile: &ReadProfile,
-    stop: &CancellationToken,
+    profile: Arc<ReadProfile>,
+    stop: CancellationToken,
 ) -> anyhow::Result<[u64; 2]> {
     let mut peaks = [initial; 2];
     while !stop.is_cancelled() {
         let phase = profile.transition();
-        let bytes = rss_kib()?;
+        let Some(bytes) = testkit::rss_probe::sample_rss_kib(stop.cancelled()).await? else {
+            break;
+        };
         if profile.transition() == phase {
             let index = usize::from(phase.is_multiple_of(2));
             peaks[index] = peaks[index].max(bytes);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     Ok(peaks)
 }

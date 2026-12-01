@@ -3183,6 +3183,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "observation-postgres-integration"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "libc",
+ "rss-contract",
+ "rss-examples",
+ "rss-observation",
+ "rss-observation-postgres",
+ "rss-projection",
+ "rss-projection-postgres",
+ "rss-request-context",
+ "serde_json",
+ "sqlx",
+ "stats_alloc",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3558,10 +3582,6 @@ dependencies = [
  "rss-data-protection",
  "rss-diag-context",
  "rss-examples",
- "rss-observation",
- "rss-observation-postgres",
- "rss-projection",
- "rss-projection-postgres",
  "rss-request-context",
  "rss-runtime",
  "rss-transactional-messaging",
@@ -3571,8 +3591,6 @@ dependencies = [
  "rss-transactional-messaging-testkit",
  "serde_json",
  "sqlx",
- "stats_alloc",
- "tempfile",
  "testkit",
  "tokio",
  "tokio-util",
