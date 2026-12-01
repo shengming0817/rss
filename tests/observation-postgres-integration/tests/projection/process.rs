@@ -27,14 +27,7 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
         )
         .await?;
     kill_staged_worker(f).await?;
-    let fact_count = || {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
-        )
-        .bind(CRASH_TENANT)
-        .fetch_one(&f.admin)
-    };
-    assert_eq!(fact_count().await?, 0);
+    assert_fact_count(f, 0).await?;
     let execution = projection.projection(
         projection
             .takeover(&scope, &model::DEFINITION, &control)
@@ -59,7 +52,17 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
             .map(|p| p.get()),
         Some(1)
     );
-    assert_eq!(fact_count().await?, 1);
+    assert_fact_count(f, 1).await
+}
+
+async fn assert_fact_count(f: &Fixture, expected: i64) -> anyhow::Result<()> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
+    )
+    .bind(CRASH_TENANT)
+    .fetch_one(&f.admin)
+    .await?;
+    assert_eq!(count, expected);
     Ok(())
 }
 async fn seed_source(
