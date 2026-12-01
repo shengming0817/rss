@@ -831,6 +831,13 @@ pub use cases::shared::Original;
         native = selected(("M", pg + "maintain/native.rs"))
         self.assertIn("examples::timescale_", native)
         self.assertNotIn("writing::", native)
+        self.assertIn("aggregation::durable_rollup_late_invalidation_and_resumable_fold", native)
+        for source in ("read.rs", "cursor.rs"):
+            self.assertIn("security::tenant_permissions_partitions_and_drift", selected(("M", pg + source)))
+        # The encoder feeds typed reads and mixed-batch invalidation; CH read
+        # predicates are shared with delete/recompute. Both need the whole suite.
+        for path in (pg + "write/encoding.rs", ch + "read.rs"):
+            self.assertEqual(selected(("M", path)), "all()")
 
         moved = selected(("D", ch + "page.rs"), ("A", ch + "write/publication.rs"))
         self.assertIn("package(=timeseries-clickhouse-integration) and test(", moved)

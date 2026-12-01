@@ -205,6 +205,8 @@ impl<W: Write> Write for Count<W> {
 }
 
 /// Attribute a recorded wait to slots, bytes, queue order, and wakeup, respectively.
+/// Pass the chronological capacity samples from the same report, including the
+/// capacity state at or immediately before the wait entered the queue.
 pub fn wait_parts(samples: &[CapacitySample], wait: &PreparationWait) -> [Duration; 4] {
     let mut parts = [Duration::ZERO; 4];
     let first = samples
