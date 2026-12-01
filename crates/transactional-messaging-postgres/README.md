@@ -69,7 +69,7 @@ query cannot extend the wait. Due work may be locked or claimed concurrently: bo
 and retain a recovery scan. These hints do not claim, settle, prove delivery or grant tenant access.
 The fresh schema stores message metadata in `envelope` and the payload in `payload bytea`; the explicit retention capability below can retire eligible Published bodies.
 The external migrator grants `next_outbox_wakeup(uuid,text)` to relay/consumer roles; private
-`outbox_candidates(uuid,text,timestamptz,timestamptz,integer)` remains accessible only to the relay function owner.
+`outbox_candidates(uuid,text,timestamptz,timestamptz,integer,boolean)` remains accessible only to the relay function owner.
 
 The fixed relay function owner `rss_tmsg_relay` must be NOLOGIN, NOSUPERUSER and NOBYPASSRLS at installation and startup.
 A consumer transaction denied a required grant reports `PermissionDenied` after confirmed rollback.

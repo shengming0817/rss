@@ -93,7 +93,7 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
  ('functions', NOT EXISTS(SELECT FROM pg_proc p
   WHERE p.pronamespace='rss_transactional_messaging'::regnamespace AND p.proname='append_outbox'
   AND p.oid IS DISTINCT FROM to_regprocedure('rss_transactional_messaging.append_outbox(bytea,jsonb)'))),
- ('functions', EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)')
+ ('functions', EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer,boolean)')
    AND NOT p.prosecdef AND p.proowner=(SELECT oid FROM relay_role)
    AND p.proconfig IS NULL AND p.provolatile='s')),
  ('functions', NOT EXISTS (SELECT 1 FROM (VALUES

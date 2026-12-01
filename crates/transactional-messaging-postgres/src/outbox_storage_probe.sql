@@ -7,10 +7,10 @@ SELECT EXISTS(SELECT FROM pg_proc p
   AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql')
   AND p.proconfig=ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])
  AND NOT EXISTS(SELECT FROM (VALUES
-  ('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)',$2::text,false,'s','sql',NULL::text[]),
+  ('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer,boolean)',$2::text,false,'s','sql',NULL::text[]),
   ('rss_transactional_messaging.reclaim_published_bodies(bigint,bigint,integer,bigint)',$5::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']),
  ('rss_transactional_messaging.next_outbox_wakeup(uuid,text)',$7::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp']),
- ('rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)',$4::text,false,'s','sql',NULL::text[]),
+ ('rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer,boolean)',$4::text,false,'s','sql',NULL::text[]),
  ('rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint)',$3::text,true,'v','plpgsql',ARRAY['search_path=pg_catalog, rss_transactional_messaging, pg_temp'])
  ) f(signature,body,definer,volatility,language,config)
  LEFT JOIN pg_proc p ON p.oid=to_regprocedure(f.signature)

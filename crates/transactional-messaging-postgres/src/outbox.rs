@@ -356,6 +356,7 @@ impl<R> PgOutboxStore<R> {
         self
     }
 
+    #[cfg(feature = "recovery")]
     pub(crate) fn with_original_binding(mut self) -> Self {
         self.original_only = true;
         self

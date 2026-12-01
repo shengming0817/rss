@@ -79,6 +79,10 @@ async fn only_the_original_binding_automatically_selects_sources() -> anyhow::Re
     .await?
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "The ordered fixture must carry the same sources and leases across epoch promotion."
+)]
 async fn scenario(f: &Fixture) -> anyhow::Result<()> {
     let old = execution(tenant(), 1);
     let current = execution(tenant(), 2);

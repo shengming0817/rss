@@ -235,7 +235,7 @@ fn shared_blocks(root: &serde_json::Value) -> anyhow::Result<u64> {
 // A fixed read-only query runs with the same service login and effective relay role as claim.
 // No generic SQL execution or broader table grants are exposed to the consumer fixture.
 pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
-    let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)'::regprocedure").fetch_one(&f.owner).await?;
+    let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer,boolean)'::regprocedure").fetch_one(&f.owner).await?;
     let query = format!(
         "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {}",
         body.replace("p_tenant", "$1::uuid")
@@ -244,6 +244,7 @@ pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
             .replace("p_seq", "0::bigint")
             .replace("p_lane", "0::integer")
             .replace("p_through", "statement_timestamp()")
+            .replace("p_original", "false")
             .replace("p_take", "$3::integer")
     );
     let ddl = format!(
