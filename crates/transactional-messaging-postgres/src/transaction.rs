@@ -645,7 +645,7 @@ impl PgRuntime {
             view.setup_context(lock).await?;
             let value = operation(&mut context, &mut view).await?;
             view.check_commit()?;
-            Ok(value)
+            Ok::<_, PgError>(value)
         })
         .await;
         let result = match result {
@@ -683,13 +683,7 @@ impl PgRuntime {
             .await
             {
                 Ok(()) => {
-                    if matches!(
-                        error,
-                        PgError::Operation {
-                            kind: MessagingErrorKind::OwnershipLost,
-                            ..
-                        }
-                    ) {
+                    if error.kind() == MessagingErrorKind::OwnershipLost {
                         LocalTxAttempt::fenced(error)
                     } else {
                         LocalTxAttempt::rolled_back(error)

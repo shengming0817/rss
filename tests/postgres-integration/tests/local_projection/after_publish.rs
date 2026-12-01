@@ -1,8 +1,13 @@
 use super::*;
 
+pub(super) enum PublicationFailure {
+    StaleEpoch,
+    Infrastructure,
+}
+
 pub(super) struct EffectWithPublication {
     pub(super) dr: bool,
-    pub(super) fail: Arc<tokio::sync::Mutex<Option<PgError>>>,
+    pub(super) fail: Arc<tokio::sync::Mutex<Option<PublicationFailure>>>,
 }
 impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
     async fn apply(
@@ -55,10 +60,17 @@ impl PgConsumerEffect<Vec<u8>> for EffectWithPublication {
             })
         })
         .await?;
-        if let Some(error) = self.fail.lock().await.take() {
-            return Err(error);
+        let failure = self.fail.lock().await.take();
+        match failure {
+            Some(PublicationFailure::StaleEpoch) => {
+                tx.with_tenant_connection(execution(tenant(), 2), |_| Box::pin(async { Ok(()) }))
+                    .await
+            }
+            Some(PublicationFailure::Infrastructure) => {
+                Err(sqlx::Error::Protocol("dependent update failed".into()).into())
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -81,18 +93,12 @@ async fn poll(p: &Projection) -> Result<PgProjectionOutcome, PgError> {
 async fn check_rollbacks(
     f: &Fixture,
     p: &Projection,
-    fail: &tokio::sync::Mutex<Option<PgError>>,
+    fail: &tokio::sync::Mutex<Option<PublicationFailure>>,
     existing: bool,
 ) -> anyhow::Result<()> {
     let first_effect = i64::from(existing);
     let inbox = existing.then(|| String::from("succeeded"));
-    *fail.lock().await = Some(
-        rss_transactional_messaging::error::MessagingError::new(
-            rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost,
-            std::io::Error::other("dependent owner fenced"),
-        )
-        .into(),
-    );
+    *fail.lock().await = Some(PublicationFailure::StaleEpoch);
     assert_eq!(attempt_status(poll(p).await?)?, Status::Fenced);
     assert_eq!(
         f.state(ID).await?,
@@ -103,7 +109,7 @@ async fn check_rollbacks(
     sqlx::query("UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp() WHERE message_id=$1 AND disposition IS NULL")
         .bind(ID).execute(&f.owner).await?;
 
-    *fail.lock().await = Some(sqlx::Error::Protocol("dependent update failed".into()).into());
+    *fail.lock().await = Some(PublicationFailure::Infrastructure);
     assert_eq!(
         attempt_status(poll(p).await?)?,
         Status::InfrastructureTransient

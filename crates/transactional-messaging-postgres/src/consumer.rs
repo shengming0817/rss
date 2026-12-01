@@ -246,6 +246,10 @@ pub(crate) async fn execute_transaction<
                 return Err(PgConsumerEffectFailure::infrastructure(error));
             }
         }
+        if disposition.is_some() {
+            tx.check_commit()
+                .map_err(PgConsumerEffectFailure::infrastructure)?;
+        }
         Ok(disposition)
     })
     .await;
@@ -256,11 +260,6 @@ pub(crate) async fn execute_transaction<
             return TransactionOutcome::commit_unknown();
         }
     };
-    let body = body.and_then(|disposition| {
-        tx.check_commit()
-            .map_err(PgConsumerEffectFailure::infrastructure)?;
-        Ok(disposition)
-    });
     if cutoff.remaining(timer.now()).unwrap_or_default().is_zero() {
         return TransactionOutcome::commit_unknown();
     }
