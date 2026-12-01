@@ -1,7 +1,7 @@
+use crate::scenario::{Endpoint, Timer};
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac as _};
-use crate::scenario::{Endpoint, Timer};
 use rss_request_context::TenantId;
 use rss_transactional_messaging::{outbox::PendingMessage, policy::OperationDeadline};
 use rss_transactional_messaging_webhook::*;
