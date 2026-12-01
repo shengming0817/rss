@@ -459,6 +459,7 @@ MESSAGE_PG = "rss-transactional-messaging-postgres"
 
 
 OUTBOX_SCALE_INPUTS = {
+    "crates/testkit/src/containers/postgres.rs",
     "crates/transactional-messaging-postgres/migrations/install.sql",
     "crates/transactional-messaging-postgres/src/outbox.rs",
     "crates/transactional-messaging-postgres/src/outbox_admission.rs",

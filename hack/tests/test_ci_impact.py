@@ -810,7 +810,11 @@ pub use cases::shared::Original;
         self.assertNotIn("timeseries-clickhouse", postgres)
         _, moved, _ = select(("D", transaction), ("A", webhook), scale=True)
         self.assertEqual(moved, postgres)
-        _, driver, inputs = select(("M", webhook), ("M", "crates/testkit/src/containers/postgres.rs"))
+        pg_image = "crates/testkit/src/containers/postgres.rs"
+        packages, driver, inputs = select(("M", pg_image), scale=True)
+        self.assertIn("postgres-integration", packages)
+        self.assertEqual((driver, inputs), ("all()", ()))
+        _, driver, inputs = select(("M", webhook), ("M", pg_image), scale=True)
         self.assertEqual((driver, inputs), ("all()", ()))
 
     def test_unknown_add_and_delete_are_full(self) -> None:
