@@ -188,7 +188,11 @@ async fn changed_receipt_uses_current_row_and_retries_atomically() -> anyhow::Re
         .context("changed transition")?;
     assert_restore_error(&e, rss_projection::ErrorKind::Rejected, Position::new(2)?)?;
     assert_eq!(exec.checkpoint(&control).await?.position, None);
-    assert!(values(&f, TENANT, "changed-receipt", "inside").await?.is_empty());
+    assert!(
+        values(&f, TENANT, "changed-receipt", "inside")
+            .await?
+            .is_empty()
+    );
     sqlx::query("UPDATE rss_observation.batches SET decision=$1 WHERE log_position=2")
         .bind(saved)
         .execute(&f.admin)

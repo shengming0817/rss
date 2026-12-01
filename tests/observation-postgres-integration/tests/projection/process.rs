@@ -49,6 +49,10 @@ pub async fn crash(f: &Fixture) -> anyhow::Result<()> {
     .await
     .into_result()?;
     assert_eq!(report.applied, 1);
+    assert_eq!(
+        execution.checkpoint(&control).await?.position,
+        Some(rss_projection::Position::new(1)?)
+    );
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.observation_facts WHERE tenant_id=$1::uuid",
     )
@@ -83,6 +87,7 @@ async fn kill_staged_worker(f: &Fixture) -> anyhow::Result<()> {
     let params = f.server.params();
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
         .args([
+            "--ignored",
             "--exact",
             "process::worker_child",
             "--nocapture",
@@ -106,8 +111,7 @@ async fn kill_staged_worker(f: &Fixture) -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    child.kill().await?;
-    child.wait().await?;
+    tokio::time::timeout(Duration::from_secs(5), child.kill()).await??;
     ready??;
     Ok(())
 }
@@ -133,10 +137,9 @@ impl PgEffect for CrashEffect {
     }
 }
 #[tokio::test]
+#[ignore = "spawned and killed by durable_handoff after staging the effect"]
 async fn worker_child() -> anyhow::Result<()> {
-    let Ok(marker) = std::env::var("OBS_HANDOFF_MARKER") else {
-        return Ok(());
-    }; // reason: only the parent crash scenario starts the child workload.
+    let marker = std::env::var("OBS_HANDOFF_MARKER")?;
     let options = PgConnectOptions::new()
         .host(&std::env::var("OBS_HANDOFF_HOST")?)
         .port(std::env::var("OBS_HANDOFF_PORT")?.parse()?)
