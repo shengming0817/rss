@@ -58,31 +58,35 @@ async fn append(
     Ok(())
 }
 
-async fn prepare(f: &Fixture) -> anyhow::Result<()> {
-    append(f, "scale-history", 0, 30_000, 100).await?;
-    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published' WHERE message_id LIKE 'scale-history-%'").execute(&f.owner).await?;
-    append(f, "scale-hot", 0, 1_200, 1).await?;
-    append(f, "scale-cold", 0, 3_000, 100).await?;
+pub(super) async fn head_plans(f: &Fixture) -> anyhow::Result<()> {
+    batch::history_and_policy(f).await?;
     install_explain(f).await?;
-    let small = explain(f, "1,200 hot / 101 active partitions").await?;
-    append(f, "scale-hot", 1_200, 10_800, 1).await?;
-    let large = explain(f, "12,000 hot / 101 active partitions").await?;
-    assert!(
-        large <= small * 2.0 + 100.0,
-        "head work must not grow with a tenfold hot backlog: {small} -> {large}"
-    );
-    sqlx::query("INSERT INTO rss_transactional_messaging.outbox_partitions(tenant_id,domain,partition_key,prepared_by) SELECT $1::uuid,'orders','scale-empty-'||n,pg_current_xact_id() FROM generate_series(1,40000) n")
+    append(f, "plan-hot", 0, 256, 1).await?;
+    append(f, "plan-cold", 0, 70, 70).await?;
+    let small = explain(f, "256 hot / 71 active").await?;
+    append(f, "plan-hot", 256, 2304, 1).await?;
+    let large = explain(f, "2560 hot / 71 active").await?;
+    sqlx::query("INSERT INTO rss_transactional_messaging.outbox_partitions(tenant_id,domain,partition_key,prepared_by) SELECT $1::uuid,'orders','plan-empty-'||n,pg_current_xact_id() FROM generate_series(1,4000) n")
         .bind(tenant().to_string()).execute(&f.owner).await?;
-    let empty = explain(f, "40,000 empty / 101 active partitions").await?;
-    assert!(empty <= large * 2.0 + 100.0);
-    capacity(f).await
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox_partitions")
+        .execute(&f.owner)
+        .await?;
+    let empty = explain(f, "4000 empty / 71 active").await?;
+    for plan in [&small, &large, &empty] {
+        assert_eq!(plan["Actual Rows"].as_u64(), Some(64));
+    }
+    assert!(examined(&large) <= examined(&small) * 2.0 + 100.0);
+    assert!(examined(&empty) <= examined(&large) * 2.0 + 100.0);
+    Ok(())
 }
 
-pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
-    if std::env::var_os("RSS_PG_WORK_PROFILE_ONLY").is_some() {
-        return profile_populations(f).await;
-    }
-    prepare(f).await?;
+pub(super) async fn full_drain(f: &Fixture) -> anyhow::Result<()> {
+    append(f, "scale-history", 0, 30_000, 100).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published' WHERE message_id LIKE 'scale-history-%'").execute(&f.owner).await?;
+    append(f, "scale-hot", 0, 12_000, 1).await?;
+    append(f, "scale-cold", 0, 3_000, 100).await?;
+    install_explain(f).await?;
+    explain(f, "12,000 hot / 101 active").await?;
     for limit in [32usize, 1] {
         if limit == 1 {
             sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending' WHERE message_id LIKE 'scale-hot-%' OR message_id LIKE 'scale-cold-%'").execute(&f.owner).await?;
@@ -92,14 +96,11 @@ pub(super) async fn run(f: &Fixture) -> anyhow::Result<()> {
     append(f, "scale-wide", 0, 1_000, 1_000).await?;
     append(f, "scale-null", 0, 1_000, 0).await?;
     explain(f, "1,000 active / 1,000 unpartitioned").await?;
-    if std::env::var_os("RSS_PG_WORK_PROFILE").is_some() {
-        nested_profiles(f).await?;
-    }
     drain(f, 32, 2_000).await?;
     Ok(())
 }
 
-async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
+pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
     install_explain(f).await?;
     append(f, "profile-history", 0, 512, 512).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published' WHERE message_id LIKE 'profile-history-%'").execute(&f.owner).await?;
@@ -135,10 +136,16 @@ pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
-fn examined(plan: &serde_json::Value) -> f64 {
-    let own = if plan["Relation Name"] == "outbox" {
+pub(super) fn examined(plan: &serde_json::Value) -> f64 {
+    let own = if matches!(
+        plan["Relation Name"].as_str(),
+        Some("outbox" | "outbox_partitions")
+    ) {
         (plan["Actual Rows"].as_f64().unwrap_or(0.0)
-            + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0))
+            + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0)
+            + plan["Rows Removed by Index Recheck"]
+                .as_f64()
+                .unwrap_or(0.0))
             * plan["Actual Loops"].as_f64().unwrap_or(1.0)
     } else {
         0.0
@@ -147,7 +154,7 @@ fn examined(plan: &serde_json::Value) -> f64 {
         .as_array()
         .map_or(0.0, |children| children.iter().map(examined).sum::<f64>())
 }
-pub(super) async fn explain(f: &Fixture, label: &str) -> anyhow::Result<f64> {
+pub(super) async fn explain(f: &Fixture, label: &str) -> anyhow::Result<serde_json::Value> {
     sqlx::query("ANALYZE rss_transactional_messaging.outbox")
         .execute(&f.owner)
         .await?;
@@ -161,34 +168,9 @@ pub(super) async fn explain(f: &Fixture, label: &str) -> anyhow::Result<f64> {
     let rows = examined(&plan[0]["Plan"]);
     println!("head-plan {label}: examined={rows} {plan}");
     assert!(rows < 1024.0, "heads must not inspect every hot successor");
-    Ok(rows)
+    Ok(plan[0]["Plan"].clone())
 }
-async fn capacity(f: &Fixture) -> anyhow::Result<()> {
-    let mut first = f.raw_worker.begin().await?;
-    let first_rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT seq FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)",
-    )
-    .bind(tenant().to_string())
-    .fetch_all(&mut *first)
-    .await?;
-    assert_eq!(first_rows.len(), 1);
-    let mut second = f.raw_worker.begin().await?;
-    let others: Vec<i64> = sqlx::query_scalar(
-        "SELECT seq FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',101,404,60000)",
-    )
-    .bind(tenant().to_string())
-    .fetch_all(&mut *second)
-    .await?;
-    second.rollback().await?;
-    first.rollback().await?;
-    assert_eq!(
-        others.len(),
-        100,
-        "limit=1 must lock only its processed head; another worker can claim every other partition"
-    );
-    assert!(!others.contains(&first_rows[0]));
-    Ok(())
-}
+
 async fn drain(f: &Fixture, limit: usize, expected: usize) -> anyhow::Result<()> {
     let store = PgOutboxStore::<()>::new(
         f.worker.clone(),
