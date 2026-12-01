@@ -1,4 +1,3 @@
-use super::fixture::rss_command;
 use anyhow::Context;
 use rss_observation_postgres::read_profile::ReadWork;
 use sqlx::{PgPool, Postgres, pool::PoolConnection};
@@ -32,11 +31,9 @@ impl Memory {
         }
         let stats = ALLOCATOR.stats();
         let heap = i64::try_from(stats.bytes_allocated)? - i64::try_from(stats.bytes_deallocated)?;
-        Ok(
-            testkit::rss_probe::sample_rss_kib(rss_command(), stop.cancelled())
-                .await?
-                .map(|rss| Self { heap, rss }),
-        )
+        Ok(testkit::rss_probe::sample_rss_kib(stop.cancelled())
+            .await?
+            .map(|rss| Self { heap, rss }))
     }
 
     fn max(self, other: Self) -> Self {

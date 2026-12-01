@@ -27,7 +27,7 @@ fn cases() -> anyhow::Result<&'static [(&'static str, &'static str)]> {
     Ok(std::slice::from_ref(case))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_page_cost() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     for &(shape, tenant) in cases()? {
@@ -36,7 +36,7 @@ async fn local_page_cost() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_page_cost() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     for &(shape, tenant) in cases()? {
@@ -234,40 +234,49 @@ async fn profiled<F: Future>(
     }
     let (sender, boundary) = std::sync::mpsc::channel();
     let profile = Arc::new(ReadProfile::with_page_end(move || {
-        let _ = sender.send(rss_kib());
+        // Keep the page alive until its boundary sample has completed.
+        let sample =
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rss_kib()));
+        let _ = sender.send(sample);
     }));
-    let initial = rss_kib()?;
+    let initial = rss_kib().await?;
     let sampler = profile.clone();
     let stop = CancellationToken::new();
     let signal = stop.clone().drop_guard();
-    let thread = std::thread::spawn(move || sample_peaks(initial, &sampler, &stop));
+    let task = tokio::spawn(sample_peaks(initial, sampler, stop));
     let result = profile.run(work).await;
     drop(signal);
-    let mut peaks = thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("RSS sampler failed"))??;
+    let mut peaks = task.await??;
     for bytes in boundary.try_iter() {
         peaks[0] = peaks[0].max(bytes?);
     }
-    peaks[1] = peaks[1].max(rss_kib()?);
+    peaks[1] = peaks[1].max(rss_kib().await?);
     println!("observation_rss shape={shape} initial_kib={initial} phase_peak_kib={peaks:?}");
     Ok((result, profile))
 }
 
-fn sample_peaks(
+async fn rss_kib() -> anyhow::Result<u64> {
+    testkit::rss_probe::sample_rss_kib(std::future::pending())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("uninterruptible RSS sample was cancelled"))
+}
+
+async fn sample_peaks(
     initial: u64,
-    profile: &ReadProfile,
-    stop: &CancellationToken,
+    profile: Arc<ReadProfile>,
+    stop: CancellationToken,
 ) -> anyhow::Result<[u64; 2]> {
     let mut peaks = [initial; 2];
     while !stop.is_cancelled() {
         let phase = profile.transition();
-        let bytes = rss_kib()?;
+        let Some(bytes) = testkit::rss_probe::sample_rss_kib(stop.cancelled()).await? else {
+            break;
+        };
         if profile.transition() == phase {
             let index = usize::from(phase.is_multiple_of(2));
             peaks[index] = peaks[index].max(bytes);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     Ok(peaks)
 }

@@ -9,12 +9,10 @@ use tokio::{
 const RSS_PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const RSS_OUTPUT_LIMIT: usize = 64;
 
-/// Run the fixture's RSS command and return its KiB reading, or None on cancellation.
-pub async fn sample_rss_kib(
-    command: std::process::Command,
-    cancelled: impl Future<Output = ()>,
-) -> anyhow::Result<Option<u64>> {
-    let mut child = Command::from(command)
+/// Read this process's resident memory in KiB, or return None on cancellation.
+pub async fn sample_rss_kib(cancelled: impl Future<Output = ()>) -> anyhow::Result<Option<u64>> {
+    let mut child = Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
