@@ -89,7 +89,7 @@ class PipelineTests(unittest.TestCase):
         output = subprocess.run(['cargo', 'test', '--no-run', '--message-format=json'], cwd=self.root,
                                 env=os.environ | {'CARGO_TARGET_DIR': str(self.root / 'target')},
                                 check=True, capture_output=True, text=True, timeout=60).stdout
-        with patch.object(pipeline, 'ROOT', self.root):
+        with patch.object(pipeline, 'ROOT', self.root.resolve()):
             self.assertEqual(pipeline.pg_fixture_filter(['tests/postgres-integration/tests/dr.rs'], output),
                              'not (package(=postgres-integration) and (binary(=unrelated)))')
             self.assertEqual(pipeline.pg_fixture_filter(['tests/missing.rs'], output), 'all()')
