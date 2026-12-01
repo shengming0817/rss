@@ -309,7 +309,11 @@ def dependency_tables(dependencies, allowed):
         dependency = dict(dependency)
         if name in allowed:
             dependency.pop("path", None)
-            dependency["version"] = "=" + dependency["version"].lstrip("=")
+            manifest = tomllib.loads((allowed[name] / "Cargo.toml").read_text())
+            version = manifest["package"]["version"]
+            if version == {"workspace": True}:
+                version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+            dependency["version"] = "=" + version
         lines.append(f'{json.dumps(name)} = {inline_table(dependency)}')
     lines.append('[patch.crates-io]')
     lines += [f'{json.dumps(name)} = {{ path = {json.dumps(str(path))} }}' for name, path in sorted(allowed.items())]

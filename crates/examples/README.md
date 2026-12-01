@@ -193,8 +193,11 @@ revision, package versions, archive digests and actual results.
 
 ## Webhook
 
-已有 fixture 时，运行 `cargo run --locked -p webhook-integration --bin webhook < input.json`。
-该场景通过 PG Outbox 和 relay 发送签名 HTTPS 请求，凭据通过有界 stdin 传入。
+已有 fixture 时，按 [Database::input](../../tests/webhook-integration/tests/postgres.rs) 的格式准备 `input.json`。
+`pg_ca` 是 PostgreSQL CA 的 PEM 字符串，`endpoint.ca` 是 HTTPS CA 的 DER 字节数组，
+`endpoint.secret` 是签名密钥的原始字节数组。运行
+`cargo run --locked -p webhook-integration --bin webhook < input.json`，
+通过 PG Outbox 和 relay 发送签名 HTTPS 请求，凭据只通过有界 stdin 传入。
 从仓库根目录运行 `python3 hack/webhook-package-proof.py --source` 可自动准备 PG 和 HTTPS fixture，
 核验签名、原始正文和 PG 发布终态。固定候选使用同一命令入口和场景源码，
 将参数替换为 `--artifacts <bundle> --revision <SHA>`。
