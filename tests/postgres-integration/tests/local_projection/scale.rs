@@ -113,23 +113,9 @@ pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
         append(f, "scale-wide", start, count, start + count).await?;
         append(f, "scale-null", start, count, 0).await?;
         println!("claim-profile population={}", 2 * (start + count));
-        for scenario in ["wide", "leases-dr"] {
-            if scenario == "leases-dr" {
-                seed_profile_leases(f).await?;
-            }
-            for scan in [64_i32, 128] {
-                for limit in [1, 32] {
-                    measure_claim(f, scenario, scan, limit).await?;
-                    let blocks = explain_claim(f, scenario, scan, limit).await?;
-                    if let Some(small) = baseline.insert((scenario, scan, limit), blocks) {
-                        assert!(
-                            blocks <= small * 3 + 128,
-                            "claim shared blocks grew with due heads: {scenario} scan={scan} limit={limit} {small} -> {blocks}"
-                        );
-                    }
-                }
-            }
-        }
+        profile_limits(f, "wide", &mut baseline).await?;
+        seed_profile_leases(f).await?;
+        profile_limits(f, "leases-dr", &mut baseline).await?;
         sqlx::query("DELETE FROM rss_transactional_messaging.dr_members WHERE operation_id='00000000-0000-0000-0000-000000003281'").execute(&f.owner).await?;
         sqlx::query("DELETE FROM rss_transactional_messaging.dr_plans WHERE operation_id='00000000-0000-0000-0000-000000003281'").execute(&f.owner).await?;
         sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='pending',lease_token=NULL,lease_until=NULL,claim_epoch=1,retry_after=clock_timestamp() WHERE message_id LIKE 'scale-null-%' AND status='publishing'").execute(&f.owner).await?;
@@ -137,69 +123,102 @@ pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One due head among future retries. Top-level function buffers include the SQL
-/// executed inside the SECURITY DEFINER functions, including both wakeup probes.
-pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
-    const CLAIM: &str = "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
-    const WAKE: &str = "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
-    install_explain(f).await?;
-    let mut baseline = [0; 2];
-    for (start, population) in [(0, 100), (100, 10_000)] {
-        append(f, "sparse", start, population - start, population).await?;
-        sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp()+interval '1 day' WHERE message_id<>'sparse-0' AND retry_after<=statement_timestamp()")
-            .execute(&f.owner).await?;
-        let plan = explain(f, &format!("1 due / {population} active")).await?;
-        assert_eq!(plan["Actual Rows"].as_u64(), Some(1));
-
-        let mut tx = f.raw_worker.begin().await?;
-        let (due, next): (bool, Option<i64>) = sqlx::query_as(WAKE)
-            .bind(tenant().to_string())
-            .fetch_one(&mut *tx)
-            .await?;
-        assert!(due && next.is_some_and(|us| us > 0));
-        let claimed: Vec<String> = sqlx::query_scalar(CLAIM)
-            .bind(tenant().to_string())
-            .fetch_all(&mut *tx)
-            .await?;
-        assert_eq!(claimed, ["sparse-0"]);
-        tx.rollback().await?;
-
-        for (index, (name, sql)) in [("claim", CLAIM), ("wakeup", WAKE)].into_iter().enumerate() {
-            let mut blocks = Vec::new();
-            for attempt in 0..4 {
-                let mut tx = f.raw_worker.begin().await?;
-                let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"
-                )))
-                .bind(tenant().to_string())
-                .fetch_one(&mut *tx)
-                .await?;
-                tx.rollback().await?;
-                let root = &plan[0]["Plan"];
-                let visited = shared_blocks(root)?;
-                assert_eq!(root["Actual Rows"].as_u64(), Some(1));
-                if attempt > 0 {
-                    println!(
-                        "sparse-due operation={name} population={population} shared_blocks={visited} elapsed_ms={}",
-                        plan[0]["Execution Time"]
-                    );
-                    blocks.push(visited);
-                }
-            }
-            blocks.sort_unstable();
-            if start == 0 {
-                baseline[index] = blocks[1];
-            } else {
+async fn profile_limits(
+    f: &Fixture,
+    scenario: &'static str,
+    baseline: &mut std::collections::HashMap<(&'static str, i32, i32), u64>,
+) -> anyhow::Result<()> {
+    for scan in [64_i32, 128] {
+        for limit in [1, 32] {
+            measure_claim(f, scenario, scan, limit).await?;
+            let blocks = explain_claim(f, scenario, scan, limit).await?;
+            if let Some(small) = baseline.insert((scenario, scan, limit), blocks) {
                 assert!(
-                    blocks[1] <= baseline[index] * 8 + 128,
-                    "{name} work grew with future heads: {} -> {}",
-                    baseline[index],
-                    blocks[1]
+                    blocks <= small * 3 + 128,
+                    "claim shared blocks grew with due heads: {scenario} scan={scan} limit={limit} {small} -> {blocks}"
                 );
             }
         }
     }
     Ok(())
+}
+
+/// One due head among future retries. Top-level function buffers include the SQL
+/// executed inside the SECURITY DEFINER functions, including both wakeup probes.
+pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
+    install_explain(f).await?;
+    let small = sparse_population(f, 0, 100).await?;
+    let large = sparse_population(f, 100, 10_000).await?;
+    for ((name, before), after) in ["claim", "wakeup"].into_iter().zip(small).zip(large) {
+        assert!(
+            after <= before * 8 + 128,
+            "{name} work grew with future heads: {before} -> {after}"
+        );
+    }
+    Ok(())
+}
+
+async fn sparse_population(
+    f: &Fixture,
+    start: usize,
+    population: usize,
+) -> anyhow::Result<[u64; 2]> {
+    const CLAIM: &str = "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
+    const WAKE: &str = "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
+    append(f, "sparse", start, population - start, population).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp()+interval '1 day' WHERE message_id<>'sparse-0' AND retry_after<=statement_timestamp()")
+        .execute(&f.owner).await?;
+    let plan = explain(f, &format!("1 due / {population} active")).await?;
+    assert_eq!(plan["Actual Rows"].as_u64(), Some(1));
+
+    let mut tx = f.raw_worker.begin().await?;
+    let (due, next): (bool, Option<i64>) = sqlx::query_as(WAKE)
+        .bind(tenant().to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(due && next.is_some_and(|us| us > 0));
+    let claimed: Vec<String> = sqlx::query_scalar(CLAIM)
+        .bind(tenant().to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(claimed, ["sparse-0"]);
+    tx.rollback().await?;
+
+    Ok([
+        sparse_work(f, "claim", CLAIM, population).await?,
+        sparse_work(f, "wakeup", WAKE, population).await?,
+    ])
+}
+
+async fn sparse_work(
+    f: &Fixture,
+    name: &str,
+    sql: &'static str,
+    population: usize,
+) -> anyhow::Result<u64> {
+    let mut blocks = Vec::new();
+    for attempt in 0..4 {
+        let mut tx = f.raw_worker.begin().await?;
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"
+        )))
+        .bind(tenant().to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        let root = &plan[0]["Plan"];
+        let visited = shared_blocks(root)?;
+        assert_eq!(root["Actual Rows"].as_u64(), Some(1));
+        if attempt > 0 {
+            println!(
+                "sparse-due operation={name} population={population} shared_blocks={visited} elapsed_ms={}",
+                plan[0]["Execution Time"]
+            );
+            blocks.push(visited);
+        }
+    }
+    blocks.sort_unstable();
+    Ok(blocks[1])
 }
 
 fn shared_blocks(root: &serde_json::Value) -> anyhow::Result<u64> {
