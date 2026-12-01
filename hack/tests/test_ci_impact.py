@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box contract for the package-only CI impact selector."""
+"""Contract for affected packages and provider test selection."""
 
 from __future__ import annotations
 
@@ -207,7 +207,7 @@ members = [
         if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
             raise AssertionError(f"selector stdout is not one JSON line: {raw!r}")
         decision = json.loads(raw)
-        if list(decision) != ["full", "packages", "reasons"]:
+        if set(decision) != {"full", "packages", "reasons", "filter"}:
             raise AssertionError(f"unexpected schema/order: {decision!r}")
         if type(decision["full"]) is not bool:
             raise AssertionError(f"full is not bool: {decision!r}")
@@ -220,7 +220,7 @@ members = [
             if values != sorted(set(values)):
                 raise AssertionError(f"{key} is not sorted and unique: {decision!r}")
         if decision["full"]:
-            if decision["packages"] or not decision["reasons"]:
+            if decision["packages"] or not decision["reasons"] or decision["filter"] != "all()":
                 raise AssertionError(f"invalid full decision: {decision!r}")
         return raw, decision
 
@@ -777,16 +777,42 @@ pub use cases::shared::Original;
         _, decision = self.repo.select(head=head)
         self.assert_decision(decision, full=True, packages=[], reason="unknown-fixture-owner")
 
-    def test_actual_archive_shared_input_selects_only_its_consumers(self):
+    def test_actual_provider_inputs_select_their_consumers(self):
         archive = RSS_ROOT / "tests/archive-integration/tests/archive.rs"
         include = re.search(r'#\[path = "([^"]+)"\]\s*mod support;', archive.read_text())
         path = (archive.parent / include.group(1)).resolve().relative_to(RSS_ROOT).as_posix()
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(impact)
-        roots, _, macro_sources = impact.workspace_graph(RSS_ROOT, impact.metadata(RSS_ROOT))
-        self.assertEqual(impact.fixture_owners(RSS_ROOT, "HEAD", path, roots, macro_sources),
-                         {"archive-integration", "postgres-integration"})
+        def select(*changes):
+            with patch.object(impact, "changed_paths", return_value=changes):
+                full, packages, _, expression = impact.select(RSS_ROOT, "HEAD", "HEAD")
+            self.assertFalse(full)
+            return packages, expression
+
+        packages, expression = select(("M", path))
+        self.assertEqual(packages, {"archive-integration", "postgres-integration"})
+        self.assertEqual(expression, "not package(/-integration$/) or package(=archive-integration) or "
+                         "(package(=postgres-integration) and (binary(=dr) or binary(=local_projection) or binary(=recovery)))")
+
+        webhook = "crates/transactional-messaging-webhook/src/signature.rs"
+        transaction = "crates/transactional-messaging-postgres/src/transaction.rs"
+        schema = "crates/transactional-messaging-postgres/migrations/install.sql"
+        packages, webhook_only = select(("M", webhook))
+        self.assertIn("postgres-integration", packages)
+        self.assertEqual(webhook_only, "not package(/-integration$/) or package(=webhook-integration)")
+        _, postgres = select(("M", transaction), ("M", schema))
+        for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "ledger-postgres", "identity-postgres"):
+            self.assertIn(f"package(={provider}-integration)", postgres)
+        self.assertNotIn("timeseries-clickhouse", postgres)
+        self.assertIn("observation_projection", postgres)
+        self.assertIn("not test(/^(https|pool)::/)", postgres)
+        _, moved = select(("D", webhook), ("A", transaction))
+        self.assertIn("package(=kafka-integration)", moved)
+        self.assertIn("package(=webhook-integration)", moved)
+        self.assertNotIn("not test(/^(https|pool)::/)", moved)
+        _, driver = select(("M", webhook), ("M", "crates/testkit/src/containers/postgres.rs"))
+        self.assertEqual(driver, "all()")
 
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")
