@@ -61,6 +61,12 @@ impl PgStorageContractFailure {
 /// Safely redacted PostgreSQL failures. Transaction outcome is carried separately.
 #[derive(Debug, thiserror::Error)]
 pub enum PgError {
+    /// A handler yielded after its non-blocking application resource acquisition found contention.
+    #[error("application resource busy")]
+    ResourceBusy,
+    /// The application found inconsistent durable effect evidence and requires investigation.
+    #[error("inconsistent application effect")]
+    EffectInvariant,
     /// An Outbox operation failed; retains canonical transaction certainty and original evidence.
     #[error(transparent)]
     Outbox(Box<crate::PgOutboxFailure>),
@@ -142,6 +148,8 @@ impl PgError {
     #[must_use]
     pub const fn kind(&self) -> MessagingErrorKind {
         match self {
+            Self::ResourceBusy => MessagingErrorKind::Transient,
+            Self::EffectInvariant => MessagingErrorKind::Invariant,
             Self::Operation { kind, .. } => *kind,
             Self::Outbox(failure) => failure.attempt().error().kind(),
             Self::OutboxIntegrity

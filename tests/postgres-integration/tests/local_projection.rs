@@ -1384,6 +1384,11 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     .fetch_one(&f.owner)
     .await?;
     assert_eq!(state, "blocked");
+    let isolated_goal = rss_transactional_messaging::outbox::OutboxMessage::new(
+        execution(tenant(), 1),
+        &PendingMessage::new(message("dr-rejected", "orders")?),
+    );
+    assert!(!p.source_isolated(&isolated_goal, deadline()).await?);
     // A new attempt sees the historical Inbox rejection but loses its settlement ACK.
     // The next scan expires that member without performing local settlement.
     sqlx::query("UPDATE rss_transactional_messaging.dr_members SET status='pending',block_reason=NULL WHERE message_id='dr-rejected'").execute(&f.owner).await?;
@@ -1430,6 +1435,7 @@ async fn dr_recovery(f: &Fixture) -> anyhow::Result<()> {
     )?;
     assert!(matches!(item, PgProjectionOutcome::SourceCorrupt));
     let reason: String = sqlx::query_scalar("SELECT block_reason FROM rss_transactional_messaging.dr_members WHERE message_id='dr-rejected' AND status='blocked'").fetch_one(&f.owner).await?;
+    assert!(p.source_isolated(&isolated_goal, deadline()).await?);
     assert_eq!(reason, "source_corrupt");
     assert_eq!(f.state("dr-rejected").await?.3, "published");
     assert!(p.resolve(&pending, deadline()).await?.is_none());

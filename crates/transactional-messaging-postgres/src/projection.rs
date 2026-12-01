@@ -487,6 +487,31 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         self.outbox.resolve_settlement(recovery, deadline).await
     }
 
+    /// Confirm the exact source was isolated independently of a consumer transaction, possibly
+    /// by a later host. The binding selects its DR member. This does not settle the original
+    /// attempt or authorize any further effect.
+    pub async fn source_isolated(
+        &self,
+        message: &rss_transactional_messaging::outbox::OutboxMessage,
+        deadline: OperationDeadline,
+    ) -> Result<bool, PgError> {
+        crate::transaction::settled(
+            self.runtime
+                .local_tx_with_context(
+                    message.binding,
+                    deadline,
+                    (self.outbox.writer(), message),
+                    |(writer, message), tx| {
+                        Box::pin(async move {
+                            Ok(writer.source_disposition(tx, message).await?
+                    == Some(rss_transactional_messaging::outbox::OutboxDisposition::DeadLetter))
+                        })
+                    },
+                )
+                .await,
+        )
+    }
+
     /// Read a delivery goal after an uncertain claim or Retry settlement.
     /// Both the exact source and this projection's terminal Inbox must match in one SQL
     /// snapshot. Ordinary relay publication is insufficient. This grants no retry authority

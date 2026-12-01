@@ -21,6 +21,9 @@ pub enum PgConsumerEffectFailure {
     /// Infrastructure failure is not a local handler retry.
     #[error("consumer infrastructure failure")]
     Infrastructure(#[source] RedactedSource),
+    /// An internal invariant failed. This requires rollback and grants no Reject authority.
+    #[error("consumer invariant failure")]
+    Invariant(#[source] RedactedSource),
     /// The database denied an operation under the deployment grants.
     #[error("consumer database permission denied")]
     PermissionDenied(#[source] RedactedSource),
@@ -32,15 +35,19 @@ impl PgConsumerEffectFailure {
     }
     /// Preserve an infrastructure diagnostic without exposing its display text.
     pub fn infrastructure<E: std::error::Error + Send + Sync + 'static>(source: E) -> Self {
-        if infrastructure_class(&source) == FailureClass::PermissionDenied {
-            Self::PermissionDenied(RedactedSource::new(source))
-        } else {
-            Self::Infrastructure(RedactedSource::new(source))
+        let class = infrastructure_class(&source);
+        let source = RedactedSource::new(source);
+        match class {
+            FailureClass::Transient => Self::HandlerTransient(source),
+            FailureClass::Permanent => Self::Invariant(source),
+            FailureClass::PermissionDenied => Self::PermissionDenied(source),
+            FailureClass::Infrastructure => Self::Infrastructure(source),
         }
     }
     fn class(&self) -> FailureClass {
         match self {
             Self::HandlerTransient(_) => FailureClass::Transient,
+            Self::Invariant(_) => FailureClass::Permanent,
             Self::Infrastructure(_) => FailureClass::Infrastructure,
             Self::PermissionDenied(_) => FailureClass::PermissionDenied,
         }
@@ -49,6 +56,11 @@ impl PgConsumerEffectFailure {
 
 // Classify known provider errors while their type and SQLSTATE are still available.
 pub(crate) fn infrastructure_class(source: &(dyn std::error::Error + 'static)) -> FailureClass {
+    match source.downcast_ref::<PgError>() {
+        Some(PgError::ResourceBusy) => return FailureClass::Transient,
+        Some(PgError::EffectInvariant) => return FailureClass::Permanent,
+        _ => {}
+    }
     if matches!(
         source.downcast_ref::<crate::PgError>(),
         Some(crate::PgError::PermissionDenied(_))
