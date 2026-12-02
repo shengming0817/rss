@@ -142,7 +142,7 @@ async fn borrowed_resolution_rejects_foreign_tenants_and_fixed_snapshots() -> an
                     .connect_options()
                     .as_ref()
                     .clone()
-                    .options([("default_transaction_isolation", "repeatable\\ read")]),
+                    .options([("default_transaction_isolation", "serializable")]),
             )
             .await?;
         let timer = Budget::default();
