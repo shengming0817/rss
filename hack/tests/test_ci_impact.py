@@ -789,7 +789,8 @@ pub use cases::shared::Original;
             "crates/device-command-postgres/src/lib.rs": {"device-command-postgres"},
             "crates/projection-postgres/src/lib.rs": {"observation-postgres", "projection-postgres"},
             "crates/transactional-messaging-postgres/migrations/install.sql": {
-                "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
+                "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres",
+                "audit-postgres", "ledger-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
             "tests/webhook-integration/tests/postgres.rs": {"webhook"},
@@ -802,6 +803,18 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
+        messaging_schema = "crates/transactional-messaging-postgres/migrations/install.sql"
+        audit_ledger_profiles = {
+            (groups[key]["id"], tuple(groups[key]["features"]))
+            for key, triggers in events.items()
+            if groups[key]["owner_package"] in {"rss-audit-postgres", "rss-ledger-postgres"}
+            and any(event["changed_input"] == messaging_schema for event in triggers)
+        }
+        self.assertEqual(audit_ledger_profiles, {
+            ("audit.messaging", ("messaging",)),
+            ("audit.messaging", ("ledger", "messaging")),
+            ("ledger.messaging", ("messaging",)),
+        })
         for source, expected in [('tests/webhook-integration/tests/postgres.rs', {'webhook.postgres','webhook.examples'}),
                                  ('tests/identity-oidc-integration/tests/cases/jwks_rotation.rs', {'oidc.cache','oidc.jwks_rotation'})]:
             self.assertEqual({groups[k]['id'] for k, rows in events.items() if any(e['changed_input'] == source for e in rows)}, expected)
