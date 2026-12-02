@@ -143,14 +143,17 @@ async fn refused_receipt_rolls_back_every_replay_write() -> Result<()> {
         .execute(&f.admin)
         .await?;
         let failure = store.mutate(binding(1)?, &r, deadline()?).await;
-        assert!(failure.fold(
-            |_| false,
-            |_| false,
-            |_| true,
-            |_| false,
-            |_| false,
-            |_| false
-        ));
+        assert!(
+            failure.as_ref().fold(
+                |_| false,
+                |_| false,
+                |_| true,
+                |_| false,
+                |_| false,
+                |_| false
+            ),
+            "expected RolledBack after receipt rejection, got {failure:?}"
+        );
         assert_eq!(facts(f, &r).await?, (0, 0, 1));
         sqlx::raw_sql(
             "ALTER TABLE rss_transactional_messaging.recovery_operations
@@ -193,7 +196,8 @@ async fn interrupted_commit_preserves_unknown_and_allows_exact_readback() -> Res
         let bound = binding(1)?;
         let (result, stopped) = tokio::join!(store.mutate(bound, &r, deadline()?), interrupt);
         stopped?;
-        assert!(result.fold(|_| false, |_| false, |_| false, |_| false, |_| true, |_| false));
+        assert!(result.as_ref().fold(|_| false, |_| false, |_| false, |_| false, |_| true, |_| false),
+            "expected CommitUnknown after interrupting COMMIT, got {result:?}");
         blocker.rollback().await?;
         store.close().await;
         let reopened = operator(f).await?;
