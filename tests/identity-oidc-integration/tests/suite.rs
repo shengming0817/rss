@@ -20,6 +20,7 @@ test_inputs = ["tests/cases/jwks_rotation.rs"]
 [[risk_group]]
 id = "oidc.private_provider"
 owner_package = "rss-identity-oidc"
+owns_containers = true
 namespace = "cases::private_provider"
 test_inputs = ["tests/cases/private_provider.rs"]
 */

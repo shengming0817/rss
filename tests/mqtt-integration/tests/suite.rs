@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "mqtt.broker"
 owner_package = "rss-mqtt"
+owns_containers = true
 namespace = "broker"
 test_inputs = ["tests/scenarios/broker.rs"]
 brokers = ["mqtt"]
@@ -15,6 +16,7 @@ test_inputs = ["tests/scenarios/protocol.rs"]
 [[risk_group]]
 id = "mqtt.outbox"
 owner_package = "rss-mqtt"
+owns_containers = true
 namespace = "outbox"
 test_inputs = ["tests/scenarios/outbox.rs", "tests/scenarios/transactional.rs", "tests/scenarios/transactional_worker.rs"]
 brokers = ["mqtt"]
@@ -28,8 +30,22 @@ test_inputs = ["tests/scenarios/logging.rs"]
 [[risk_group]]
 id = "mqtt.examples"
 owner_package = "rss-mqtt"
+owns_containers = true
 namespace = "examples"
 test_inputs = ["tests/examples/"]
+
+[[risk_group]]
+id = "mqtt.restart"
+owner_package = "rss-mqtt"
+namespace = "restart"
+test_inputs = ["tests/scenarios/restart.rs"]
+owns_containers = true
+
+[[risk_group]]
+id = "mqtt.outbox-wire"
+owner_package = "rss-mqtt"
+namespace = "outbox_wire"
+test_inputs = ["tests/scenarios/outbox_wire.rs"]
 */
 #[path = "scenarios/protocol.rs"]
 mod protocol;
@@ -37,6 +53,10 @@ mod support;
 
 #[path = "scenarios/broker.rs"]
 mod broker;
+#[path = "scenarios/restart.rs"]
+mod restart;
+#[path = "scenarios/outbox_wire.rs"]
+mod outbox_wire;
 #[path = "scenarios/outbox.rs"]
 mod outbox;
 

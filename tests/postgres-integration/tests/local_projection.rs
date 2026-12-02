@@ -2,11 +2,13 @@
 [[risk_group]]
 id = "pg.projection.consumer"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "consumer"
 
 [[risk_group]]
 id = "pg.outbox.partition-head"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "partition_head"
 role = "scale"
 scale_inputs = ["src/outbox.rs", "src/outbox/", "src/outbox_admission.rs", "src/outbox_storage_probe.sql", "src/projection.rs", "src/transaction.rs", "migrations/install.sql"]

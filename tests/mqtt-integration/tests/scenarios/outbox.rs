@@ -1,6 +1,6 @@
 #[path = "../../../fixtures/message_fence.rs"]
 mod fence_fixture;
-use super::support::{self, FileStore, Timer};
+use super::support::{self, FileStore, Timer, message};
 use rss_transactional_messaging::{
     message::*,
     observability::{TransactionalMessagingEmitter, TransactionalMessagingObservation},
@@ -18,27 +18,6 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 struct Emitter;
 impl TransactionalMessagingEmitter for Emitter {
     fn emit(&self, _: TransactionalMessagingObservation) {}
-}
-fn message(id: &str) -> anyhow::Result<MessageEnvelope<Vec<u8>>> {
-    use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
-    Ok(MessageEnvelope::new(
-        MessageId::parse(id)?,
-        MessageMetadata::new(
-            AuthoredMessageMetadata::new(
-                rss_request_context::TenantId::parse("f47ac10b-58cc-4372-a567-0e02b2c3d479")?,
-                Timepoint::try_from(1_i64)?,
-                MessagingDomain::parse("mqtt-integration")?,
-                MessageRoute::parse("created")?,
-                ContractIdentity::new(
-                    ContractId::parse("mqtt.created")?,
-                    ContractVersion::from_major(1)?,
-                    SchemaDigest::parse(&format!("sha256:{}", "a".repeat(64)))?,
-                ),
-            ),
-            MessageMetadataExtensions::default(),
-        ),
-        b"durable-payload".to_vec(),
-    ))
 }
 fn plan() -> anyhow::Result<rss_mqtt::MqttOutboxPlan> {
     Ok(rss_mqtt::MqttOutboxPlan::new(
@@ -374,47 +353,6 @@ fn assert_same(
     assert_eq!(actual.payload, expected.payload);
     assert_eq!(actual.properties, expected.properties);
     assert_eq!(actual.retain, expected.retain);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn unbound_domain_never_enters_the_protocol() -> anyhow::Result<()> {
-    use rss_transactional_messaging::transport::{
-        PublishFailureKind, PublishFailureStage, PublishOutcome,
-    };
-    use rumqttc::mqttbytes::v5::Packet;
-    let peer = support::wire::Peer::new().await?;
-    let config = peer.config("encode-only")?;
-    let server = tokio::spawn(async move {
-        let mut wire = peer.accept(false).await?;
-        anyhow::ensure!(
-            matches!(wire.read().await?, Packet::Disconnect(_)),
-            "encoding must not enqueue PUBLISH"
-        );
-        Ok::<_, anyhow::Error>(())
-    });
-    let clock = Arc::new(Timer::new());
-    let (publisher, _receiver, resource) =
-        rss_mqtt::connect(config, clock.clone(), Arc::new(FileStore::new()?))?;
-    publisher.wait_ready(Duration::from_secs(3)).await?;
-    let adapter = rss_mqtt::MqttOutboxPublisher::new(
-        publisher,
-        rss_mqtt::MqttOutboxPlan::new(
-            MessagingDomain::parse("unbound")?,
-            [(
-                MessageRoute::parse("created")?,
-                rss_mqtt::MqttOutboxTopic::new("events")?,
-            )],
-        )?,
-    );
-    let result = adapter
-        .publish(&message("encode-failure")?, support::deadline(&*clock))
-        .await;
-    assert!(
-        matches!(result, PublishOutcome::DefinitelyNotPublished(f) if f.kind() == PublishFailureKind::Permanent && f.stage() == PublishFailureStage::Encode)
-    );
-    resource.shutdown(Duration::from_secs(3)).await?;
-    server.await??;
-    Ok(())
 }
 
 #[path = "transactional.rs"]

@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "kafka.auth"
 owner_package = "rss-transactional-messaging-kafka"
+owns_containers = true
 brokers = ["kafka"]
 */
 mod support;

@@ -39,7 +39,7 @@ def declarations(root, metadata, *, require=True):
                 raise ValueError(f'{source}: invalid risk header')
             for row in data['risk_group']:
                 allowed = {'id', 'owner_package', 'namespace', 'inputs', 'workspace_inputs',
-                           'scale_inputs', 'scale_excludes', 'test_inputs', 'role', 'features', 'no_default_features', 'brokers'}
+                           'scale_inputs', 'scale_excludes', 'test_inputs', 'role', 'features', 'no_default_features', 'brokers', 'owns_containers'}
                 if not isinstance(row, dict) or row.keys() - allowed:
                     raise ValueError(f'{source}: unknown risk field')
                 identity, owner = row['id'], row['owner_package']
@@ -55,6 +55,9 @@ def declarations(root, metadata, *, require=True):
                 features = names(row.get('features', []), r'[\w+-]+')
                 default = not row.get('no_default_features', False)
                 brokers = names(row.get('brokers', []), r'amqp|kafka|mqtt')
+                owns_containers = row.get('owns_containers', False)
+                if type(owns_containers) is not bool:
+                    raise ValueError(f'{source}: owns_containers must be a boolean')
                 key = (owner, identity, package, default, tuple(features))
                 if (type(row.get('no_default_features', False)) is not bool or
                         set(features) - member['features'].keys() or key in groups):
@@ -65,7 +68,8 @@ def declarations(root, metadata, *, require=True):
                     scale_inputs=paths(row.get('scale_inputs', []), owner_root),
                     scale_excludes=paths(row.get('scale_excludes', []), owner_root),
                     workspace_inputs=paths(row.get('workspace_inputs', []), PurePosixPath()),
-                    test_inputs=paths(row.get('test_inputs', []), consumer_root), brokers=brokers)
+                    test_inputs=paths(row.get('test_inputs', []), consumer_root), brokers=brokers,
+                    owns_containers=owns_containers)
                 for rule in (rule for field in ('inputs','test_inputs','scale_inputs','scale_excludes','workspace_inputs')
                              for rule in groups[key][field]):
                     if not (root / rule).exists() or (rule.endswith('/') != (root / rule).is_dir()):

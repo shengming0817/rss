@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "amqp.delivery"
 owner_package = "rss-transactional-messaging-amqp"
+owns_containers = true
 features = ["managed-runtime"]
 brokers = ["amqp"]
 */

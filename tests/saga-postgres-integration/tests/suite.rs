@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "saga-postgres.consumer"
 owner_package = "rss-saga-postgres"
+owns_containers = true
 */
 mod examples;
 use rss_saga_postgres::MIGRATION_SQL;
