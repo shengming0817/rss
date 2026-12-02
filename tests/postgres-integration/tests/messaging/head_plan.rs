@@ -41,20 +41,25 @@ async fn append_hot(db: &Db, start: usize, end: usize) -> Result<()> {
 
 #[tokio::test]
 async fn physical_work_tracks_eligible_heads_as_hot_successors_grow() -> Result<()> {
-    run(Encoding::Utf8, async |db| {
-        for n in 0..12 {
-            let id = format!("cold-{n}");
-            seed(db, &id, Some(&id), binding(1)?).await?;
-        }
-        append_hot(db, 0, 128).await?;
-        let small = sample(db).await?;
-        append_hot(db, 128, 1152).await?;
-        let large = sample(db).await?;
-        anyhow::ensure!(
-            large < small * 2.0 + 100.0,
-            "hot successors increased examined rows from {small} to {large}"
-        );
-        Ok(())
-    })
+    run(
+        Encoding::Utf8,
+        physical_work_tracks_eligible_heads_as_hot_successors_grow_on,
+    )
     .await
+}
+
+async fn physical_work_tracks_eligible_heads_as_hot_successors_grow_on(db: &Db) -> Result<()> {
+    for n in 0..12 {
+        let id = format!("cold-{n}");
+        seed(db, &id, Some(&id), binding(1)?).await?;
+    }
+    append_hot(db, 0, 128).await?;
+    let small = sample(db).await?;
+    append_hot(db, 128, 1152).await?;
+    let large = sample(db).await?;
+    anyhow::ensure!(
+        large < small * 2.0 + 100.0,
+        "hot successors increased examined rows from {small} to {large}"
+    );
+    Ok(())
 }

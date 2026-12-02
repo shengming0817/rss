@@ -80,28 +80,35 @@ async fn boundary(
 
 #[tokio::test]
 async fn original_claim_wakeup_and_dead_letters_follow_each_append_coordinate() -> Result<()> {
-    run(Encoding::Utf8, async |db| {
-        effect::table(db).await?;
-        let old = binding(1)?;
-        let epoch = binding(2)?;
-        let target = ExecutionBinding::new(
-            StorageIdentity::new([3; 16], epoch.storage().lineage())?,
-            epoch.tenant(),
-            epoch.epoch(),
-        );
-        let lineage = ExecutionBinding::new(
-            StorageIdentity::new(target.storage().target(), [4; 16])?,
-            target.tenant(),
-            target.epoch(),
-        );
-        for (label, prior, current) in [
-            ("epoch", old, epoch),
-            ("target", epoch, target),
-            ("lineage", target, lineage),
-        ] {
-            boundary(db, label, prior, current).await?;
-        }
-        Ok(())
-    })
+    run(
+        Encoding::Utf8,
+        original_claim_wakeup_and_dead_letters_follow_each_append_coordinate_on,
+    )
     .await
+}
+
+async fn original_claim_wakeup_and_dead_letters_follow_each_append_coordinate_on(
+    db: &Db,
+) -> Result<()> {
+    effect::table(db).await?;
+    let old = binding(1)?;
+    let epoch = binding(2)?;
+    let target = ExecutionBinding::new(
+        StorageIdentity::new([3; 16], epoch.storage().lineage())?,
+        epoch.tenant(),
+        epoch.epoch(),
+    );
+    let lineage = ExecutionBinding::new(
+        StorageIdentity::new(target.storage().target(), [4; 16])?,
+        target.tenant(),
+        target.epoch(),
+    );
+    for (label, prior, current) in [
+        ("epoch", old, epoch),
+        ("target", epoch, target),
+        ("lineage", target, lineage),
+    ] {
+        boundary(db, label, prior, current).await?;
+    }
+    Ok(())
 }

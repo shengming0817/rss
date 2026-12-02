@@ -16,7 +16,7 @@ inputs = ["src/grants-consumer.sql"]
 id = "pg.outbox.head-plan"
 owner_package = "rss-transactional-messaging-postgres"
 namespace = "head_plan"
-test_inputs = ["tests/messaging/head_plan.rs"]
+test_inputs = ["tests/messaging/head_plan.rs", "tests/messaging/plan_rows.rs"]
 
 [[risk_group]]
 id = "pg.outbox.settlement"
@@ -29,7 +29,7 @@ inputs = ["src/grants-consumer.sql"]
 id = "pg.inbox.settlement"
 owner_package = "rss-transactional-messaging-postgres"
 namespace = "inbox_settlement"
-test_inputs = ["tests/messaging/inbox_settlement.rs"]
+test_inputs = ["tests/messaging/inbox_settlement.rs", "tests/messaging/effect.rs"]
 inputs = ["src/grants-consumer.sql"]
 */
 #[path = "messaging/db.rs"]
