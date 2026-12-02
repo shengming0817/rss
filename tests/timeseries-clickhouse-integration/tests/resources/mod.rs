@@ -15,15 +15,12 @@ async fn one_small_write_passes_a_blocked_full_width_read() -> anyhow::Result<()
         register(&other, &b).await?;
         let q = read_request(&b, 1)?;
         let mut held_gate = proxy.gate(Point::RawInsert, Stage::After).await;
-        let held = write(&store, stream_batch(&a, "left", "held", 1)?);
-        tokio::pin!(held);
+        let mut held=Box::pin(write(&store, stream_batch(&a, "left", "held", 1)?));
         tokio::select! { result=&mut held=>anyhow::bail!("held write finished: {result:?}"), ready=held_gate.wait()=>ready?, }
-        let wide = other.query(&q, None, deadline()?);
-        tokio::pin!(wide);
+        let mut wide=Box::pin(other.query(&q, None, deadline()?));
         tokio::select! {biased; _=&mut wide=>anyhow::bail!("wide read skipped its capacity wait"), ()=std::future::ready(())=>{} }
         confirmed(write(&other, stream_batch(&b, "right", "bypass", 1)?).await?)?;
-        let late = write(&other, stream_batch(&b, "third", "late", 2)?);
-        tokio::pin!(late);
+        let mut late=Box::pin(write(&other, stream_batch(&b, "third", "late", 2)?));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut late)
                 .await
@@ -38,8 +35,7 @@ async fn one_small_write_passes_a_blocked_full_width_read() -> anyhow::Result<()
         assert_eq!(wide.await?.rows.len(), 1);
         confirmed(late.await?)?;
         let mut last_gate=proxy.gate(Point::RawInsert,Stage::After).await;
-        let admitted=write(&other,stream_batch(&b,"last","retiring",3)?);
-        tokio::pin!(admitted);
+        let mut admitted=Box::pin(write(&other,stream_batch(&b,"last","retiring",3)?));
         tokio::select!{r=&mut admitted=>anyhow::bail!("last write missed response: {r:?}"),r=last_gate.wait()=>r?}
         {
             let retiring=other.retire(deadline()?);
