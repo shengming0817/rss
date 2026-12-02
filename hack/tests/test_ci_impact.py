@@ -836,11 +836,11 @@ pub use cases::shared::Original;
         self.assertFalse(risks(native, "scale"))
         self.assertIn("pg.pages", risks(txn, "regular"))
         self.assertIn("timescale.shared-isolation", risks(txn, "regular"))
-        for key, rows in events.items():
-            for row in rows:
-                if row["changed_input"] == shared:
-                    self.assertIn(groups[key]["consumer"], {"timeseries-postgres-integration",
-                                                            "timeseries-timescaledb-integration"})
+        direct_readers = {(groups[key]["consumer"], row["compiled_input"]) for key, rows in events.items()
+                          for row in rows if row["changed_input"] == shared and row["compiled_input"]}
+        for package, target in [("timeseries-postgres-integration", "pg_storage"),
+                                ("timeseries-timescaledb-integration", "timescale_storage")]:
+            self.assertIn((package, f"tests/{package}/tests/{target}.rs"), direct_readers)
 
     def test_scale_triggers_known_or_unknown_outbox_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")

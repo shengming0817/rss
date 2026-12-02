@@ -32,6 +32,10 @@ async fn dense_raw_and_sparse_buckets_respect_page_and_fold_budgets() -> anyhow:
     .await?;
     let cached = aggregate(&f.store, sp, 0, 10).await?;
     assert_eq!(cached.refreshed_through, Some(Timestamp::new(10)?));
-    assert_eq!(cached.buckets[0].value, page.buckets[0].value);
+    for result in [cached, page] {
+        assert!(
+            matches!(result.buckets[0].value, AggregateValue::Mean {sum: Sum::U128(8_386_560), count} if count.get()==4096)
+        );
+    }
     Ok(())
 }

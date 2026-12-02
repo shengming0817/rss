@@ -15,7 +15,7 @@ async fn lost_commit_ack_recovers_exact_receipt_on_new_connection() -> anyhow::R
         .execute(&f.admin)
         .await?;
     let mut runtime = f.pool.acquire().await?;
-    testkit::wait::await_try(Duration::from_secs(5), async || {
+    testkit::await_try(Duration::from_secs(5), async || {
         let names: String = sqlx::query_scalar("SHOW synchronous_standby_names")
             .fetch_one(&mut *runtime)
             .await?;

@@ -41,7 +41,7 @@ async fn install(
     p: &StorageProfile,
     base: &PgConnectOptions,
 ) -> anyhow::Result<Option<PgPool>> {
-    sqlx::query("CREATE EXTENSION timescaledb")
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS timescaledb")
         .execute(admin)
         .await?;
     let mut grants = String::from(

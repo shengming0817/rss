@@ -235,7 +235,7 @@ impl Fixture {
         )
     }
     pub async fn pid_waiting(&self, event: &str, prefix: &str) -> anyhow::Result<i32> {
-        testkit::wait::await_try(Duration::from_secs(8), async || {
+        testkit::await_try(Duration::from_secs(8), async || {
             Ok(sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND wait_event=$1 AND query LIKE $2 AND datname=current_database()")
                .bind(event).bind(prefix).fetch_optional(&self.admin).await?)
         }).await
