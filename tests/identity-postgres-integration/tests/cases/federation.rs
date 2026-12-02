@@ -404,6 +404,7 @@ async fn login_observations(f: &Fixture) -> anyhow::Result<()> {
         .await?;
     let reference = current.reference()?;
     assert_login_observations(&current, false)?;
+    assert_personnel_observations(f, &provider, current.account().principal, &tree).await?;
     let restored = f
         .store
         .recheck_session_reference(scope, &reference, deadline())
@@ -414,7 +415,7 @@ async fn login_observations(f: &Fixture) -> anyhow::Result<()> {
     assert_eq!(groups.values()?, ["staff"]);
     let empty = DepartmentSnapshot::new("two".into(), tree.nodes().to_vec(), vec![])?;
     *f.oidc.groups.lock().unwrap() = UpstreamGroups::Present(vec![]);
-    *f.oidc.department.lock().unwrap() = UpstreamDepartmentSnapshot::Present(empty);
+    *f.oidc.department.lock().unwrap() = UpstreamDepartmentSnapshot::Present(empty.clone());
     let exchanges = f.oidc.calls.load(Ordering::SeqCst);
     let renewed = f
         .store
@@ -445,6 +446,7 @@ async fn login_observations(f: &Fixture) -> anyhow::Result<()> {
             .await?,
         true,
     )?;
+    assert_personnel_observations(f, &provider, current.account().principal, &empty).await?;
     assert_login_observations(
         &f.store
             .inspect_session(scope, secret(&renewed), deadline())
@@ -471,6 +473,47 @@ async fn login_observations(f: &Fixture) -> anyhow::Result<()> {
     *f.oidc.groups.lock().unwrap() = UpstreamGroups::Present(vec!["staff".into()]);
     *f.oidc.department.lock().unwrap() = UpstreamDepartmentSnapshot::NotConfigured;
     *f.oidc.issued_at.lock().unwrap() = None;
+    Ok(())
+}
+
+async fn assert_personnel_observations(
+    f: &Fixture,
+    provider: &ProviderView,
+    principal: rss_identity_core::PrincipalId,
+    department: &rss_identity_core::department::DepartmentSnapshot,
+) -> anyhow::Result<()> {
+    let mut tx = f.owner.begin().await?;
+    fence(&mut tx, binding(f.key.tenant)).await?;
+    // Reuse the suite's admitted, read-only personnel role.
+    sqlx::query("SET LOCAL ROLE \"Personnel Reader\"")
+        .execute(&mut *tx)
+        .await?;
+    for (field, value) in [
+        (
+            PersonnelField::Groups(provider.id),
+            if department.memberships().is_empty() {
+                serde_json::json!([])
+            } else {
+                serde_json::json!(["staff"])
+            },
+        ),
+        (
+            PersonnelField::Departments(provider.id),
+            serde_json::to_value(department)?,
+        ),
+    ] {
+        let page =
+            read_personnel_facts_on(&mut tx, f.instance, f.key.tenant, &[principal], field).await?;
+        let [fact] = page.items.as_slice() else {
+            anyhow::bail!("requested personnel fact")
+        };
+        assert_eq!(fact.principal, principal);
+        assert_eq!(fact.status, ProfileStatus::Available);
+        assert_eq!(fact.value, Some(value));
+        assert_eq!(fact.expires_at, None);
+        assert_eq!(page.next_transition_at(), None);
+    }
+    tx.rollback().await?;
     Ok(())
 }
 

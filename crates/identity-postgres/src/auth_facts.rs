@@ -356,11 +356,9 @@ mod tests {
             input["groups"][key] = value;
             assert!(decode(input).is_err());
         }
-        for reason in ["local_identity"] {
-            let mut input = base.clone();
-            input["groups"] = serde_json::json!({"status":"unavailable","reason":reason});
-            assert!(decode(input).is_err());
-        }
+        let mut input = base.clone();
+        input["groups"] = serde_json::json!({"status":"unavailable","reason":"local_identity"});
+        assert!(decode(input).is_err());
         assert!(decode(serde_json::json!({"groups":[],"mapping_version":2})).is_err());
     }
 }

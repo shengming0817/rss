@@ -331,7 +331,7 @@ impl Federation {
                     {
                         return Err(FederationError::Claims.into());
                     }
-                    super::federation_login::callback_expiry(
+                    let expires_at = super::federation_login::callback_expiry(
                         claims.issued_at,
                         claims.expires_at,
                         attempt.expiry,
@@ -382,6 +382,9 @@ impl Federation {
                         },
                     )
                     .await?;
+                    if session_storage::now(c).await? >= expires_at {
+                        return Err(FederationError::Claims.into());
+                    }
                     Ok((
                         (),
                         vec![event(

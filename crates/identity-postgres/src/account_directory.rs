@@ -465,9 +465,7 @@ impl Authority {
                 };
                 let mut accounts = Vec::with_capacity(rows.len().min(limit));
                 for row in rows.iter().take(limit) {
-                    if let Some(id) = row.try_get("principalId")? {
-                        accounts.push(page::decode(row, id)?);
-                    }
+                    accounts.push(page::decode(row, row.try_get("principalId")?)?);
                 }
                 let finished = loaded.timer.now();
                 if finished >= actor_deadline {
