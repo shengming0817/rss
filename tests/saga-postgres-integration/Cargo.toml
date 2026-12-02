@@ -27,6 +27,8 @@ required-features = ["redis-effect"]
 [dev-dependencies]
 anyhow.workspace = true
 ring.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 rss-contract.workspace = true
 rss-data-protection.workspace = true
 rss-request-context.workspace = true

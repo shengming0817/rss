@@ -19,11 +19,11 @@ test_inputs = ["tests/process/worker.rs", "tests/process/effect.rs"]
 */
 #[path = "../../../crates/saga/tests/support/mod.rs"]
 pub mod core_fixture;
-pub mod pg;
-pub mod support;
 #[path = "process/effect.rs"]
 mod effect;
-#[path = "process/worker.rs"]
-mod worker;
+pub mod pg;
 #[path = "process/recovery.rs"]
 mod recovery;
+pub mod support;
+#[path = "process/worker.rs"]
+mod worker;

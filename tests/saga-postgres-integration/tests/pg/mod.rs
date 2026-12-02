@@ -1,7 +1,10 @@
 //! Each scenario owns a fresh PG server; only setup and observations use its administrator.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -21,12 +24,23 @@ pub struct Login {
 }
 impl Login {
     fn options(&self) -> PgConnectOptions {
-        PgConnectOptions::new().host(&self.host).port(self.port).database(&self.database)
-            .ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(self.pg_ca.as_bytes().to_vec())
+        PgConnectOptions::new()
+            .host(&self.host)
+            .port(self.port)
+            .database(&self.database)
+            .ssl_mode(PgSslMode::VerifyFull)
+            .ssl_root_cert_from_pem(self.pg_ca.as_bytes().to_vec())
     }
     pub async fn pool(&self) -> Result<PgPool> {
-        Ok(PgPoolOptions::new().max_connections(4).connect_with(
-            self.options().username(LOGIN).password(PASSWORD).application_name("saga-worker")).await?)
+        Ok(PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                self.options()
+                    .username(LOGIN)
+                    .password(PASSWORD)
+                    .application_name("saga-worker"),
+            )
+            .await?)
     }
     pub fn example_input(&self, tenant: &str) -> serde_json::Value {
         serde_json::json!({"host":self.host,"port":self.port,"database":self.database,
@@ -40,37 +54,76 @@ pub struct Database {
 impl Database {
     async fn install(pg: &testkit::DedicatedPg) -> Result<Self> {
         let p = pg.params();
-        let login = Login { host: p.host.clone(), port:p.port, database:p.database.clone(), pg_ca:pg.ca_pem().into() };
-        let admin = PgPoolOptions::new().max_connections(5).connect_with(
-            login.options().username(&p.username).password(&p.password)).await?;
+        let login = Login {
+            host: p.host.clone(),
+            port: p.port,
+            database: p.database.clone(),
+            pg_ca: pg.ca_pem().into(),
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(5)
+            .connect_with(login.options().username(&p.username).password(&p.password))
+            .await?;
         let mut tx = admin.acquire().await?;
-        sqlx::raw_sql("CREATE ROLE saga_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+        sqlx::raw_sql(
+            "CREATE ROLE saga_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
             CREATE ROLE saga_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS;
-            GRANT CREATE ON DATABASE rss_test TO saga_owner; SET ROLE saga_owner;")
-            .execute(&mut *tx).await?;
-        sqlx::raw_sql(rss_saga_postgres::MIGRATION_SQL).execute(&mut *tx).await?;
-        sqlx::raw_sql("RESET ROLE; GRANT USAGE ON SCHEMA rss_saga TO saga_runtime;
+            GRANT CREATE ON DATABASE rss_test TO saga_owner; SET ROLE saga_owner;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::raw_sql(rss_saga_postgres::MIGRATION_SQL)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(
+            "RESET ROLE; GRANT USAGE ON SCHEMA rss_saga TO saga_runtime;
             GRANT SELECT ON ALL TABLES IN SCHEMA rss_saga TO saga_runtime;
-            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_saga TO saga_runtime;").execute(&mut *tx).await?;
+            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_saga TO saga_runtime;",
+        )
+        .execute(&mut *tx)
+        .await?;
         drop(tx);
-        Ok(Self {admin,login})
+        Ok(Self { admin, login })
     }
 }
 pub async fn prove(case: impl AsyncFnOnce(&Database) -> Result<()>) -> Result<()> {
     prove_with_budget(Duration::from_secs(80), case).await
 }
-pub async fn prove_with_budget(budget: Duration, case: impl AsyncFnOnce(&Database) -> Result<()>) -> Result<()> {
-    #[allow(clippy::disallowed_methods, reason = "fixture preparation has an operational wall-clock budget")]
+pub async fn prove_with_budget(
+    budget: Duration,
+    case: impl AsyncFnOnce(&Database) -> Result<()>,
+) -> Result<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "fixture preparation has an operational wall-clock budget"
+    )]
     let end = Instant::now() + PREPARE;
-    let pg = testkit::dedicated_postgres_tls("saga-t2", "saga-t2", end, CLEANUP).await.context("PG preparation")?;
+    let pg = testkit::dedicated_postgres_tls("saga-t2", "saga-t2", end, CLEANUP)
+        .await
+        .context("PG preparation")?;
     let result = async {
-        let db = timeout_at(end, Database::install(&pg)).await.context("schema preparation deadline")?.context("schema preparation")?;
-        let behavior = timeout(budget, case(&db)).await.context("behavior deadline").and_then(|r|r.context("behavior"));
+        let db = timeout_at(end, Database::install(&pg))
+            .await
+            .context("schema preparation deadline")?
+            .context("schema preparation")?;
+        let behavior = timeout(budget, case(&db))
+            .await
+            .context("behavior deadline")
+            .and_then(|r| r.context("behavior"));
         let closed = timeout(CLEANUP, db.admin.close()).await;
-        ensure!(closed.is_ok(), "pool cleanup timed out; behavior={behavior:?}");
+        ensure!(
+            closed.is_ok(),
+            "pool cleanup timed out; behavior={behavior:?}"
+        );
         behavior
-    }.await;
-    let removed = timeout(CLEANUP, pg.remove()).await.context("PG removal deadline").and_then(|r|r);
-    if let Err(e) = removed { anyhow::bail!("PG removal failed: {e:#}; scenario={result:?}"); }
+    }
+    .await;
+    let removed = timeout(CLEANUP, pg.remove())
+        .await
+        .context("PG removal deadline")
+        .and_then(|r| r);
+    if let Err(e) = removed {
+        anyhow::bail!("PG removal failed: {e:#}; scenario={result:?}");
+    }
     result
 }

@@ -23,5 +23,6 @@ async fn example_consumer() -> anyhow::Result<()> {
                 .await?;
         anyhow::ensure!(count == 2, "durable example result missing");
         Ok(())
-    }).await
+    })
+    .await
 }

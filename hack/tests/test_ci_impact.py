@@ -895,6 +895,42 @@ pub use cases::shared::Original;
                 self.assertEqual({groups[k]['id'] for k, rows in events.items()
                                   if any(e['changed_input'] == path for e in rows)}, expected)
 
+    def test_saga_actual_profiles_and_independent_provider_risks(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {k: g for k, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["consumer"] == "saga-postgres-integration"}
+        base = "tests/saga-postgres-integration/tests/"
+        example = "crates/examples/src/saga/actions.rs"
+        worker = base + "process/worker.rs"
+        fencing = base + "cases/fencing.rs"
+        schema = "crates/saga-postgres/migrations/install.sql"
+        unrelated = "crates/identity-oidc/src/entra.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (example, worker, fencing, schema, unrelated)],
+                            facts, groups, set(), events, old=False)
+
+        def direct(path):
+            # Entries with a compiled reader are refined by rustc dep-info in the archive.
+            return {groups[key]["id"] for key, rows in events.items()
+                    if any(row["changed_input"] == path and not row["compiled_input"] for row in rows)}
+
+        self.assertEqual(direct(example), {"saga-postgres.consumer"})
+        self.assertEqual(direct(fencing), {"saga-pg.fencing"})
+        self.assertEqual(direct(worker), {"saga.process-recovery", "saga.process-child"})
+        self.assertFalse(direct(unrelated))
+        self.assertEqual(direct(schema), {g["id"] for g in groups.values()})
+        parent = next(g for g in groups.values() if g["id"] == "saga.process-recovery")
+        child = next(g for g in groups.values() if g["id"] == "saga.process-child")
+        self.assertEqual((parent["role"], child["role"]), ("regular", "child"))
+        self.assertEqual(parent["features"], ["redis-effect"])
+        self.assertEqual(parent["features"], child["features"])
+        self.assertTrue(parent["owns_containers"])
+        self.assertFalse(child["owns_containers"])
+        self.assertEqual({g["role"] for g in groups.values() if g["binary"] == "saga_measure"}, {"measurement"})
+
     def test_scale_triggers_known_or_unknown_outbox_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)

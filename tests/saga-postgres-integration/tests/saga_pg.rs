@@ -47,21 +47,21 @@ no_default_features = true
 owns_containers = true
 test_inputs = ["tests/cases/definition_registration.rs"]
 */
-#[path = "../../../crates/saga/tests/support/mod.rs"]
-pub mod core_fixture;
-pub mod pg;
-pub mod support;
 #[path = "../../fixtures/pg_barrier.rs"]
 pub mod barrier;
-#[path = "cases/journal.rs"]
-mod journal;
-#[path = "cases/fencing.rs"]
-mod fencing;
 #[path = "cases/commit_unknown.rs"]
 mod commit_unknown;
 #[path = "cases/compensation_recovery.rs"]
 mod compensation_recovery;
-#[path = "cases/tenant_isolation.rs"]
-mod tenant_isolation;
+#[path = "../../../crates/saga/tests/support/mod.rs"]
+pub mod core_fixture;
 #[path = "cases/definition_registration.rs"]
 mod definition_registration;
+#[path = "cases/fencing.rs"]
+mod fencing;
+#[path = "cases/journal.rs"]
+mod journal;
+pub mod pg;
+pub mod support;
+#[path = "cases/tenant_isolation.rs"]
+mod tenant_isolation;
