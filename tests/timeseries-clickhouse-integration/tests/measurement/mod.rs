@@ -70,9 +70,9 @@ async fn fixed_admission() -> anyhow::Result<()> {
             .await?;
         }
         let b = batch("target", vec![sample(&d, "target", 10, 3)?])?;
-        let start = tokio::time::Instant::now();
+        let start = Timer.now();
         let receipt = confirmed(f.write(&b).await?)?;
-        let elapsed = start.elapsed();
+        let elapsed = Timer.now().duration_since(start);
         assert_eq!(receipt.new_samples(), 1);
         workload.report("fixed_admission", elapsed, 1);
         Ok(())
@@ -90,7 +90,7 @@ async fn fixed_invalidation() -> anyhow::Result<()> {
         confirmed(f.write(&b).await?)?;
         let q = count_query(&b, 100 * i64::from(workload.noise + 1), workload.noise + 1)?;
         recompute(&f, "cache", &q).await?;
-        let start = tokio::time::Instant::now();
+        let start = Timer.now();
         let result = f
             .maintain(
                 "delete",
@@ -101,7 +101,7 @@ async fn fixed_invalidation() -> anyhow::Result<()> {
                 },
             )
             .await?;
-        let elapsed = start.elapsed();
+        let elapsed = Timer.now().duration_since(start);
         assert!(matches!(result, MaintenanceProgress::Complete { .. }));
         let (dirty, total): (i64, i64) = sqlx::query_as(
             "SELECT count(*) FILTER (WHERE dirty_from=0),count(*) FROM rss_ts_ch.summaries",
@@ -136,16 +136,16 @@ async fn aggregate_boundaries() -> anyhow::Result<()> {
             )
             .await?;
         }
-        let start = tokio::time::Instant::now();
+        let start = Timer.now();
         let raw = f.store.aggregate(&q, None, deadline()?).await?;
-        let online = start.elapsed();
+        let online = Timer.now().duration_since(start);
         assert!(
             raw.refreshed_through.is_none()
                 && matches!(raw.buckets[0].value, AggregateValue::Count(1))
         );
-        let start = tokio::time::Instant::now();
+        let start = Timer.now();
         recompute(&f, "fold", &q).await?;
-        let fold = start.elapsed();
+        let fold = Timer.now().duration_since(start);
         let cached = f.store.aggregate(&q, None, deadline()?).await?;
         assert!(
             cached.refreshed_through.is_some()
