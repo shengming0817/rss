@@ -41,9 +41,9 @@ def run_batch(command, env):
 
     def cancel(signum, _frame):
         nonlocal cancelled
-        cancelled = signum
+        cancelled = cancelled or signum
 
-    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         try:
             process = subprocess.Popen(command, env=env, start_new_session=True)
@@ -58,7 +58,8 @@ def run_batch(command, env):
                 return code
         if process.poll() is None:
             try:
-                os.killpg(process.pid, cancelled)
+                # The Rust launcher drains on TERM/INT when its owning terminal disconnects.
+                os.killpg(process.pid, signal.SIGTERM if cancelled == signal.SIGHUP else cancelled)
             except ProcessLookupError:
                 pass
             try:
@@ -638,6 +639,7 @@ def run_group(group, bundle, manifest, manifest_digest):
         except OSError:
             profile_error = True
     write(output / 'result.json', dict(group=group, manifest=manifest_digest, exit=code, execution_error=error,
+          cancel_signal=signal.Signals(interrupted.args[0]).name if interrupted and interrupted.args else None,
           batches=outcomes, profile_error=profile_error, seconds=time.monotonic()-start))
     for i, outcome in enumerate(outcomes):
         for field in ('receipt_error', 'junit_error'):

@@ -338,7 +338,6 @@ class PipelineTests(unittest.TestCase):
         batch, = self.manifest['groups']['providers']
         batch['launcher'] = True
         self.manifest['groups']['providers'].append(batch)
-        pipeline.write(self.bundle/'manifest.json', self.manifest)
         launcher = self.bundle/'rss-test-launcher'
         launcher.write_text(f'#!{sys.executable}\n' + """import json, os, signal, sys, time, tomllib
 from pathlib import Path
@@ -357,27 +356,30 @@ signal.signal(signal.SIGTERM, cleanup)
 print('ready', flush=True)
 time.sleep(8)
 """)
-        script = """import json, runpy, sys
-from pathlib import Path
-ci = runpy.run_path(sys.argv[1])
-bundle = Path(sys.argv[2])
-try:
-    ci['run_group']('providers', bundle, json.loads((bundle/'manifest.json').read_text()), 'digest')
-except KeyboardInterrupt as exc:
-    sys.exit(128 + exc.args[0])
-"""
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        repo = Path(pipeline.__file__).resolve().parents[1]
+        self.plan['sha'] = subprocess.check_output(['/usr/bin/git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+        self.manifest['toolchain'] = subprocess.check_output(['rustc', '-Vv'], cwd=repo, text=True)
+        self.manifest['launcher'] = pipeline.sha(launcher)
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
+        pipeline.write(self.root/'plan.json', self.plan)
+        args = ['make', '-s', 'ci', 'CI_PART=providers', 'CI_PLAN=' + str(self.root/'plan.json'),
+                'CI_ARTIFACTS=' + str(self.root)]
+        env = os.environ | {'RSS_TARGET_POOL_N':'off', 'RSS_COMPILER_CACHE':'off',
+                            'CARGO_TARGET_DIR':str(self.root/'target')}
+        for key in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL'):
+            env.pop(key, None)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig), subprocess.Popen(
-                    [sys.executable, '-c', script, pipeline.__file__, str(self.bundle)],
-                    env=os.environ | {'CI_ARTIFACTS':str(self.root)}, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, text=True, start_new_session=True) as parent:
+                    args, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, start_new_session=True) as parent:
                 self.assertTrue(select.select([parent.stdout], [], [], 8)[0])
                 self.assertEqual(parent.stdout.readline().strip(), 'ready')
                 os.killpg(parent.pid, sig)
                 _, stderr = parent.communicate(timeout=8)
-                self.assertEqual(parent.returncode, 128 + sig, stderr)
+                self.assertNotEqual(parent.returncode, 0, stderr)
                 result = json.loads((self.root/'results/providers/result.json').read_text())
                 current, pending = result['batches']
+                self.assertEqual(result['cancel_signal'], sig.name)
                 self.assertEqual(result['execution_error'], 'cancelled')
                 self.assertEqual(current['fixture']['cleanup'], 'success')
                 self.assertEqual(current['entries'][0]['status'], 'passed')
