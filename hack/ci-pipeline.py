@@ -157,7 +157,7 @@ def sha(path):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
-def selection():
+def selection(recipe=None):
     head = run(['/usr/bin/git', 'rev-parse', '--verify', '--end-of-options',
                 os.environ.get('CI_HEAD', 'HEAD') + '^{commit}'], capture=True).strip()
     if head != run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip():
@@ -178,7 +178,7 @@ def selection():
     deep = os.environ.get('CI_FULL') == '1'
     full = deep or impact['full'] or requested != 'all()'
     measurement = None
-    if recipe := os.environ.get('CI_MEASUREMENT'):
+    if recipe:
         measurement = json.loads(recipe)
         if (requested == 'all()' or not isinstance(measurement, dict)
                 or not all(measurement.get(key) and str(measurement[key]).strip()
@@ -820,8 +820,15 @@ def main():
     part = os.environ.get('CI_PART', 'all')
     if part not in ('all', 'select', 'checks', 'build', 'docs', 'tests', 'coverage', 'semver', *GROUPS):
         raise ValueError('invalid CI_PART')
+    recipe = os.environ.pop('CI_MEASUREMENT', None)
+    # GNU Make re-exports command-line assignments to nested Make invocations.
+    # Preserve other overrides (including their escaped spaces) and jobserver flags.
+    for key in ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MAKEOVERRIDES'):
+        if 'CI_MEASUREMENT=' in os.environ.get(key, ''):
+            os.environ[key] = re.sub(r'(?:\\.|[^\s\\])+',
+                                     lambda m: '' if m[0].startswith('CI_MEASUREMENT=') else m[0], os.environ[key])
     plan_path = Path(os.environ['CI_PLAN']) if os.environ.get('CI_PLAN') else None
-    plan = json.loads(plan_path.read_text()) if plan_path else selection()
+    plan = json.loads(plan_path.read_text()) if plan_path else selection(recipe)
     if plan.get('format') != 'risk-inventory-2':
         raise ValueError('invalid plan format; regenerate the plan')
     if plan['sha'] != run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip():

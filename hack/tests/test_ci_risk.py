@@ -251,7 +251,7 @@ mod measurement {
                        CI_MEASUREMENT='{"baseline":"ref","load":4,"configuration":"bounded"}',
                        CARGO_TARGET_DIR=str(root/'target'))
             with chdir(root), patch.object(pipeline,'ROOT',root), patch.object(pipeline,'ARTIFACTS',artifacts), patch.dict(os.environ,env):
-                plan = pipeline.selection()
+                plan = pipeline.selection(env['CI_MEASUREMENT'])
                 self.assertEqual(pipeline.build(plan), 0)
                 manifest = json.loads((artifacts/'build/manifest.json').read_text())
                 self.assertEqual(len(manifest['archives']), 1)
@@ -266,7 +266,7 @@ mod measurement {
                                              ('measurement', '', 'no runnable tests')]:
                     with patch.dict(os.environ, dict(CI_FILTER=f'binary(=suite) and test(/^{scope}::/)', CI_MEASUREMENT=recipe)):
                         with self.assertRaisesRegex(ValueError, error):
-                            pipeline.build(pipeline.selection())
+                            pipeline.build(pipeline.selection(recipe))
 
     def test_equivalent_feature_requests_have_one_execution_archive(self):
         group = dict(id='one', consumer='proof-integration', binary='suite', default=True,

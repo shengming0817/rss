@@ -82,6 +82,19 @@ class MakeTests(unittest.TestCase):
             if deep: expected += ['deny check -D unused-wrapper']
             self.assertEqual(commands, expected)
 
+    def test_cli_recipe_is_consumed_before_checks_and_recursive_make(self):
+        recipe = json.dumps(dict(baseline="tag one", load=10, configuration="warm build"))
+        test = self.root/"hack/tests/test_ci_fixture.py"
+        test.write_text("import os, unittest\nclass Fixture(unittest.TestCase):\n"
+                        " def test_recipe(self): self.assertNotIn('CI_MEASUREMENT', os.environ)\n")
+        guard = self.root/'crates/testkit/check-advisory.py'
+        guard.write_text("import os\nassert 'CI_MEASUREMENT' not in os.environ\n"
+                         "assert os.environ['OTHER_OVERRIDE'] == 'two words'\n")
+        args = ['make', 'ci', 'CI_PART=checks', 'CI_BASE=HEAD', 'CI_FILTER=test(sample)',
+                'CI_MEASUREMENT=' + recipe, 'OTHER_OVERRIDE=two words']
+        result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_malformed_selector_is_a_contract_failure(self):
         for decision in ('{}', 'invalid json'):
             result, commands = self.run_make('checks', DECISION=decision)

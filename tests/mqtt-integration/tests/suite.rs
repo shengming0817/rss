@@ -22,6 +22,13 @@ test_inputs = ["tests/scenarios/outbox.rs", "tests/scenarios/transactional.rs", 
 brokers = ["mqtt"]
 
 [[risk_group]]
+id = "mqtt.worker-terminal"
+owner_package = "rss-mqtt"
+namespace = "worker_terminal"
+owns_containers = true
+test_inputs = ["tests/scenarios/worker_terminal.rs", "tests/scenarios/transactional_worker.rs", "tests/scenarios/transactional.rs", "tests/scenarios/outbox.rs"]
+
+[[risk_group]]
 id = "mqtt.logging"
 owner_package = "rss-mqtt"
 namespace = "logging"
@@ -59,6 +66,8 @@ mod outbox;
 mod outbox_wire;
 #[path = "scenarios/restart.rs"]
 mod restart;
+#[path = "scenarios/worker_terminal.rs"]
+mod worker_terminal;
 
 #[path = "scenarios/logging.rs"]
 mod logging;

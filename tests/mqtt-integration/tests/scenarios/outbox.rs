@@ -28,16 +28,16 @@ fn plan() -> anyhow::Result<rss_mqtt::MqttOutboxPlan> {
         )],
     )?)
 }
-struct Database {
+pub(super) struct Database {
     _fixture: testkit::PgTlsFixture,
     _network: testkit::BridgeNetwork,
     owner: sqlx::PgPool,
-    runtime: Arc<PgRuntime>,
+    pub(super) runtime: Arc<PgRuntime>,
     store: Arc<PgOutboxStore<()>>,
     timer: Timer,
 }
 impl Database {
-    async fn new() -> anyhow::Result<Self> {
+    pub(super) async fn new() -> anyhow::Result<Self> {
         let network = testkit::bridge_network("mqtt-pg").await?;
         let fixture = testkit::postgres_tls(
             testkit::NetworkAttachment {
@@ -357,3 +357,4 @@ fn assert_same(
 
 #[path = "transactional.rs"]
 mod transactional;
+pub(super) use transactional::worker::{subscription, worker};

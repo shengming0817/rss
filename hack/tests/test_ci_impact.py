@@ -794,6 +794,7 @@ pub use cases::shared::Original;
             "crates/mqtt/src/outbox.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/outbox_wire.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/restart.rs": {"mqtt"},
+            "tests/mqtt-integration/tests/scenarios/worker_terminal.rs": {"mqtt"},
             "tests/webhook-integration/tests/postgres.rs": {"webhook"},
             "tests/identity-oidc-integration/tests/cases/jwks_rotation.rs": {"identity-oidc"},
         }
@@ -806,6 +807,7 @@ pub use cases::shared::Original;
                 self.assertEqual(actual, expected)
         for source, expected in [('tests/mqtt-integration/tests/scenarios/outbox_wire.rs', {'mqtt.outbox-wire'}),
                                  ('tests/mqtt-integration/tests/scenarios/restart.rs', {'mqtt.restart'}),
+                                 ('tests/mqtt-integration/tests/scenarios/worker_terminal.rs', {'mqtt.worker-terminal'}),
                                  ('tests/webhook-integration/tests/postgres.rs', {'webhook.postgres','webhook.examples'}),
                                  ('tests/identity-oidc-integration/tests/cases/jwks_rotation.rs', {'oidc.cache','oidc.jwks_rotation'})]:
             self.assertEqual({groups[k]['id'] for k, rows in events.items() if any(e['changed_input'] == source for e in rows)}, expected)

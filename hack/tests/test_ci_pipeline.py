@@ -194,7 +194,7 @@ class PipelineTests(unittest.TestCase):
                     CI_FILTER=requested, CI_MEASUREMENT=json.dumps(invalid))), patch.object(
                     pipeline, 'run', side_effect=['sha', 'sha', json.dumps(impact)]):
                 with self.assertRaisesRegex(ValueError, 'measurement requires'):
-                    pipeline.selection()
+                    pipeline.selection(json.dumps(invalid))
 
     def test_explicit_filter_with_no_matches_fails(self):
         with patch.object(pipeline, 'verify_source'), patch.object(pipeline, 'archive_specs', return_value=[]), self.assertRaisesRegex(ValueError, 'matched no runnable'):
