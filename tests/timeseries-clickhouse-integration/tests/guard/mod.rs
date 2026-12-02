@@ -2,26 +2,79 @@ use super::*;
 #[tokio::test]
 async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Result<()> {
     prove("ch-drain", async |f| {
-    let d = definition(TENANT)?;
-    f.register(&d).await?;
-    let replacement = f.reopen().await?;
-    // Fixture-only deterministic pause inside the real PostgreSQLSource statement.
-    // Its MVCC snapshot predates revocation, so guard rereading alone cannot save it.
-    sqlx::raw_sql("CREATE FUNCTION rss_ts_ch.test_guard_wait() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM pg_advisory_xact_lock(2813); RETURN true; END $$; CREATE OR REPLACE VIEW rss_ts_ch.active_attempts WITH (security_barrier=true) AS SELECT a.tenant_id::text AS tenant,a.namespace,a.id::text AS attempt,a.query_id::text AS query_id,a.target,a.digest,a.revision,i.id::text AS installation FROM rss_ts_ch.attempts a CROSS JOIN rss_ts_ch.installation i WHERE a.allowed AND NOT pg_is_in_recovery() AND (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AND rss_ts_ch.test_guard_wait(); ALTER VIEW rss_ts_ch.active_attempts OWNER TO ch_owner;").execute(&f.admin).await?;
-    let mut blocker = f.admin.acquire().await?;
-    sqlx::query("SELECT pg_advisory_lock(2813)")
-        .execute(&mut *blocker)
-        .await?;
-    let b = batch("blocked", vec![sample(&d, "blocked", 10, 3)?])?;
-    let writer = f.write(&b);
-    let recover = async {
-        tokio::time::timeout(Duration::from_secs(10),async {
+        let d = definition(TENANT)?;
+        f.register(&d).await?;
+        let replacement = f.reopen().await?;
+        // Fixture-only deterministic pause inside the real PostgreSQLSource statement.
+        // Its MVCC snapshot predates revocation, so guard rereading alone cannot save it.
+        sqlx::raw_sql("CREATE FUNCTION rss_ts_ch.test_guard_wait() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM pg_advisory_xact_lock(2813); RETURN true; END $$; CREATE OR REPLACE VIEW rss_ts_ch.active_attempts WITH (security_barrier=true) AS SELECT a.tenant_id::text AS tenant,a.namespace,a.id::text AS attempt,a.query_id::text AS query_id,a.target,a.digest,a.revision,i.id::text AS installation FROM rss_ts_ch.attempts a CROSS JOIN rss_ts_ch.installation i WHERE a.allowed AND NOT pg_is_in_recovery() AND (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AND rss_ts_ch.test_guard_wait(); ALTER VIEW rss_ts_ch.active_attempts OWNER TO ch_owner;").execute(&f.admin).await?;
+        let mut blocker = f.admin.acquire().await?;
+        sqlx::query("SELECT pg_advisory_lock(2813)")
+            .execute(&mut *blocker)
+            .await?;
+        let b = batch("blocked", vec![sample(&d, "blocked", 10, 3)?])?;
+        let writer = f.write(&b);
+        let recover = async {
+            tokio::time::timeout(Duration::from_secs(10),async {
             loop {
                 let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=2813 AND NOT granted)").fetch_one(&f.admin).await?;
                 if waiting {break;}tokio::time::sleep(Duration::from_millis(20)).await;
             }Ok::<_,anyhow::Error>(())
         }).await??;
-        assert_ne!(
+            assert_ne!(
+                f.ch.sql(
+                    "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO rss_ts_ch.raw%'"
+                )
+                .await?
+                .trim(),
+                "0"
+            );
+            let auth = authority(TENANT)?;
+            let recovery = replacement.recover(
+                &d.spec().scope,
+                &auth,
+                Deadline::from_timeout(&Timer, Duration::from_secs(30))?,
+            );
+            let release = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if f.ch
+                            .sql("SELECT count() FROM system.processes WHERE query LIKE 'KILL QUERY%'")
+                            .await?
+                            .trim()
+                            != "0"
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                let revoked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM rss_ts_ch.attempts WHERE NOT allowed AND target='raw')",
+                )
+                .fetch_one(&f.admin)
+                .await?;
+                assert!(revoked, "drain preceded durable revocation");
+                sqlx::query("SELECT pg_advisory_unlock(2813)")
+                    .execute(&mut *blocker)
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (recovered, released) = tokio::join!(recovery, release);
+            released?;
+            anyhow::ensure!(
+                confirmed(recovered?)?.is_some(),
+                "production recovery after drain"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let (written, recovered) = tokio::join!(writer, recover);
+        recovered?;
+        assert!(matches!(written?, Outcome::Unknown));
+        assert_eq!(f.read(&d).await?.rows.len(), 1);
+        assert_eq!(
             f.ch.sql(
                 "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO rss_ts_ch.raw%'"
             )
@@ -29,57 +82,9 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
             .trim(),
             "0"
         );
-        let auth = authority(TENANT)?;
-        let recovery = replacement.recover(
-            &d.spec().scope,
-            &auth,
-            Deadline::from_timeout(&Timer, Duration::from_secs(30))?,
-        );
-        let release = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if f.ch
-                        .sql("SELECT count() FROM system.processes WHERE query LIKE 'KILL QUERY%'")
-                        .await?
-                        .trim()
-                        != "0"
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await??;
-            let revoked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_ts_ch.attempts WHERE NOT allowed AND target='raw')").fetch_one(&f.admin).await?;
-            assert!(revoked,"drain preceded durable revocation");
-            sqlx::query("SELECT pg_advisory_unlock(2813)")
-                .execute(&mut *blocker)
-                .await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let (recovered, released) = tokio::join!(recovery, release);
-        released?;
-        anyhow::ensure!(
-            confirmed(recovered?)?.is_some(),
-            "production recovery after drain"
-        );
-        Ok::<_, anyhow::Error>(())
-    };
-    let (written, recovered) = tokio::join!(writer, recover);
-    recovered?;
-    assert!(matches!(written?, Outcome::Unknown));
-    assert_eq!(f.read(&d).await?.rows.len(), 1);
-    assert_eq!(
-        f.ch.sql(
-            "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO rss_ts_ch.raw%'"
-        )
-        .await?
-        .trim(),
-        "0"
-    );
-    Ok(())
-}).await
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

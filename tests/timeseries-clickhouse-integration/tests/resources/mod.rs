@@ -1,73 +1,84 @@
 use super::*;
 #[tokio::test]
 async fn one_small_write_passes_a_blocked_full_width_read() -> anyhow::Result<()> {
-    prove("ch-fair",async |f|{
-    let proxy = Relay::new(f.ch).await?;
-    let mut caps = limits()?;
-    caps.operation_permits = NonZeroU32::new(8).ok_or(Error::Invariant)?;
-    caps.query_threads = caps.operation_permits;
-    caps.max_in_flight = NonZeroU32::new(2).ok_or(Error::Invariant)?;
-    let store = proxy.store(f.pool(3).await?, caps).await?;
-    let other = bind(&store.owner, OTHER, "ch_other").await?;
-    let a = definition(TENANT)?;
-    let b = definition(OTHER)?;
-    register(&store, &a).await?;
-    register(&other, &b).await?;
-    let q = read_request(&b, 1)?;
-    let mut held_gate=proxy.gate(Point::RawInsert,Stage::After).await;
-    let held = write(&store, stream_batch(&a, "left", "held", 1)?);
-    tokio::pin!(held);
-    tokio::select! { result=&mut held=>anyhow::bail!("held write finished: {result:?}"), ready=held_gate.wait()=>ready?, }
-    let wide = other.query(&q, None, deadline()?);
-    tokio::pin!(wide);
-    tokio::select! {biased; _=&mut wide=>anyhow::bail!("wide read skipped its capacity wait"), ()=std::future::ready(())=>{} }
-    confirmed(write(&other, stream_batch(&b, "right", "bypass", 1)?).await?)?;
-    let late = write(&other, stream_batch(&b, "third", "late", 2)?);
-    tokio::pin!(late);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut late)
-            .await
-            .is_err()
-    );
-    drop(held_gate.release());
-    confirmed(held.await?)?;
-    let mut read_gate=proxy.gate(Point::Page,Stage::After).await;
-    tokio::select! { result=&mut late=>anyhow::bail!("second bypass: {result:?}"), _=&mut wide=>anyhow::bail!("read missed gate"),ready=read_gate.wait()=>ready?, }
+    prove("ch-fair", async |f| {
+        let proxy = Relay::new(f.ch).await?;
+        let mut caps = limits()?;
+        caps.operation_permits = NonZeroU32::new(8).ok_or(Error::Invariant)?;
+        caps.query_threads = caps.operation_permits;
+        caps.max_in_flight = NonZeroU32::new(2).ok_or(Error::Invariant)?;
+        let store = proxy.store(f.pool(3).await?, caps).await?;
+        let other = bind(&store.owner, OTHER, "ch_other").await?;
+        let a = definition(TENANT)?;
+        let b = definition(OTHER)?;
+        register(&store, &a).await?;
+        register(&other, &b).await?;
+        let q = read_request(&b, 1)?;
+        let mut held_gate = proxy.gate(Point::RawInsert, Stage::After).await;
+        let held = write(&store, stream_batch(&a, "left", "held", 1)?);
+        tokio::pin!(held);
+        tokio::select! { result=&mut held=>anyhow::bail!("held write finished: {result:?}"), ready=held_gate.wait()=>ready?, }
+        let wide = other.query(&q, None, deadline()?);
+        tokio::pin!(wide);
+        tokio::select! {biased; _=&mut wide=>anyhow::bail!("wide read skipped its capacity wait"), ()=std::future::ready(())=>{} }
+        confirmed(write(&other, stream_batch(&b, "right", "bypass", 1)?).await?)?;
+        let late = write(&other, stream_batch(&b, "third", "late", 2)?);
+        tokio::pin!(late);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut late)
+                .await
+                .is_err()
+        );
+        drop(held_gate.release());
+        confirmed(held.await?)?;
+        let mut read_gate = proxy.gate(Point::Page, Stage::After).await;
+        tokio::select! { result=&mut late=>anyhow::bail!("second bypass: {result:?}"), _=&mut wide=>anyhow::bail!("read missed gate"),ready=read_gate.wait()=>ready?, }
 
-    drop(read_gate.release());
-    assert_eq!(wide.await?.rows.len(), 1);
-    confirmed(late.await?)?;
-    other.retire(deadline()?).await?;
-    assert_eq!(store.query(&read_request(&a,1)?,None,deadline()?).await?.rows.len(),1);
-    Ok(())}).await
+        drop(read_gate.release());
+        assert_eq!(wide.await?.rows.len(), 1);
+        confirmed(late.await?)?;
+        other.retire(deadline()?).await?;
+        assert_eq!(
+            store
+                .query(&read_request(&a, 1)?, None, deadline()?)
+                .await?
+                .rows
+                .len(),
+            1
+        );
+        Ok(())
+    })
+    .await
 }
 #[tokio::test]
 async fn public_read_keeps_one_deadline_across_owner_queue_and_network() -> anyhow::Result<()> {
-    prove("ch-queue-network-deadline",async |f|{
-    let proxy = Relay::new(f.ch).await?;
-    let mut caps = limits()?;
-    caps.max_in_flight = NonZeroU32::MIN;
-    let store = proxy.store(f.pool(3).await?, caps).await?;
-    let d = definition(TENANT)?;
-    register(&store, &d).await?;
-    let q = read_request(&d, 1)?;
-    let mut held_gate=proxy.gate(Point::RawInsert,Stage::After).await;
-    let writing = write(&store, batch("held", vec![sample(&d, "held", 10, 1)?])?);
-    tokio::pin!(writing);
-    tokio::select! { _=&mut writing=>anyhow::bail!("write missed gate"), r=held_gate.wait()=>r?, }
-    let end = Deadline::from_timeout(&Timer, Duration::from_secs(3))?;
-    let reading = store.query(&q, None, end);
-    tokio::pin!(reading);
-    tokio::select! { biased; _=&mut reading=>anyhow::bail!("read skipped owner queue"), ()=std::future::ready(())=>{} }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut read_gate=proxy.gate(Point::Page,Stage::After).await;
-    drop(held_gate.release());
-    confirmed(writing.await?)?;
-    tokio::select! { _=&mut reading=>anyhow::bail!("read missed network gate"), r=read_gate.wait()=>r?, }
-    // A restarted three-second budget would exceed this two-second guard.
-    let result = tokio::time::timeout(Duration::from_secs(2), &mut reading).await?;
-    assert!(matches!(result, Err(Error::Deadline)));
-    drop(read_gate.release());
-    assert_eq!(store.query(&q, None, deadline()?).await?.rows.len(), 1);
-    Ok(())}).await
+    prove("ch-queue-network-deadline", async |f| {
+        let proxy = Relay::new(f.ch).await?;
+        let mut caps = limits()?;
+        caps.max_in_flight = NonZeroU32::MIN;
+        let store = proxy.store(f.pool(3).await?, caps).await?;
+        let d = definition(TENANT)?;
+        register(&store, &d).await?;
+        let q = read_request(&d, 1)?;
+        let mut held_gate = proxy.gate(Point::RawInsert, Stage::After).await;
+        let writing = write(&store, batch("held", vec![sample(&d, "held", 10, 1)?])?);
+        tokio::pin!(writing);
+        tokio::select! { _=&mut writing=>anyhow::bail!("write missed gate"), r=held_gate.wait()=>r?, }
+        let end = Deadline::from_timeout(&Timer, Duration::from_secs(3))?;
+        let reading = store.query(&q, None, end);
+        tokio::pin!(reading);
+        tokio::select! { biased; _=&mut reading=>anyhow::bail!("read skipped owner queue"), ()=std::future::ready(())=>{} }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut read_gate = proxy.gate(Point::Page, Stage::After).await;
+        drop(held_gate.release());
+        confirmed(writing.await?)?;
+        tokio::select! { _=&mut reading=>anyhow::bail!("read missed network gate"), r=read_gate.wait()=>r?, }
+        // A restarted three-second budget would exceed this two-second guard.
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut reading).await?;
+        assert!(matches!(result, Err(Error::Deadline)));
+        drop(read_gate.release());
+        assert_eq!(store.query(&q, None, deadline()?).await?.rows.len(), 1);
+        Ok(())
+    })
+    .await
 }
