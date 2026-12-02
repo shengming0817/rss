@@ -143,7 +143,6 @@ pub fn credential_keys() -> Arc<CredentialKeys> {
 #[allow(clippy::unwrap_used, reason = "valid fixture configuration")]
 pub fn service_on(authority: Authority, keys: Arc<CredentialKeys>) -> Federation {
     Federation::new(
-        rss_identity_core::groups::GroupFactsMaxAge::new(300).unwrap(),
         authority,
         StateSigner::new([7; 32], "https://identity.example.test").unwrap(),
         FederationConfig {
