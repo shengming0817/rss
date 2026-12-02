@@ -74,17 +74,18 @@ async fn audit_conflict_rolls_back_the_chain_and_verified_read_checks_the_row() 
         let window = verify().await?;
         assert_eq!(window.records().len(), 1);
         assert_eq!(window.records()[0].sequence(), Sequence::new(0));
-        sqlx::query(
-            "UPDATE rss_audit.records SET recorded_at=recorded_at+1 WHERE event_id='linked'",
-        )
-        .execute(&db.admin)
-        .await?;
-        assert!(matches!(verify().await, Err(Error::StorageContract)));
-        sqlx::query(
-            "UPDATE rss_audit.records SET recorded_at=recorded_at-1 WHERE event_id='linked'",
-        )
-        .execute(&db.admin)
-        .await?;
+        let recorded_at = fresh.recorded_at().unix_seconds();
+        let position = i64::try_from(first.record().position())?;
+        for (source, event, time) in [
+            ("other-source", "linked", recorded_at),
+            ("message", "other-event", recorded_at),
+            ("message", "linked", recorded_at + 1),
+        ] {
+            set_metadata(db, position, source, event, time).await?;
+            assert!(matches!(verify().await, Err(Error::StorageContract)));
+            set_metadata(db, position, "message", "linked", recorded_at).await?;
+            assert_eq!(verify().await?.records().len(), 1);
+        }
         sqlx::query("UPDATE rss_audit.records SET ledger_sequence=1 WHERE event_id='linked'")
             .execute(&db.admin)
             .await?;
@@ -99,4 +100,26 @@ async fn audit_conflict_rolls_back_the_chain_and_verified_read_checks_the_row() 
         Ok(())
     })
     .await
+}
+
+async fn set_metadata(
+    db: &pg::Database,
+    position: i64,
+    source: &str,
+    event: &str,
+    time: i64,
+) -> anyhow::Result<()> {
+    let result = sqlx::query(
+        "UPDATE rss_audit.records SET source_id=$1, event_id=$2, recorded_at=$3
+        WHERE tenant_id=$4::uuid AND position=$5",
+    )
+    .bind(source)
+    .bind(event)
+    .bind(time)
+    .bind(pg::TENANT)
+    .bind(position)
+    .execute(&db.admin)
+    .await?;
+    assert_eq!(result.rows_affected(), 1);
+    Ok(())
 }
