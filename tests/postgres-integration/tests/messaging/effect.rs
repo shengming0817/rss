@@ -1,4 +1,3 @@
-use crate::db::Db;
 use anyhow::Result;
 use rss_transactional_messaging::{
     fence::ExecutionBinding, message::MessageEnvelope, policy::OperationDeadline, transaction::*,
@@ -41,7 +40,7 @@ impl PgConsumerEffect<Vec<u8>> for Write {
     }
 }
 
-pub async fn table(db: &Db) -> Result<()> {
-    sqlx::raw_sql("CREATE TABLE public.effects(id text PRIMARY KEY); GRANT INSERT ON public.effects TO r5_consumer").execute(&db.owner).await?;
+pub async fn table(owner: &sqlx::PgPool) -> Result<()> {
+    sqlx::raw_sql("CREATE TABLE public.effects(id text PRIMARY KEY); GRANT INSERT ON public.effects TO r5_consumer").execute(owner).await?;
     Ok(())
 }
