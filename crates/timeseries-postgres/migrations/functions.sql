@@ -71,13 +71,13 @@ CREATE TABLE rss_timeseries.summaries (
  delete_from bigint NOT NULL CHECK(delete_from BETWEEN lower(impact) AND hi),
  gap_sensitive boolean NOT NULL CHECK(NOT gap_sensitive OR delete_from<lo),
  dirty boolean NOT NULL DEFAULT false, data bytea NOT NULL,
+ -- Bit width of the positive dependency length, 1..63; each band has a finite upper bound.
+ span_band integer GENERATED ALWAYS AS (length(ltrim((hi-lower(impact))::bit(64)::text,'0'))) STORED,
  PRIMARY KEY(tenant_id,namespace,spec_digest,lo)
 );
 CREATE INDEX summaries_semantics ON rss_timeseries.summaries(tenant_id,namespace,semantics,lo,hi DESC) WHERE NOT dirty;
 CREATE INDEX summaries_stream_end ON rss_timeseries.summaries
- (tenant_id,namespace,source,generation,series_digest,hi) WHERE NOT dirty;
-CREATE INDEX summaries_stream_span ON rss_timeseries.summaries
- (tenant_id,namespace,source,generation,series_digest,(hi-lower(impact)) DESC) WHERE NOT dirty;
+ (tenant_id,namespace,source,generation,series_digest,span_band,hi) WHERE NOT dirty;
 CREATE INDEX summaries_impact ON rss_timeseries.summaries USING gist (impact) WHERE NOT dirty;
 DO $$ DECLARE n text; BEGIN
  FOREACH n IN ARRAY ARRAY['namespaces','fences','plans','summary_ranges','summaries'] LOOP

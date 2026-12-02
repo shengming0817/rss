@@ -10,7 +10,7 @@ async fn new_chunks_remain_private_and_parent_reads_follow_the_tenant() -> anyho
             vec![sample(&d, "early", 1, v)?, sample(&d, "later", 101, v)?],
         )?;
         if t == TENANT {
-            check_single_slot(&f, &b).await?;
+            check_single_slot(&f, &d, &b).await?;
         } else {
             confirmed(f.write(&b).await?)?;
         }
@@ -18,6 +18,7 @@ async fn new_chunks_remain_private_and_parent_reads_follow_the_tenant() -> anyho
     for (t, v) in [(OTHER, 15), (TENANT, 1)] {
         let d = definition(t)?;
         let q = Authorized::<Query>::verify(&authority(t)?, query(&d, QueryMode::History, 4)?)?;
+        assert_eq!(f.parent_tenants(t).await?, [t, t]);
         let page = f.store.query(&q, None, deadline()?).await?;
         assert_eq!(page.rows.len(), 2);
         assert_eq!(page.rows[1].sample, sample(&d, "later", 101, v)?);

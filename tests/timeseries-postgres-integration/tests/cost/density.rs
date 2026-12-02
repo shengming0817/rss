@@ -62,8 +62,10 @@ async fn dense_raw_and_sparse_buckets_respect_page_and_fold_budgets() -> anyhow:
     )
     .execute(&f.admin)
     .await?;
-    let tight = f.reopen().await?;
-    let err = aggregate(&tight, spec(&d, 10)?, 0, 10).await.unwrap_err();
+    let tight = f.reopen_with_limits(limits()?).await?;
+    let Err(err) = aggregate(&tight, spec(&d, 10)?, 0, 10).await else {
+        anyhow::bail!("oversized body exceeded the requested read budget");
+    };
     assert_eq!(err.downcast_ref::<Error>(), Some(&Error::BudgetExceeded));
     Ok(())
 }

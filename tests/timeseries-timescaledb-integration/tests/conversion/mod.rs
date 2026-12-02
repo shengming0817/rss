@@ -9,11 +9,11 @@ async fn converts_only_whole_chunks_up_to_the_cap_and_preserves_rows() -> anyhow
         .into_iter()
         .collect::<anyhow::Result<Vec<_>>>()?;
     confirmed(f.write(&batch("chunks", samples.clone())?).await?)?;
-    for (format, expected) in [
-        (StorageFormat::Columnstore, 1),
-        (StorageFormat::Columnstore, 1),
-        (StorageFormat::Columnstore, 0),
-        (StorageFormat::Rowstore, 1),
+    for (format, expected, compressed) in [
+        (StorageFormat::Columnstore, 1, 1),
+        (StorageFormat::Columnstore, 1, 2),
+        (StorageFormat::Columnstore, 0, 2),
+        (StorageFormat::Rowstore, 1, 1),
     ] {
         assert_eq!(
             confirmed(
@@ -25,6 +25,8 @@ async fn converts_only_whole_chunks_up_to_the_cap_and_preserves_rows() -> anyhow
         );
         let partial:bool=sqlx::query_scalar("SELECT is_compressed FROM timescaledb_information.chunks WHERE hypertable_schema='rss_timeseries' AND range_start_integer=200").fetch_one(&f.admin).await?;
         assert!(!partial);
+        let physical: i64 = sqlx::query_scalar("SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_schema='rss_timeseries' AND is_compressed").fetch_one(&f.admin).await?;
+        assert_eq!(physical, compressed);
         let q =
             Authorized::<Query>::verify(&authority(TENANT)?, query(&d, QueryMode::History, 4)?)?;
         assert_eq!(

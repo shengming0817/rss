@@ -16,7 +16,7 @@ mod clock;
 pub(crate) use clock::TestClock as Timer;
 #[path = "timeseries_roles.rs"]
 mod roles;
-pub(crate) use roles::{ROLES, TENANT};
+pub(crate) use roles::{GRANTS, ROLES, TENANT};
 pub(crate) const OTHER: &str = "11111111-1111-4111-8111-111111111111";
 pub(crate) fn deadline() -> anyhow::Result<Deadline> {
     Ok(Deadline::from_timeout(&Timer, Duration::from_secs(15))?)
@@ -138,6 +138,7 @@ pub(crate) struct Fixture {
     pub pool: PgPool,
     pub store: PgStore<Timer>,
     pub profile: StorageProfile,
+    caps: Limits,
     pub maintenance: Option<PgPool>,
     _pg: testkit::PgTlsFixture,
     _network: testkit::BridgeNetwork,
@@ -183,13 +184,14 @@ impl Fixture {
             profile.clone(),
             crate::connections(&pool, maintenance.as_ref()),
             Timer,
-            caps,
+            caps.clone(),
             CursorKey::new([17; 32]),
             deadline()?,
         )
         .await?;
         Ok(Self {
             profile,
+            caps,
             admin,
             pool,
             maintenance,
@@ -199,11 +201,14 @@ impl Fixture {
         })
     }
     pub async fn reopen(&self) -> Result<PgStore<Timer>, Error> {
+        self.reopen_with_limits(self.caps.clone()).await
+    }
+    pub async fn reopen_with_limits(&self, caps: Limits) -> Result<PgStore<Timer>, Error> {
         PgStore::new(
             self.profile.clone(),
             crate::connections(&self.pool, self.maintenance.as_ref()),
             Timer,
-            limits().map_err(|_| Error::InvalidInput)?,
+            caps,
             CursorKey::new([17; 32]),
             deadline().map_err(|_| Error::InvalidInput)?,
         )
@@ -234,6 +239,18 @@ impl Fixture {
                     .map_err(|_| Error::InvalidInput)?,
             )
             .await
+    }
+    pub async fn parent_tenants(&self, tenant: &str) -> anyhow::Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await?;
+        let visible = sqlx::query_scalar("SELECT tenant_id::text FROM rss_timeseries.samples")
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(visible)
     }
     pub async fn count(&self) -> anyhow::Result<i64> {
         Ok(

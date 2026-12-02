@@ -149,11 +149,18 @@ provider still owns the truth of durable admission.
 
 ## Proof and examples
 
-For the explicit mixed-write measurement, select `measurement::mixed_write_load` in the
-`pg_storage` test target. Supply `CI_MEASUREMENT` with the baseline revision,
-host configuration and a `load` object containing `pairs`, `large_samples` and
-`concurrency`. Compare candidate and baseline with identical input. The output
-records committed samples per second, elapsed time, small-write p99, sampled process RSS and the effective pool and preparation limits.
+Run the mixed-write measurement on each revision using the same harness, host and workload.
+The first concurrent wave enters the writer while all runtime connections are held. The
+JSON result reports committed samples per second, elapsed time, small-write p99, sampled
+process RSS and effective limits. For example, substitute the accepted baseline SHA and host:
+
+```sh
+CI_MEASUREMENT='{"baseline":"<sha>","load":{"pairs":64,"large_samples":256,"concurrency":8},"configuration":{"host":"<host>","connections":2,"prepare_batches":4,"hold_ms":100}}' \
+  make ci CI_PART=tests CI_FILTER='binary(=pg_storage) and test(=measurement::mixed_write_load)'
+```
+
+Optional `configuration.prepare_bytes` overrides the adapter's minimum preparation budget.
+A run accepts at most 262,144 samples. Ordinary test runs skip this measurement.
 
 The public consumers exercise plain PostgreSQL and the shared and native TimescaleDB profiles.
 `crates/examples` provides `timeseries-install` and `timeseries-pg`; fixture input arrives

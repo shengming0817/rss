@@ -15,6 +15,7 @@ async fn a_reused_backend_enforces_rls_and_readmission_checks_partitions() -> an
         let d = definition(tenant)?;
         let q =
             Authorized::<Query>::verify(&authority(tenant)?, query(&d, QueryMode::History, 4)?)?;
+        assert_eq!(f.parent_tenants(tenant).await?, [tenant]);
         let page = f.store.query(&q, None, deadline()?).await?;
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].sample, sample(&d, "same", 1, value)?);

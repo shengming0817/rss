@@ -28,12 +28,7 @@ pub(super) async fn run(native: bool) -> anyhow::Result<()> {
     input["cursor_key"] = serde_json::to_value([17; 32])?;
     input["deployment"] = deployment.clone();
     install_timescale_example(input).await?;
-    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_timeseries TO ts_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA rss_timeseries TO ts_runtime; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_timeseries TO ts_runtime; REVOKE EXECUTE ON FUNCTION rss_timeseries.integer_now() FROM ts_runtime").execute(&admin).await?;
-    if native {
-        sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_timeseries.project_gauge() FROM ts_runtime")
-            .execute(&admin)
-            .await?;
-    }
+    sqlx::raw_sql(GRANTS).execute(&admin).await?;
     let mut input = testkit::example_process::pg_input(&pg, "ts_runtime", TENANT);
     input["cursor_key"] = serde_json::to_value([17; 32])?;
     input["deployment"] = deployment;

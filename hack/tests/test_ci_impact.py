@@ -820,9 +820,11 @@ pub use cases::shared::Original;
         prepare = adapter + "src/prepare.rs"
         native = adapter + "src/maintain/native.rs"
         txn = adapter + "src/transaction.rs"
+        write = adapter + "src/write.rs"
+        fold = adapter + "src/maintain/recompute.rs"
         shared = "tests/fixtures/timeseries_store.rs"
         events = {}
-        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (prepare, native, txn, shared)],
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (prepare, native, txn, write, fold, shared)],
                             facts, groups, set(), events, old=False)
 
         def risks(path, role):
@@ -830,7 +832,9 @@ pub use cases::shared::Original;
                     if groups[key]["role"] == role and any(row["changed_input"] == path for row in rows)}
 
         self.assertEqual(risks(prepare, "regular"), {
-            "pg.settlement", "timescale.native-admission", "timescale.shared-isolation"})
+            "pg.capacity", "timescale.native-admission", "timescale.shared-isolation"})
+        self.assertTrue({"pg.admission", "pg.settlement", "pg.capacity", "pg.rollup"} <= risks(write, "regular"))
+        self.assertIn("pg.scale-invalidation", risks(fold, "scale"))
         self.assertIn("timescale.native-publication", risks(native, "regular"))
         self.assertNotIn("timescale.shared-isolation", risks(native, "regular"))
         self.assertFalse(risks(native, "scale"))

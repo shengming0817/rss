@@ -44,15 +44,8 @@ async fn install(
     sqlx::query("CREATE EXTENSION IF NOT EXISTS timescaledb")
         .execute(admin)
         .await?;
-    let mut grants = String::from(
-        "GRANT USAGE ON SCHEMA rss_timeseries TO ts_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA rss_timeseries TO ts_runtime; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_timeseries TO ts_runtime; REVOKE EXECUTE ON FUNCTION rss_timeseries.integer_now() FROM ts_runtime;",
-    );
     let dedicated = matches!(p, StorageProfile::TimescaleDedicatedTenant(_));
-    if dedicated {
-        grants
-            .push_str(" REVOKE EXECUTE ON FUNCTION rss_timeseries.project_gauge() FROM ts_runtime");
-    }
-    schema(admin, p, &grants).await?;
+    schema(admin, p, GRANTS).await?;
     if dedicated {
         let owner = PgPoolOptions::new()
             .max_connections(2)
@@ -97,13 +90,18 @@ async fn deployment(name: &str, native: bool) -> anyhow::Result<Fixture> {
     caps.max_prepare_waiters = 0;
     Fixture::open(name, profile, caps).await
 }
-async fn check_single_slot(f: &Fixture, b: &Batch) -> anyhow::Result<()> {
-    let lease = f.pool.acquire().await?;
-    let mut held = Box::pin(f.write(b));
+async fn check_single_slot(f: &Fixture, d: &Definition, b: &Batch) -> anyhow::Result<()> {
+    // This holder yields while encoding; the common PG pool saturation case owns the checkout seam.
+    let input = batch(
+        "preparing",
+        (0..64)
+            .map(|i| sample(d, &format!("held-{i}"), i, 1))
+            .collect::<anyhow::Result<_>>()?,
+    )?;
+    let mut held = Box::pin(f.write(&input));
     tokio::select! {biased; r=&mut held=>anyhow::bail!("unexpected write result {r:?}"),()=std::future::ready(())=>{}}
     assert_eq!(f.write(b).await.err(), Some(Error::Overloaded));
     drop(held);
-    drop(lease);
     let Outcome::Accepted(first) = f.write(b).await? else {
         anyhow::bail!("refused attempt left a receipt")
     };

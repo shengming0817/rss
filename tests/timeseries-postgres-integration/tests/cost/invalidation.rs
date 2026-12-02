@@ -51,6 +51,19 @@ async fn one_new_point_does_bounded_work_among_unrelated_summary_ranges() -> any
         )?,
     )
     .await?;
+    // This valid second resolution has a long span but never covers the late point.
+    complete(
+        &f.store,
+        plan(
+            "wide",
+            MaintenanceAction::Recompute {
+                spec: spec(&d, 100_000)?,
+                window: window(100_000, 200_000)?,
+            },
+            1,
+        )?,
+    )
+    .await?;
     let mut measures = Vec::new();
     for (lo, hi) in [(1, 100), (101, 10000)] {
         sqlx::query("INSERT INTO rss_timeseries.summaries SELECT tenant_id,namespace,spec_digest,semantics,source,generation,series_digest,subject,resource,key,i*10,i*10+10,int8range(i*10,i*10+10,'[)'),i*10,false,false,data FROM rss_timeseries.summaries CROSS JOIN generate_series($1::bigint,$2::bigint)i WHERE lo=0").bind(i64::from(lo)).bind(i64::from(hi)).execute(&f.admin).await?;

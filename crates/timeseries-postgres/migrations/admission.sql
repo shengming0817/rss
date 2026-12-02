@@ -26,7 +26,7 @@ BEGIN
      OR cardinality(definition_digests) IS DISTINCT FROM cardinality(definitions)
   THEN RAISE EXCEPTION USING ERRCODE='TS002',MESSAGE='invalid batch arrays'; END IF;
 
-  WITH decoded AS MATERIALIZED (
+  WITH RECURSIVE decoded AS MATERIALIZED (
    SELECT u.*, convert_from(raw,'UTF8')::jsonb AS j
    FROM unnest(payloads,sample_digests,series_digests) WITH ORDINALITY AS u(raw,digest,series_hash,ord)
   ), input AS MATERIALIZED (
@@ -88,21 +88,24 @@ BEGIN
   ), affected AS MATERIALIZED (
    SELECT series_hash,range_agg(int8range(at_time,at_time+1,'[)')) AS changes
    FROM admitted GROUP BY series_hash
-  ), bounded AS MATERIALIZED (
-   -- FORCE RLS prevents pushing the range overlap operator into a GiST scan.
-   -- The longest clean dependency span bounds candidate ends even for predecessor-sensitive folds.
-   SELECT a.*, (SELECT m.hi-lower(m.impact) FROM rss_timeseries.summaries m
-    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,a.series_hash)
-      AND NOT m.dirty ORDER BY m.hi-lower(m.impact) DESC LIMIT 1) AS span
-   FROM affected a
+  ), bands(series_hash,changes,band) AS (
+   -- FORCE RLS prevents pushing range overlap into GiST. Visit only occupied
+   -- length bands by seeking the next index key, including when a series has no summaries.
+   SELECT series_hash,changes,0 FROM affected
+   UNION ALL
+   SELECT b.series_hash,b.changes,next.span_band FROM bands b CROSS JOIN LATERAL (
+    SELECT m.span_band FROM rss_timeseries.summaries m
+    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,b.series_hash)
+      AND NOT m.dirty AND m.span_band>b.band ORDER BY m.span_band LIMIT 1
+   ) next
   ), dirtied AS (
    UPDATE rss_timeseries.summaries target SET dirty=true
-   FROM bounded a CROSS JOIN LATERAL unnest(a.changes) w(r)
+   FROM bands a CROSS JOIN LATERAL unnest(a.changes) w(r)
    CROSS JOIN LATERAL (
     SELECT m.ctid FROM rss_timeseries.summaries m
     WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,a.series_hash)
-      AND NOT m.dirty AND m.hi>lower(w.r)
-      AND m.hi<=upper(w.r)-1+least(a.span,9223372036854775807-(upper(w.r)-1))
+      AND a.band>0 AND NOT m.dirty AND m.span_band=a.band AND m.hi>lower(w.r)
+      AND m.hi<=upper(w.r)-1+least(9223372036854775807 >> (63-a.band),9223372036854775807-(upper(w.r)-1))
       AND m.impact && w.r
     -- Keep the index probe parameterized by this disjoint range.
     OFFSET 0

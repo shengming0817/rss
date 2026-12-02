@@ -4,7 +4,7 @@ async fn dedicated_store_binds_tenant_owner_and_physical_constraint() -> anyhow:
     let f = deployment("ts-native-identity", true).await?;
     let d = definition(TENANT)?;
     f.register(&d).await?;
-    check_single_slot(&f, &batch("seed", vec![sample(&d, "first", 1, 4)?])?).await?;
+    check_single_slot(&f, &d, &batch("seed", vec![sample(&d, "first", 1, 4)?])?).await?;
     let foreign = definition(OTHER)?;
     assert_eq!(
         f.write(&batch("foreign", vec![sample(&foreign, "first", 1, 9)?])?)

@@ -11,7 +11,7 @@ inputs = ["src/maintain/native.rs", "src/timescale/native.sql"]
 */
 #[path = "../../fixtures/timeseries_roles.rs"]
 mod roles;
-use roles::{ROLES, TENANT};
+use roles::{GRANTS, ROLES, TENANT};
 use std::time::Duration;
 mod examples;
 

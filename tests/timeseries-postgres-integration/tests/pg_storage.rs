@@ -9,8 +9,14 @@ test_inputs = ["tests/admission/"]
 id = "pg.settlement"
 owner_package = "rss-timeseries-postgres"
 namespace = "settlement"
-inputs = ["src/write.rs", "src/prepare.rs", "src/prepare/"]
+inputs = ["src/write.rs", "src/write/"]
 test_inputs = ["tests/settlement/"]
+[[risk_group]]
+id = "pg.capacity"
+owner_package = "rss-timeseries-postgres"
+namespace = "capacity"
+inputs = ["src/write.rs", "src/prepare.rs", "src/prepare/"]
+test_inputs = ["tests/capacity/"]
 [[risk_group]]
 id = "pg.isolation"
 owner_package = "rss-timeseries-postgres"
@@ -27,7 +33,7 @@ test_inputs = ["tests/pages/"]
 id = "pg.rollup"
 owner_package = "rss-timeseries-postgres"
 namespace = "rollup"
-inputs = ["src/aggregate.rs", "src/aggregate/", "src/maintain/recompute.rs", "src/read.rs", "src/read/query.rs"]
+inputs = ["src/write.rs", "src/write/", "src/aggregate.rs", "src/aggregate/", "src/maintain/recompute.rs", "src/read.rs", "src/read/query.rs"]
 test_inputs = ["tests/rollup/"]
 [[risk_group]]
 id = "pg.lifecycle"
@@ -48,7 +54,7 @@ id = "pg.scale-invalidation"
 owner_package = "rss-timeseries-postgres"
 role = "scale"
 namespace = "cost::invalidation"
-scale_inputs = ["src/write.rs", "src/write/", "migrations/admission.sql", "migrations/functions.sql", "migrations/tables.sql"]
+scale_inputs = ["src/write.rs", "src/write/", "src/aggregate.rs", "src/maintain/recompute.rs", "migrations/admission.sql", "migrations/functions.sql", "migrations/tables.sql"]
 test_inputs = ["tests/cost/invalidation.rs", "tests/cost/mod.rs"]
 scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
 [[risk_group]]
@@ -71,6 +77,7 @@ mod fixture;
 use fixture::*;
 
 mod admission;
+mod capacity;
 mod cost;
 mod isolation;
 mod lifecycle;
@@ -86,7 +93,12 @@ async fn install(
     p: &StorageProfile,
     _base: &PgConnectOptions,
 ) -> anyhow::Result<Option<PgPool>> {
-    schema(admin,p,"SELECT rss_timeseries.create_partition(0,100); GRANT USAGE ON SCHEMA rss_timeseries TO ts_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA rss_timeseries TO ts_runtime; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_timeseries TO ts_runtime; REVOKE EXECUTE ON FUNCTION rss_timeseries.create_partition(bigint,bigint) FROM ts_runtime").await?;
+    schema(
+        admin,
+        p,
+        &format!("SELECT rss_timeseries.create_partition(0,100); {GRANTS}"),
+    )
+    .await?;
     Ok(None)
 }
 fn connections(pool: &PgPool, _: Option<&PgPool>) -> StoreConnections {

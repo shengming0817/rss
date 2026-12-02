@@ -62,29 +62,50 @@ async fn lost_commit_ack_recovers_exact_receipt_on_new_connection() -> anyhow::R
 }
 
 #[tokio::test]
-async fn saturated_pool_rejects_before_persistence_then_drains() -> anyhow::Result<()> {
-    let mut caps = limits()?;
-    caps.max_prepare_batches = NonZeroU32::MIN;
-    caps.max_prepare_waiters = 0;
-    let f = Fixture::open("pg-ts-overload", StorageProfile::PostgreSQL, caps).await?;
+async fn deadline_crossed_during_admission_cannot_commit_the_waiting_write() -> anyhow::Result<()> {
+    use rss_request_context::Clock;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Shift(Arc<AtomicBool>);
+    impl Clock for Shift {
+        fn now(&self) -> std::time::Instant {
+            Timer.now() + Duration::from_secs(if self.0.load(Ordering::SeqCst) { 60 } else { 0 })
+        }
+    }
+    let f = postgres("pg-ts-expired-transaction").await?;
     let d = definition(TENANT)?;
     f.register(&d).await?;
-    let holder = batch("held", vec![sample(&d, "held", 2, 1)?])?;
-    let next = batch("next", vec![sample(&d, "next", 3, 1)?])?;
-    let lease = f.pool.acquire().await?;
-    let mut active = Box::pin(f.write(&holder));
-    tokio::select! {biased; result=&mut active=>anyhow::bail!("write passed held connection: {result:?}"),()=std::future::ready(())=>{}}
-    assert_eq!(f.write(&next).await.err(), Some(Error::Overloaded));
-    drop(active);
-    drop(lease);
-    assert_eq!(f.count().await?, 0);
-    for b in [holder, next] {
-        let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&b)?)?;
-        assert!(matches!(
-            f.store.receipt(&q, deadline()?).await?,
-            Lookup::NotVisible
-        ));
-        assert!(matches!(f.write(&b).await?,Outcome::Accepted(r) if r.new_samples()==1));
-    }
+    let shifted = Arc::new(AtomicBool::new(false));
+    let store = PgStore::new(
+        f.profile.clone(),
+        StoreConnections::Runtime(f.pool.clone()),
+        Shift(shifted.clone()),
+        limits()?,
+        CursorKey::new([17; 32]),
+        deadline()?,
+    )
+    .await?;
+    let mut gate = f.admin.begin().await?;
+    sqlx::query("SELECT 1 FROM rss_timeseries.definitions FOR UPDATE")
+        .execute(&mut *gate)
+        .await?;
+    let b = batch("waiting", vec![sample(&d, "deadline", 1, 2)?])?;
+    let request = Authorized::<Batch>::verify(&authority(TENANT)?, b.clone())?;
+    let release = async {
+        f.pid_waiting("transactionid", "%admit_batch%").await?;
+        shifted.store(true, Ordering::SeqCst);
+        gate.commit().await?;
+        anyhow::Ok(())
+    };
+    let (result, ()) = tokio::try_join!(
+        async { anyhow::Ok(store.write(&request, deadline()?).await?) },
+        release
+    )?;
+    assert!(matches!(result, Outcome::Unknown));
+    // Retrying behind the same stream lock observes the durable result after quarantine.
+    assert!(matches!(f.write(&b).await?, Outcome::Accepted(r) if r.new_samples()==1));
+    assert_eq!(f.count().await?, 1);
     Ok(())
 }
