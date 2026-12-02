@@ -1,6 +1,8 @@
 //! Matched arrival schedule, in a fresh database for each load and repetition.
 use super::*;
-use rss_timeseries::measurement;
+use rss_timeseries::measurement::{self, CapacitySample, PreparationWait};
+#[path = "../../../../crates/timeseries/tests/fixtures/preparation_wait.rs"]
+mod preparation_wait;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -154,37 +156,6 @@ async fn byte_blocked_probes() -> anyhow::Result<()> {
     Ok(())
 }
 
-// The runtime records constant-size transitions. Replay them after all tasks
-// settle, so measurement does not add a waiter scan to the capacity mutex.
-fn wait_parts(
-    samples: &[measurement::CapacitySample],
-    wait: &measurement::PreparationWait,
-) -> [Duration; 4] {
-    let mut parts = [Duration::ZERO; 4];
-    let first = samples
-        .partition_point(|s| s.at <= wait.queued)
-        .saturating_sub(1);
-    let mut from = wait.queued;
-    for (i, s) in samples[first..].iter().enumerate() {
-        if from >= wait.granted {
-            break;
-        }
-        let until = samples
-            .get(first + i + 1)
-            .map_or(wait.granted, |s| s.at.min(wait.granted));
-        let reason = if s.slots == 0 {
-            0
-        } else if s.bytes < wait.weight {
-            1
-        } else {
-            2
-        };
-        parts[reason] += until - from;
-        from = until;
-    }
-    parts[3] = wait.resumed - wait.granted;
-    parts
-}
 fn waiting_cost(report: &measurement::Report, slots: usize) -> anyhow::Result<()> {
     let samples = &report.capacity_samples;
     let mut peak_partial = 0;
@@ -217,7 +188,7 @@ fn waiting_cost(report: &measurement::Report, slots: usize) -> anyhow::Result<()
             } else {
                 2
             }] += 1;
-            let parts = wait_parts(samples, w);
+            let parts = preparation_wait::wait_parts(samples, w);
             assert_eq!(parts.iter().sum::<Duration>(), w.resumed - w.queued);
             for (total, part) in totals.iter_mut().zip(parts) {
                 *total += part;
@@ -232,30 +203,4 @@ fn waiting_cost(report: &measurement::Report, slots: usize) -> anyhow::Result<()
         );
     }
     Ok(())
-}
-
-#[test]
-fn wait_attribution_splits_resource_changes_and_wakeup() {
-    let start = Timer.now();
-    let at = |n| start + Duration::from_millis(n);
-    let samples = [(0, 0, 0), (2, 1, 1), (5, 1, 4), (9, 0, 0)].map(|(n, slots, bytes)| {
-        measurement::CapacitySample {
-            at: at(n),
-            slots,
-            bytes,
-            queued: 1,
-            granted: 0,
-        }
-    });
-    let w = measurement::PreparationWait {
-        class: Some("small"),
-        weight: 3,
-        queued: start,
-        granted: at(9),
-        resumed: at(14),
-    };
-    assert_eq!(
-        wait_parts(&samples, &w),
-        [2, 3, 4, 5].map(Duration::from_millis)
-    );
 }

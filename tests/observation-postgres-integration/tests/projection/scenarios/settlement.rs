@@ -164,10 +164,13 @@ async fn assert_durable(
         );
     }
     assert!(
-        tokio::time::timeout(GUARD, values(f, execution.scope().generation(), "inside"))
-            .await
-            .context("timed out inspecting the read model")??
-            .is_empty()
+        tokio::time::timeout(
+            GUARD,
+            values(f, TENANT, execution.scope().generation(), "inside")
+        )
+        .await
+        .context("timed out inspecting the read model")??
+        .is_empty()
     );
     Ok(())
 }

@@ -453,6 +453,7 @@ async fn lost_real_response_and_pre_registration_late_request() -> anyhow::Resul
         f.ch.sql("SELECT count() FROM rss_ts_ch.raw").await?.trim(),
         "0"
     );
+    assert!(f.read(&d).await?.rows.is_empty());
     Ok(())
 }
 

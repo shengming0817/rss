@@ -10,6 +10,7 @@ use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
+use std::os::unix::process::ExitStatusExt as _;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -437,29 +438,45 @@ async fn recovery_process(
         serde_json::json!({"host":params.host,"port":params.port,"database":params.database,"ca":ca})
     )?;
     for mode in ["before", "after"] {
-        let mut child = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "observation_process_child", "--nocapture"])
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "observation_process_child",
+                "--nocapture",
+            ])
             .env("OBS_FIXTURE_CONFIG", config.path())
             .env("OBS_FIXTURE_MODE", mode)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
             .spawn()?;
-        let observed=tokio::time::timeout(Duration::from_secs(15),async{
+        let observed = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if mode=="after" && matches!(store.lookup(&read_grant(&s)?,&Id::new(mode)?,deadline()).await?,LookupOutcome::Found(_)){break;}
-                if mode=="before"{
-                    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='observation-crash' AND state='idle in transaction' AND query LIKE '%commit_batch%')").fetch_one(admin).await?;
-                    if ready{break;}
+                if let Some(status) = child.try_wait()? {
+                    anyhow::bail!("{mode} worker exited before recovery checkpoint: {status}");
                 }
-                if child.try_wait()?.is_some(){anyhow::bail!("child exited before recovery checkpoint");}
+                let ready = if mode == "before" {
+                    sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='observation-crash' AND state='idle in transaction' AND query LIKE '%commit_batch%')")
+                        .fetch_one(admin).await?
+                } else {
+                    matches!(store.lookup(&read_grant(&s)?, &Id::new(mode)?, deadline()).await?, LookupOutcome::Found(_))
+                };
+                if ready {
+                    return Ok::<(), anyhow::Error>(());
+                }
                 tokio::time::sleep(Duration::from_millis(25)).await;
-            }Ok::<(),anyhow::Error>(())
+            }
         }).await;
-        let killed = child.kill();
-        let waited = child.wait();
-        killed?;
-        waited?;
+        let kill = child.start_kill();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         observed??;
+        kill?;
+        let status = status??;
+        anyhow::ensure!(
+            status.signal() == Some(libc::SIGKILL),
+            "expected worker to be killed, got {status}"
+        );
         let record = store
             .lookup(&read_grant(&s)?, &Id::new(mode)?, deadline())
             .await?;
@@ -475,57 +492,52 @@ async fn recovery_process(
     ));
     Ok(())
 }
-#[test]
-fn observation_process_child() -> anyhow::Result<()> {
-    let Some(path) = std::env::var_os("OBS_FIXTURE_CONFIG") else {
-        return Ok(());
-    }; // reason: only parent invocation owns a database fixture.
+#[tokio::test]
+#[ignore = "spawned and killed by observation_atomic_recovery"]
+async fn observation_process_child() -> anyhow::Result<()> {
+    let path = std::env::var_os("OBS_FIXTURE_CONFIG")
+        .ok_or_else(|| anyhow::anyhow!("missing OBS_FIXTURE_CONFIG"))?;
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let mode = std::env::var("OBS_FIXTURE_MODE")?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let host = config["host"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("host"))?;
-            let database = config["database"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("database"))?;
-            let port = u16::try_from(
-                config["port"]
-                    .as_u64()
-                    .ok_or_else(|| anyhow::anyhow!("port"))?,
-            )?;
-            let ca = config["ca"].as_str().ok_or_else(|| anyhow::anyhow!("ca"))?;
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(
-                    PgConnectOptions::new()
-                        .host(host)
-                        .port(port)
-                        .database(database)
-                        .username("obs_runtime")
-                        .password("fixture-only")
-                        .ssl_mode(PgSslMode::VerifyFull)
-                        .ssl_root_cert_from_pem(ca.as_bytes().to_vec())
-                        .application_name("observation-crash"),
-                )
-                .await?;
-            let store = PgStore::new(pool, Timer, deadline()).await?;
-            let s = scope(
-                "00000000-0000-0000-0000-000000000004",
-                "registration",
-                "source",
-                "epoch",
-            )?;
-            if mode == "before" {
-                store.inject_next_fault(Fault::CommitPending);
-            }
-            store.receive(&snapshot(&s, &mode, 1)?, deadline()).await?;
-            std::future::pending::<()>().await;
-            Ok::<(), anyhow::Error>(())
-        })
+    let host = config["host"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("host"))?;
+    let database = config["database"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("database"))?;
+    let port = u16::try_from(
+        config["port"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("port"))?,
+    )?;
+    let ca = config["ca"].as_str().ok_or_else(|| anyhow::anyhow!("ca"))?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            PgConnectOptions::new()
+                .host(host)
+                .port(port)
+                .database(database)
+                .username("obs_runtime")
+                .password("fixture-only")
+                .ssl_mode(PgSslMode::VerifyFull)
+                .ssl_root_cert_from_pem(ca.as_bytes().to_vec())
+                .application_name("observation-crash"),
+        )
+        .await?;
+    let store = PgStore::new(pool, Timer, deadline()).await?;
+    let s = scope(
+        "00000000-0000-0000-0000-000000000004",
+        "registration",
+        "source",
+        "epoch",
+    )?;
+    if mode == "before" {
+        store.inject_next_fault(Fault::CommitPending);
+    }
+    store.receive(&snapshot(&s, &mode, 1)?, deadline()).await?;
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 async fn activation_unknown(store: &PgStore<Timer>) -> anyhow::Result<()> {

@@ -1,5 +1,5 @@
 use super::support::*;
-use rss_examples::webhook::{Endpoint, Timer};
+use crate::scenario::{Endpoint, Timer};
 use rss_transactional_messaging::{
     policy::OperationDeadline,
     transport::{PublishOutcome, Publisher},
@@ -56,7 +56,7 @@ async fn tls_identity_policy_and_binding_fail_before_http() -> anyhow::Result<()
     tenant.tenant = "f47ac10b-58cc-4372-a567-0e02b2c3d478".into();
     configs.push(tenant);
     for endpoint in configs {
-        let p = WebhookPublisher::new(endpoint, Timer, Timer, rss_examples::webhook::limits()?);
+        let p = WebhookPublisher::new(endpoint, Timer, Timer, crate::scenario::limits()?);
         assert!(matches!(
             p.publish(message.envelope(), deadline()).await,
             PublishOutcome::DefinitelyNotPublished(_)
@@ -69,7 +69,7 @@ async fn tls_identity_policy_and_binding_fail_before_http() -> anyhow::Result<()
     ] {
         let mut endpoint = receiver.endpoint.clone();
         endpoint.url = url.into();
-        let p = WebhookPublisher::new(endpoint, Timer, Timer, rss_examples::webhook::limits()?);
+        let p = WebhookPublisher::new(endpoint, Timer, Timer, crate::scenario::limits()?);
         assert!(matches!(
             p.publish(message.envelope(), deadline()).await,
             PublishOutcome::DefinitelyNotPublished(_)
@@ -201,7 +201,7 @@ async fn rotation_produces_two_valid_signatures() -> anyhow::Result<()> {
         },
         Timer,
         Timer,
-        rss_examples::webhook::limits()?,
+        crate::scenario::limits()?,
     );
     assert!(matches!(
         publisher
@@ -278,7 +278,7 @@ async fn every_attempt_reauthorizes_and_authorization_deadline_cancels_work() ->
         },
         Timer,
         Timer,
-        rss_examples::webhook::limits()?,
+        crate::scenario::limits()?,
     );
     let pending = message("reauthorize")?;
     assert!(matches!(

@@ -454,42 +454,115 @@ def fixture_readers(root: Path, revision: str, path: str, roots, macro_sources: 
     return readers
 
 
-WEBHOOK = "rss-transactional-messaging-webhook"
 MESSAGE_PG = "rss-transactional-messaging-postgres"
 
 
-def adapter_input(path: str) -> str | None:
+TS_PG = "rss-timeseries-postgres"
+TS_CH = "rss-timeseries-clickhouse"
+
+OUTBOX_SCALE_INPUTS = {
+    "crates/testkit/src/containers/postgres.rs",
+    "crates/transactional-messaging-postgres/migrations/install.sql",
+    "crates/transactional-messaging-postgres/src/outbox.rs",
+    "crates/transactional-messaging-postgres/src/outbox_admission.rs",
+    "crates/transactional-messaging-postgres/src/outbox_storage_probe.sql",
+    "crates/transactional-messaging-postgres/src/projection.rs",
+    "crates/transactional-messaging-postgres/src/transaction.rs",
+    "crates/transactional-messaging/src/outbox.rs",
+    "crates/transactional-messaging-runtime/src/relay.rs",
+    "tests/postgres-integration/tests/local_projection.rs",
+    "tests/postgres-integration/tests/local_projection/scale.rs",
+    "tests/postgres-integration/tests/local_projection/claim_progress.rs",
+}
+
+# Anchored Rust test namespaces within the two suite binaries. Keep the
+# shared publication/recovery cases for each narrow ClickHouse selection.
+PG_WRITE = ("writing::", "crash::", "security::", "queries::original_receipt_",
+            "timescale::shared_atomic_", "timescale::native_unknown_", "examples::example_consumer$")
+PG_QUERY = ("queries::", "aggregation::", "lifecycle::",
+            "security::tenant_permissions_partitions_and_drift$", "examples::")
+PG_MAINTAIN = PG_QUERY + ("timescale::",)
+PG_TIMESCALE = ("timescale::", "examples::timescale_")
+
+CH_PUBLISH = ("crash::", "identity_conflict_", "lost_response_", "simultaneous_batches_",
+              "regressions::(revision::|publication_|independent_streams_|successor_)", "examples::")
+CH_PAGE = ("regressions::(pages|snapshots|batch_read)::", "isolation_definition_",
+           "typed_values_", "repeated_recompute_")
+CH_LATE = ("regressions::(invalidation::|admission::|control_cost::|invalidation_budget_)",
+           "recompute_late_", "regressions::snapshots::")
+CH_GUARD = ("transport::", "rejects_broad_policies_", "lifecycle::cancelled_write_")
+CH_PRUNE = ("receipt_expiry_", "pending_write_", "repeated_recompute_", "regressions::monotone_",
+            "regressions::pages::", "regressions::snapshots::", "transport::")
+CH_OWNER = ("lifecycle::", "regressions::batch_read::", "rejects_unsafe_admission_")
+
+# Only known private production inputs qualify. New files, schema, shared
+# drivers and mixed changes retain normal Cargo ownership and complete suites.
+def timeseries_tests(package: str, source: str) -> tuple[str, ...]:
+    if package == TS_PG:
+        if source in {"prepare.rs", "prepare/weights.rs"}:
+            return PG_WRITE
+        if source in {"read.rs", "aggregate/cache.rs", "aggregate/page.rs"}:
+            return PG_QUERY + PG_TIMESCALE
+        if source in {"maintain/prune.rs", "maintain/recompute.rs", "cursor.rs"}:
+            return PG_MAINTAIN
+        if source == "maintain/native.rs":
+            return PG_TIMESCALE + ("lifecycle::", "aggregation::durable_rollup_late_invalidation_and_resumable_fold$",)
+        if source in {"timescale/columnstore.rs", "timescale/install.rs",
+                      "timescale/mod.rs", "timescale/probe.rs", "timescale/native.sql",
+                      "timescale/catalog.sql", "timescale/native_catalog.sql",
+                      "timescale/samples_catalog.sql", "timescale/probe.sql"}:
+            return PG_TIMESCALE
+    if package == TS_CH:
+        if source == "write/publication.rs":
+            return CH_PUBLISH + CH_GUARD + CH_LATE
+        if source in {"write/admission.rs", "write/blocked_sample.sql", "write/reserve_summaries.sql",
+                      "invalidation_targets.sql"}:
+            return CH_PUBLISH + CH_LATE + CH_PAGE
+        if source == "page.rs":
+            return CH_PUBLISH + CH_PAGE + CH_OWNER
+        if source in {"aggregate.rs", "aggregate/boundaries.rs",
+                      "aggregate/raw.rs", "aggregate/objects.rs", "maintain/recompute.rs"}:
+            return CH_PUBLISH + CH_PAGE + CH_LATE + CH_PRUNE
+        if source == "maintain/prune.rs":
+            return CH_PUBLISH + CH_PRUNE + CH_PAGE + CH_LATE
+        if source == "capacity.rs":
+            return CH_PUBLISH + CH_OWNER
+    return ()
+
+
+def is_message_pg_input(path: str) -> bool:
     parent, _, name = path.rpartition("/")
-    if parent == "crates/transactional-messaging-webhook/src" and name in {
-        "binding.rs", "config.rs", "connection.rs", "pool.rs", "publisher.rs", "signature.rs",
-    }:
-        return WEBHOOK
-    if path == "crates/transactional-messaging-postgres/migrations/install.sql" or (
+    return path == "crates/transactional-messaging-postgres/migrations/install.sql" or (
         parent == "crates/transactional-messaging-postgres/src" and name in {
             "transaction.rs", "probe.sql", "outbox_policy_probe.sql", "outbox_storage_probe.sql",
         }
-    ):
-        return MESSAGE_PG
-    return None
+    )
 
 
 def provider_filter(root: Path, packages: set[str], whole: set[str], adapters: set[str],
-                    pg_inputs: set[str]) -> tuple[str, tuple[str, ...]]:
+                    pg_inputs: set[str], timeseries: dict[str, set[str]]) -> tuple[str, tuple[str, ...]]:
     providers = {p for p in packages if p.endswith("-integration")}
     selected = providers & whole
+    narrow = []
     for provider in sorted(providers - whole):
-        if adapters:
-            # Isolate features per consumer. A mixed suite can use the adapter in
-            # any of its targets, including through a helper or a re-export.
-            tree = package_tree(root, provider)
-            if adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE)):
-                selected.add(provider)
+        if not adapters:
+            continue
+        # Features are isolated per consumer. If several changed adapters reach
+        # it, keep the complete provider rather than narrow for only one of them.
+        tree = package_tree(root, provider)
+        used = adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE))
+        own_adapter = "rss-" + provider.removesuffix("-integration")
+        if used == {own_adapter} and own_adapter in timeseries:
+            prefixes = "|".join(sorted(timeseries[own_adapter]))
+            narrow.append(f"(package(={provider}) and test(/^({prefixes})/))")
+        elif used:
+            selected.add(provider)
     inputs = () if "postgres-integration" in selected else tuple(sorted(pg_inputs))
     if inputs:
         selected.add("postgres-integration")
     if selected == providers:
         return "all()", inputs
-    return " or ".join(["not package(/-integration$/)", *(f"package(={p})" for p in sorted(selected))]), inputs
+    return " or ".join(["not package(/-integration$/)", *(f"package(={p})" for p in sorted(selected)), *narrow]), inputs
 
 
 def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], str, tuple[str, ...]]:
@@ -525,6 +598,7 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
         check_fixture_aliases(root, head, {path for status, path in fixtures if status != "D"})
         before, after = set(affected), set(affected)
         whole, adapters, pg_inputs = set(), set(), set()
+        timeseries = {}
         for status, path in changes:
             if is_docs(path) or path in ("Cargo.toml", "Cargo.lock"):
                 continue
@@ -549,17 +623,27 @@ def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], 
                     reason = "unowned-deletion" if status == "D" else "unknown-path"
                     return True, set(), {reason}, "all()", ()
                 (before if status == "D" else after).add(package)
-                adapter = adapter_input(path)
-                if adapter == package:
-                    adapters.add(adapter)
+                source = path.removeprefix(f"crates/{package.removeprefix('rss-')}/src/")
+                groups = timeseries_tests(package, source)
+                if groups:
+                    adapters.add(package)
+                    timeseries.setdefault(package, set()).update(groups)
+                elif package == MESSAGE_PG and is_message_pg_input(path):
+                    adapters.add(package)
                 else:
                     whole.add(package)
         # Removed members can affect surviving callers. Only HEAD packages run.
         surviving = package_closure(before, old_reverse).intersection(reverse)
         packages = package_closure(after | surviving, reverse).intersection(reverse)
         expression, inputs = ("all()", ()) if cargo_changed else provider_filter(
-            current, packages, package_closure(whole, reverse), adapters, pg_inputs)
-        return False, packages, {"package-change"}, expression, inputs
+            current, packages, package_closure(whole, reverse), adapters, pg_inputs, timeseries)
+        reasons = {"package-change"}
+        if any(path in OUTBOX_SCALE_INPUTS or path.startswith((
+            "crates/transactional-messaging-postgres/src/outbox/",
+            "crates/transactional-messaging-runtime/src/relay/",
+        )) for _, path in changes):
+            reasons.add("outbox-scale")
+        return False, packages, reasons, expression, inputs
 
 
 def main() -> None:

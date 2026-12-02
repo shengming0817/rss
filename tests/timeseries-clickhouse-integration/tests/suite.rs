@@ -882,63 +882,6 @@ mod examples {
 }
 
 #[tokio::test]
-async fn revoked_guard_rejects_late_insert_after_prune() -> anyhow::Result<()> {
-    let f = Fixture::new("ch-guard").await?;
-    let d = definition(TENANT)?;
-    f.register(&d).await?;
-    let b = batch("b", vec![sample(&d, "one", 10, 2)?])?;
-    f.store.inject_next_fault(Fault::AfterInsert);
-    assert!(matches!(f.write(&b).await?, Outcome::Unknown));
-    let old: (String,String,String,i64)=sqlx::query_as("SELECT id::text,query_id::text,digest,revision FROM rss_ts_ch.attempts ORDER BY id LIMIT 1").fetch_one(&f.admin).await?;
-    // Persist exactly what an old network request would send, before physical cleanup.
-    let captured =
-        f.ch.sql("SELECT * FROM rss_ts_ch.raw FORMAT JSONEachRow")
-            .await?;
-    confirmed(f.write(&b).await?)?;
-    let spec = Selection::Exact {
-        stream: b.stream().clone(),
-        series: b.samples()[0].input().series.clone(),
-    };
-    f.maintain(
-        "cutoff",
-        MaintenanceAction::AdvanceCutoff {
-            selection: spec.clone(),
-            before: Timestamp::new(100)?,
-        },
-    )
-    .await?;
-    f.maintain(
-        "prune",
-        MaintenanceAction::Prune {
-            selection: spec,
-            raw_before: Timestamp::new(100)?,
-            summaries_before: Timestamp::new(0)?,
-        },
-    )
-    .await?;
-    assert_eq!(
-        f.ch.sql("SELECT count() FROM rss_ts_ch.raw").await?.trim(),
-        "0"
-    );
-    // Replay a late INSERT in the server pipeline: the revoked/missing permit gives zero rows.
-    assert!(
-        !captured.trim().is_empty(),
-        "captured a real stored row before cleanup"
-    );
-    let ddl = "tenant String,namespace String,source String,generation String,sample_id String,series String,subject String,resource String,metric_key String,observed_at Int64,sequence UInt64,received_at Int64,revision Int64,digest String,payload String";
-    let query = format!(
-        "INSERT INTO rss_ts_ch.raw SELECT i.* FROM input('{ddl}') i INNER JOIN rss_ts_ch.active_attempts a ON i.tenant=a.tenant AND i.namespace=a.namespace AND i.revision=a.revision WHERE a.attempt='{}' AND a.query_id='{}' AND a.digest='{}' FORMAT JSONEachRow\n{}",
-        old.0, old.1, old.2, captured
-    );
-    f.ch.sql(&query).await?;
-    assert_eq!(
-        f.ch.sql("SELECT count() FROM rss_ts_ch.raw").await?.trim(),
-        "0"
-    );
-    assert!(f.read(&d).await?.rows.is_empty());
-    Ok(())
-}
-#[tokio::test]
 async fn simultaneous_batches_and_confirmed_receipt_after_ack_loss() -> anyhow::Result<()> {
     let f = Fixture::new("ch-concurrent").await?;
     let d = definition(TENANT)?;

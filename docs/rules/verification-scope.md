@@ -45,12 +45,14 @@
 
 - 普通 PR 验证改动所属 Cargo 包、其仓内反向依赖及必要 T2。移动文件覆盖旧、新路径的使用方，复制文件按新增目标选择。
 - 包级闭包内按各集成包实际启用的依赖选必要 T2。Webhook 私有实现运行签名 HTTPS、实际对端与 PG 发布终态；消息 PG 事务和安装 SQL 运行实际消费包的完整入口。共用容器驱动的混合包保留全部 T2。
+- Outbox PG 的跨窗口结算和实际执行计划属于常规证明。完整清空、领取 profile、稀疏到期和长租约前缀由领取、索引、扫描预算、PG fixture 镜像或专项输入改动触发。测量输出随成功测试显示，使用 `NEXTEST_SUCCESS_OUTPUT=final make ci CI_PART=tests CI_FILTER='binary(=local_projection) and test(/^outbox_partition_head_scale/)'` 复跑整组，或按精确测试名选择其中一项。
+- 时序 adapter 的已知私有输入按真实接缝细选。PG 覆盖写入恢复、查询聚合、维护与 Timescale profile；ClickHouse 保留双库发布恢复，并按读页版本、迟到写、旧许可撤销、物理清理与共享容量选取专项。共享输入或无法细分时运行相关整包。
 - 通用 PG 套件的共享 fixture 依据本次归档编译时 rustc 记录的源文件选择目标，覆盖直接和间接引用；缺少归属证据时运行整包。归档 manifest 列出本次可运行的测试。
 - 成员 manifest 归所属包。新增 workspace 成员及专用锁记录时选择新增包；共享依赖声明或锁定解析改变时纳入实际受影响的已有包。
   独立消费验证由对应能力持有。共享 fixture 按变更前后引用它的测试包选择。
 - 仅修改选包器、其回归测试和已识别文档时，运行 CI 脚本测试，Cargo 选包为空；混合提交按其余变更选择包。
 - 工具链、workspace 全局编译设置或全局构建与测试输入改变，或无法确定文件归属、解析依赖时，回退全工作区。
-- 全工作区回退、develop 和显式 full 执行完整测试与 80% 行覆盖率门禁；affected 不判定全工作区覆盖率。
+- 全工作区回退、develop 和显式 full 执行完整常规测试与 80% 行覆盖率门禁；Outbox 规模实验按上述输入选择，未知影响时纳入；affected 不判定全工作区覆盖率。
 - 范围与深度独立：deny 属于 develop 或显式 full；SemVer 由同一选择器按明确兼容承诺及影响闭包独立选择，
   PR/develop 使用 affected，显式 full 检查全部适用受保护包。未知影响保守扩大适用范围，不创建实验包兼容承诺。
 - 不设置人为 CI 总时限；测试与资源操作保持有界等待。performance 须另有明确验证需求。

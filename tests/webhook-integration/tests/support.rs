@@ -1,7 +1,7 @@
+use crate::scenario::{Endpoint, Timer};
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac as _};
-use rss_examples::webhook::{Endpoint, Timer};
 use rss_request_context::TenantId;
 use rss_transactional_messaging::{outbox::PendingMessage, policy::OperationDeadline};
 use rss_transactional_messaging_webhook::*;
@@ -158,7 +158,7 @@ impl Receiver {
             self.endpoint.clone(),
             Timer,
             Timer,
-            rss_examples::webhook::limits()?,
+            crate::scenario::limits()?,
         ))
     }
     pub fn assert_no_request(&mut self) -> anyhow::Result<()> {
@@ -321,7 +321,7 @@ async fn read_request(
     })
 }
 pub fn message(id: &str) -> anyhow::Result<PendingMessage<Vec<u8>>> {
-    rss_examples::webhook::message(TenantId::parse(TENANT)?, id)
+    crate::scenario::message(TenantId::parse(TENANT)?, id)
 }
 pub fn deadline() -> OperationDeadline {
     OperationDeadline::from_remaining(Duration::from_secs(2))

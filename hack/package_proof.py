@@ -303,6 +303,23 @@ def inline_table(value):
     return "{ " + ", ".join(f"{json.dumps(key)} = {json.dumps(item)}" for key, item in value.items()) + " }"
 
 
+def dependency_tables(dependencies, allowed):
+    lines = ['[dependencies]']
+    for name, dependency in dependencies.items():
+        dependency = dict(dependency)
+        if name in allowed:
+            dependency.pop("path", None)
+            manifest = tomllib.loads((allowed[name] / "Cargo.toml").read_text())
+            version = manifest["package"]["version"]
+            if version == {"workspace": True}:
+                version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+            dependency["version"] = "=" + version
+        lines.append(f'{json.dumps(name)} = {inline_table(dependency)}')
+    lines.append('[patch.crates-io]')
+    lines += [f'{json.dumps(name)} = {{ path = {json.dumps(str(path))} }}' for name, path in sorted(allowed.items())]
+    return lines
+
+
 def consumer(directory, features, dependencies, allowed):
     directory.mkdir()
     shutil.copytree(ROOT / "crates/examples/src", directory / "src")
@@ -310,15 +327,7 @@ def consumer(directory, features, dependencies, allowed):
     lines = ['[package]', 'name = "rss-examples"', 'version = "0.1.0"', 'edition = "2024"', 'autobins = false', 'default-run = "rss-examples"', '[workspace]', 'resolver = "2"', '[features]', 'default = ' + json.dumps(sorted(features))]
     declared = tomllib.loads((ROOT / "crates/examples/Cargo.toml").read_text())["features"]
     lines += [f'{json.dumps(feature)} = []' for feature in sorted(set(declared) - {"default"})]
-    lines += ['[dependencies]']
-    for name, dependency in dependencies.items():
-        dependency = dict(dependency)
-        if name in allowed:
-            dependency.pop("path", None)
-            dependency["version"] = "=" + dependency["version"].lstrip("=")
-        lines.append(f'{json.dumps(name)} = {inline_table(dependency)}')
-    lines.append('[patch.crates-io]')
-    lines += [f'{json.dumps(name)} = {{ path = {json.dumps(str(path))} }}' for name, path in sorted(allowed.items())]
+    lines += dependency_tables(dependencies, allowed)
     lines += ['[[bin]]', 'name = "rss-examples"', 'path = "src/main.rs"']
     targets = tomllib.loads((ROOT / "crates/examples/Cargo.toml").read_text()).get("bin", [])
     for target in targets:

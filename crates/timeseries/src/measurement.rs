@@ -203,3 +203,36 @@ impl<W: Write> Write for Count<W> {
         self.writer.flush()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/fixtures/preparation_wait.rs"]
+mod preparation_wait;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wait_attribution_splits_resource_changes_and_wakeup() {
+        let start = observed_now();
+        let at = |n| start + Duration::from_millis(n);
+        let samples =
+            [(0, 0, 0), (2, 1, 1), (5, 1, 4), (9, 0, 0)].map(|(n, slots, bytes)| CapacitySample {
+                at: at(n),
+                slots,
+                bytes,
+                queued: 1,
+                granted: 0,
+            });
+        let w = PreparationWait {
+            class: Some("small"),
+            weight: 3,
+            queued: start,
+            granted: at(9),
+            resumed: at(14),
+        };
+        assert_eq!(
+            preparation_wait::wait_parts(&samples, &w),
+            [2, 3, 4, 5].map(Duration::from_millis)
+        );
+    }
+}
