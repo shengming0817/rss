@@ -106,9 +106,7 @@ async fn adopt<C: Clock>(pool: sqlx::PgPool, clock: C, deadline: Deadline)
 }
 ```
 
-`integration` enables settlement fault injection and, with `projection`, task-scoped read cost measurements. Default features are empty. Real TLS
-PostgreSQL tests live in `observation-postgres-integration --test receive`, including concurrency, RLS,
-ACK loss, cursor atomicity and real worker-process kill/recovery. `hack/observation-package-proof.py`
+`hack/observation-package-proof.py`
 consumes actual extracted package artifacts in separate core, base adapter, Source-only and PostgreSQL-bridge workspaces.
 
 ref: launchbadge/sqlx sqlx-core/src/transaction.rs@v0.9.0
@@ -198,10 +196,6 @@ it does not depend on workspace sibling paths. `crates/examples/src/observation/
 consumer-owned assets maintained in the non-published repository examples and copied from the same revision by the proof runner;
 no Inventory, source precedence, device authentication or compliance policy enters the component.
 
-Real PostgreSQL T2 in `observation-postgres-integration --test projection` proves ordered
-visibility/rollback, large references, multi-source/tenant/registration/epoch separation, tenant admission at exhaustion, atomic effect/checkpoint recovery and worker-process kill after staged SQL.
-The page-cost tests cover all three report shapes by default. For per-phase process memory, run one
-exact cost test per fresh process with `RSS_OBSERVATION_RSS=1` and `RSS_OBS_SHAPE=small|large|mixed`.
 Package proof consumes core, base adapter, Source-only and PostgreSQL-bridge compositions from
 exact `.crate` files; the Source-only closure rejects the concrete Projection PostgreSQL adapter.
 

@@ -207,7 +207,7 @@ members = [
         if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
             raise AssertionError(f"selector stdout is not one JSON line: {raw!r}")
         decision = json.loads(raw)
-        if set(decision) != {"full", "packages", "reasons", "filter", "pg_inputs"}:
+        if set(decision) != {"full", "packages", "reasons", "risk_groups"}:
             raise AssertionError(f"unexpected schema/order: {decision!r}")
         if type(decision["full"]) is not bool:
             raise AssertionError(f"full is not bool: {decision!r}")
@@ -220,7 +220,7 @@ members = [
             if values != sorted(set(values)):
                 raise AssertionError(f"{key} is not sorted and unique: {decision!r}")
         if decision["full"]:
-            if decision["packages"] or not decision["reasons"] or decision["filter"] != "all()":
+            if decision["packages"] or not decision["reasons"]:
                 raise AssertionError(f"invalid full decision: {decision!r}")
         return raw, decision
 
@@ -777,83 +777,73 @@ pub use cases::shared::Original;
         _, decision = self.repo.select(head=head)
         self.assert_decision(decision, full=True, packages=[], reason="unknown-fixture-owner")
 
-    def test_actual_provider_inputs_select_their_consumers(self):
-        archive = RSS_ROOT / "tests/archive-integration/tests/archive.rs"
-        include = re.search(r'#\[path = "([^"]+)"\]\s*mod support;', archive.read_text())
-        path = (archive.parent / include.group(1)).resolve().relative_to(RSS_ROOT).as_posix()
+    def test_actual_consumer_profiles(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(impact)
-        def select(*changes, scale=False):
-            with patch.object(impact, "changed_paths", return_value=changes):
-                full, packages, reasons, expression, inputs = impact.select(RSS_ROOT, "HEAD", "HEAD")
-            self.assertFalse(full)
-            self.assertEqual("outbox-scale" in reasons, scale)
-            return packages, expression, inputs
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        cases = {
+            "crates/observation-postgres/src/lib.rs": {"observation-postgres"},
+            "crates/reconcile-postgres/src/lib.rs": {"reconcile-postgres"},
+            "crates/device-command-postgres/src/lib.rs": {"device-command-postgres"},
+            "crates/projection-postgres/src/lib.rs": {"observation-postgres", "projection-postgres"},
+            "crates/transactional-messaging-postgres/migrations/install.sql": {
+                "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
+            "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
+            "crates/mqtt/src/outbox.rs": {"mqtt"},
+            "tests/webhook-integration/tests/postgres.rs": {"webhook"},
+            "tests/identity-oidc-integration/tests/cases/jwks_rotation.rs": {"identity-oidc"},
+        }
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in cases], facts, groups, set(), events, old=False)
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
+                          for e in triggers if e["changed_input"] == path}
+                self.assertEqual(actual, expected)
+        for source, expected in [('tests/webhook-integration/tests/postgres.rs', {'webhook.postgres','webhook.examples'}),
+                                 ('tests/identity-oidc-integration/tests/cases/jwks_rotation.rs', {'oidc.cache','oidc.jwks_rotation'})]:
+            self.assertEqual({groups[k]['id'] for k, rows in events.items() if any(e['changed_input'] == source for e in rows)}, expected)
+        self.assertTrue(any(groups[key]["id"] == "mqtt.examples" and any(e["changed_input"] == "crates/mqtt/src/outbox.rs" for e in rows)
+                            for key, rows in events.items()))
+        self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
+                                                                          for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
 
-        packages, expression, inputs = select(("M", path))
-        self.assertEqual(packages, {"archive-integration", "postgres-integration", "webhook-integration"})
-        self.assertEqual(expression, "all()")
-        self.assertEqual(set(inputs), {f"tests/postgres-integration/tests/{name}.rs"
-                                       for name in ("dr", "local_projection", "recovery")})
-
-        webhook = "crates/transactional-messaging-webhook/src/signature.rs"
-        transaction = "crates/transactional-messaging-postgres/src/transaction.rs"
-        schema = "crates/transactional-messaging-postgres/migrations/install.sql"
-        self.assertEqual(select(("M", webhook)), (
-            {"rss-transactional-messaging-webhook", "webhook-integration"}, "all()", (),
-        ))
-        select(("M", "crates/transactional-messaging-postgres/src/outbox.rs"), scale=True)
-        _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path), scale=True)
-        self.assertFalse(inputs)
-        for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "ledger-postgres", "identity-postgres"):
-            self.assertIn(f"package(={provider}-integration)", postgres.split(" or "))
-        self.assertNotIn("timeseries-clickhouse", postgres)
-        _, moved, _ = select(("D", transaction), ("A", webhook), scale=True)
-        self.assertEqual(moved, postgres)
-        pg_image = "crates/testkit/src/containers/postgres.rs"
-        packages, driver, inputs = select(("M", pg_image), scale=True)
-        self.assertIn("postgres-integration", packages)
-        self.assertEqual((driver, inputs), ("all()", ()))
-        _, driver, inputs = select(("M", webhook), ("M", pg_image), scale=True)
-        self.assertEqual((driver, inputs), ("all()", ()))
-
-    def test_timeseries_provider_scopes_follow_private_and_shared_inputs(self):
+    def test_scale_triggers_known_or_unknown_outbox_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(impact)
-        pg = "crates/timeseries-postgres/src/"
-        ch = "crates/timeseries-clickhouse/src/"
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        owner = 'crates/transactional-messaging-postgres/'
+        related = {'src/outbox.rs', 'src/new_storage_seam.rs'}
+        unrelated = {'README.md', 'src/archive/mod.rs', 'src/dr.rs', 'src/recovery/mod.rs'}
+        events = {}
+        impact.analyze_side(RSS_ROOT, 'HEAD', [('M', owner + p) for p in related | unrelated],
+                            facts, groups, set(), events, old=False)
+        actual = {e['changed_input'] for k, rows in events.items() if groups[k]['role'] == 'scale' for e in rows}
+        self.assertEqual(actual, {owner + p for p in related})
 
-        def selected(*changes):
-            with patch.object(impact, "changed_paths", return_value=changes):
-                _, _, _, expression, _ = impact.select(RSS_ROOT, "HEAD", "HEAD")
-            return expression
-
-        write = selected(("M", pg + "prepare.rs"))
-        self.assertIn("package(=timeseries-postgres-integration) and test(", write)
-        self.assertIn("timescale::native_unknown_", write)
-        self.assertNotIn("aggregation::", write)
-        self.assertNotIn("timeseries-clickhouse-integration", write)
-        native = selected(("M", pg + "maintain/native.rs"))
-        self.assertIn("examples::timescale_", native)
-        self.assertIn("lifecycle::", native)
-        self.assertNotIn("writing::", native)
-        self.assertIn("aggregation::durable_rollup_late_invalidation_and_resumable_fold", native)
-        for source in ("read.rs", "cursor.rs"):
-            self.assertIn("security::tenant_permissions_partitions_and_drift", selected(("M", pg + source)))
-        # The encoder feeds typed reads and mixed-batch invalidation; CH read
-        # predicates are shared with delete/recompute. Both need the whole suite.
-        self.assertIn("lifecycle::", selected(("M", pg + "read.rs")))
-        for path in (pg + "write/encoding.rs", ch + "read.rs", ch + "cursor.rs"):
-            self.assertEqual(selected(("M", path)), "all()")
-
-        moved = selected(("D", ch + "page.rs"), ("A", ch + "write/publication.rs"))
-        self.assertIn("package(=timeseries-clickhouse-integration) and test(", moved)
-        for prefix in ("crash::", "regressions::(pages", "transport::", "lifecycle::"):
-            self.assertIn(prefix, moved)
-        shared = selected(("M", ch + "page.rs"), ("M", ch + "control.rs"))
-        self.assertEqual(shared, "all()")
+    def test_declared_target_move_and_exit(self):
+        old = 'tests/leaf-integration/tests/provider.rs'
+        new = 'tests/leaf-integration/tests/renamed.rs'
+        declaration = '/* rss-ci\n[[risk_group]]\nid="leaf.provider"\nowner_package="leaf"\n*/\n'
+        base = self.repo.change(old, declaration + '#[test] fn smoke() {}\n')
+        head = self.repo.rename(old, new)
+        _, plan = self.repo.select(base=base, head=head)
+        group, = plan['risk_groups']
+        self.assertEqual(group['binary'], 'renamed')
+        self.assertEqual({(e['side'],e['changed_input']) for e in group['triggers']},
+                         {('base',old), ('head',new)})
+        removed = self.repo.change(new, '#[test] fn smoke() {}\n')
+        result = subprocess.run([*selector_command(), '--base',head,'--head',removed],cwd=self.repo.root,
+                                capture_output=True,text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing risk declaration', result.stderr)
+        exited = self.repo.delete(new)
+        _, plan = self.repo.select(base=head, head=exited)
+        self.assertEqual(plan['risk_groups'], [])
 
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")
@@ -905,7 +895,7 @@ pub use cases::shared::Original;
             decision,
             full=True,
             packages=[],
-            reason="metadata-unavailable",
+            reason="target-metadata-unavailable",
         )
 
     def test_missing_workspace_resolve_node_fails_full(self) -> None:

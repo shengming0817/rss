@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "axum.tls"
+owner_package = "rss-axum"
+*/
 #[path = "../../../crates/axum/examples/support/tls.rs"]
 pub mod fixture;
 use fixture::{Error, Fixture, WAIT};

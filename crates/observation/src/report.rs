@@ -174,8 +174,6 @@ impl Batch {
         }
         wire.body.normalize()?;
         let mut writer = BoundedEncoding(Vec::new());
-        #[cfg(feature = "integration")]
-        crate::measurement::update(|w| w.encodes += 1);
         serde_json::to_writer(&mut writer, &wire)?;
         let canonical = writer.0;
         if canonical.len() > MAX_BATCH {
@@ -189,24 +187,7 @@ impl Batch {
         if raw.len() > MAX_BATCH {
             return Err(ErrorKind::InvalidInput.into());
         }
-        #[cfg(feature = "integration")]
-        crate::measurement::update(|w| w.decodes += 1);
         let batch = Self::validated(serde_json::from_slice(raw)?)?;
-        #[cfg(feature = "integration")]
-        crate::measurement::update(|w| {
-            let changes = match batch.body() {
-                Body::Snapshot(v) | Body::Delta { changes: v, .. } | Body::Partial(v) => Some(v),
-                Body::Failed { .. } => None,
-            };
-            w.buffers += batch.canonical.capacity()
-                + changes.map_or(0, |v| {
-                    v.capacity() * size_of::<Change>()
-                        + v.iter()
-                            .filter_map(|c| c.value.as_ref())
-                            .map(Vec::capacity)
-                            .sum::<usize>()
-                });
-        });
         Ok(batch)
     }
     /// Immutable producer batch ID, scoped by the full stream identity.
@@ -236,8 +217,6 @@ impl Batch {
     /// Compute domain-separated SHA-256 over canonical scope and the complete normalized report.
     /// The digest detects changed semantic input; it does not authenticate the producer or prove collection truth.
     pub fn fingerprint(&self, scope: &Scope) -> Result<[u8; 32], Error> {
-        #[cfg(feature = "integration")]
-        crate::measurement::update(|w| w.fingerprints += 1);
         let mut digest = Sha256::new();
         digest.update(self.fingerprint_prefix(scope)?);
         digest.update(self.encode());

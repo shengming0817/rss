@@ -125,21 +125,11 @@ async fn recheck(
         .fetch_optional(connection)
         .await
         .map_err(sql_error)?;
-    #[cfg(feature = "integration")]
-    if let Some(row) = &row {
-        crate::read_profile::row(row);
-    }
     if let Some(row) = &row
         && !row.try_get::<bool, _>("expired").map_err(sql_error)?
+        && row.try_get_raw("raw").map_err(sql_error)?.is_null()
     {
-        #[cfg(feature = "integration")]
-        crate::read_profile::count(|cost| {
-            cost.database_fingerprints
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        });
-        if row.try_get_raw("raw").map_err(sql_error)?.is_null() {
-            return Ok(item.data().record.clone());
-        }
+        return Ok(item.data().record.clone());
     }
     resolve_row(row, item.as_ref()).map(Arc::new)
 }

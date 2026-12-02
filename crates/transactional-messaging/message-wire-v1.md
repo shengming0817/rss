@@ -55,9 +55,9 @@ itself. Different valid authored bytes under the same ID produce `conflict`; mal
 before the existing-ID path, even when an earlier row exists. Clients must roll back on conflict.
 
 Protocol changes require a new explicit version and a coordinated replacement; v1 parsers do not
-accept unknown fields, auto-upgrade, dual-read or guess a legacy format. The real PostgreSQL test
-`partition::wire_contract` includes an independent encoder, all optional fields, maximum numeric
-values, Unicode attributes, binary payload, malformed frames and digest parity with the core.
+accept unknown fields, auto-upgrade, dual-read or guess a legacy format.
 
-`message-wire-v1-vector.json` publishes the exact ordered frames, canonical hex bytes and SHA-256
-for the all-fields SQL test vector. It is checked against both independent encoding and the database.
+`message-wire-v1-vector.json` publishes the ordered frames, canonical hex bytes and SHA-256 for
+the all-fields vector. Independent SQL encoding and real PostgreSQL checks of optional fields,
+numeric bounds, Unicode, binary payloads, malformed frames and digest parity are pending the
+[R5 rebuild](https://dev.azure.com/shengming0923/rss/_workitems/edit/3461).

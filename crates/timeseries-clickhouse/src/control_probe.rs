@@ -10,8 +10,6 @@ pub(crate) async fn validate(pool: &PgPool) -> Result<(), Error> {
         .await
         .map_err(sql_error)?;
     if catalog.as_deref() != Some(CATALOG) {
-        #[cfg(feature = "integration")]
-        eprintln!("control catalog fingerprint: {:?}", catalog);
         return Err(Error::Invariant);
     }
     let owner:bool=sqlx::query_scalar("SELECT bool_and(c.relowner=n.nspowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='rss_ts_ch' AND c.relkind IN ('r','p','v')").fetch_one(pool).await.map_err(sql_error)?;

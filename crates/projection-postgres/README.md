@@ -167,9 +167,7 @@ application role grants and read-model migrations remain separate.
 
 ## Evidence and sources
 
-T2 lives in `projection-postgres-integration`: concurrent append, stale epoch, duplicate/conflict,
-RLS/ACL, replay, commit ACK loss, transaction timeout and real worker-process kill/recovery.
-`integration` exposes settlement faults only; defaults are empty. Package artifacts are consumed
+The public consumer runs with a restricted PostgreSQL login. Package artifacts are consumed
 outside the workspace by `hack/projection-package-proof.py`.
 
 ref: baseline/pre-community-core-20260902 adapters/postgres/src/projection_worker/checkpoint.rs@5b63e10
@@ -203,8 +201,7 @@ this adapter retains effect, receipt and checkpoint in its own single transactio
 执行示例和输入/结果说明见 [rss-examples](../examples/README.md)。独立源码使用
 `python3 hack/projection-package-proof.py --source`；固定 artifact 使用
 `python3 hack/projection-package-proof.py --artifacts DIR --revision SHA`。
-两种模式实际运行公共 API 场景，正式验收绑定同一 clean revision、版本和 archive digest；
-完整故障矩阵仍归本组件 T1/T2，不把示例通过解释为生产验收或实际发布。
+两种模式实际运行公共 API 场景，正式验收绑定同一 clean revision、版本和 archive digest。
 
 Admission observes the configured database at construction; it neither repairs drift nor protects
 against trusted administrators changing DDL after admission. Restore the version-matched schema

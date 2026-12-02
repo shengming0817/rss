@@ -1,5 +1,6 @@
 //! Provision roles only; the independent installer must provide both candidate schemas.
 use super::installer;
+const TENANT: &str = "00000000-0000-0000-0000-000000000071";
 use std::time::Duration;
 #[tokio::test]
 async fn example_consumer() -> anyhow::Result<()> {
@@ -17,14 +18,12 @@ async fn run() -> anyhow::Result<()> {
     )
     .await?;
     let params = fixture.params();
-    let mut admin_input =
-        testkit::example_process::pg_input(&fixture, &params.username, super::fixture::TENANT);
+    let mut admin_input = testkit::example_process::pg_input(&fixture, &params.username, TENANT);
     admin_input["password"] = serde_json::json!(params.password);
     let admin: rss_examples::pg::Input = serde_json::from_value(admin_input)?;
     let admin = admin.pool().await?;
     sqlx::raw_sql("CREATE ROLE handoff_owner LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; CREATE ROLE handoff_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO handoff_owner; GRANT CREATE ON SCHEMA public TO handoff_owner;").execute(&admin).await?;
-    let install =
-        testkit::example_process::pg_input(&fixture, "handoff_owner", super::fixture::TENANT);
+    let install = testkit::example_process::pg_input(&fixture, "handoff_owner", TENANT);
     match std::env::var("RSS_OBSERVATION_INSTALL") {
         Ok(binary) => {
             testkit::example_process::run_binary(&binary, &install, Duration::from_secs(45))
@@ -41,8 +40,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Err(e) => return Err(e.into()),
     }
-    let input =
-        testkit::example_process::pg_input(&fixture, "handoff_runtime", super::fixture::TENANT);
+    let input = testkit::example_process::pg_input(&fixture, "handoff_runtime", TENANT);
     match std::env::var("RSS_OBSERVATION_EXAMPLE") {
         Ok(binary) => {
             testkit::example_process::run_binary(&binary, &input, Duration::from_secs(60)).await?;

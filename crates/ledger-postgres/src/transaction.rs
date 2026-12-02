@@ -26,8 +26,6 @@ impl<T> Committed<T> {
 pub struct PgLedger {
     pool: PgPool,
     auth: Arc<Authenticator>,
-    #[cfg(feature = "integration")]
-    fault: Arc<std::sync::atomic::AtomicU8>,
 }
 impl PgLedger {
     /// Validate the Ledger storage contract within the caller's budget; execute no migration.
@@ -51,8 +49,6 @@ impl PgLedger {
         Ok(Self {
             pool,
             auth: Arc::new(auth),
-            #[cfg(feature = "integration")]
-            fault: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
     }
     /// Stop admission and drain within the caller's budget. Cancellation leaves admission closed.
@@ -144,8 +140,6 @@ impl PgLedger {
             Ok(tx) => tx,
             Err(e) => return LocalTxAttempt::not_started(e),
         };
-        #[cfg(feature = "integration")]
-        let fault = self.fault.swap(0, std::sync::atomic::Ordering::SeqCst);
         let setup = control.run_stage(LocalTxDeadlineStage::Setup, async {
             let millis=control.remaining().as_millis().clamp(1, i32::MAX as u128).to_string();
             sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('statement_timeout',$2,true),set_config('lock_timeout',$2,true)")
@@ -177,15 +171,7 @@ impl PgLedger {
             Settlement::Commit(value) => {
                 let result = control
                     .run_stage(LocalTxDeadlineStage::Commit, async {
-                        #[cfg(feature = "integration")]
-                        if fault == PgFault::CommitPending as u8 {
-                            std::future::pending::<()>().await;
-                        }
                         tx.commit().await.map_err(Error::from)?;
-                        #[cfg(feature = "integration")]
-                        if fault == PgFault::CommitUnknownAfterAck as u8 {
-                            return Err(Error::Deadline(LocalTxDeadlineStage::Commit));
-                        }
                         Ok(())
                     })
                     .await;
@@ -203,10 +189,6 @@ impl PgLedger {
                     .run_stage(LocalTxDeadlineStage::Rollback, async {
                         rollback_started = true;
                         tx.rollback().await.map_err(Error::from)?;
-                        #[cfg(feature = "integration")]
-                        if fault == PgFault::RollbackFailedAfterAck as u8 {
-                            return Err(Error::Deadline(LocalTxDeadlineStage::Rollback));
-                        }
                         Ok(())
                     })
                     .await;
@@ -228,12 +210,6 @@ impl PgLedger {
                 }
             }
         }
-    }
-    /// Inject one fixture-owned settlement fault. Never enabled by default.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_fault(&self, fault: PgFault) {
-        self.fault
-            .store(fault as u8, std::sync::atomic::Ordering::SeqCst);
     }
 }
 enum Settlement<R> {
@@ -310,16 +286,4 @@ impl LedgerTransaction<'_> {
     {
         operation(self.connection).await
     }
-}
-/// Integration-only settlement fault injection; scope the runtime to one fixture.
-#[cfg(feature = "integration")]
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub enum PgFault {
-    /// Suppress the acknowledgement after actual durable COMMIT.
-    CommitUnknownAfterAck = 1,
-    /// Leave commit pending until the control interrupts it.
-    CommitPending = 2,
-    /// Suppress the acknowledgement after actual ROLLBACK.
-    RollbackFailedAfterAck = 3,
 }

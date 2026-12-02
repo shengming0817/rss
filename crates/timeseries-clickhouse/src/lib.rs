@@ -10,8 +10,7 @@ mod definition;
 mod install;
 mod lifecycle;
 mod maintain;
-#[cfg(feature = "integration")]
-pub mod measurement;
+
 mod page;
 mod probe;
 mod projection;
@@ -23,6 +22,5 @@ pub use cursor::CursorKey;
 pub use install::{CONTROL_SQL, installation_sql};
 use lifecycle::Operation;
 pub use lifecycle::{ChOwner, ChStore};
-#[cfg(feature = "integration")]
-pub use write::Fault;
+
 pub use write::ProjectionProgress;

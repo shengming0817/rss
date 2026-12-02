@@ -1,3 +1,9 @@
+/* rss-ci
+[[risk_group]]
+id = "axum.transport_lifecycle"
+owner_package = "rss-axum"
+features = ["auto-protocol"]
+*/
 #![cfg(feature = "http1")]
 #[path = "support/timer.rs"]
 mod timer;

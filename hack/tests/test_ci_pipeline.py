@@ -21,13 +21,13 @@ class PipelineTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.addCleanup(patch.stopall)
         patch.object(pipeline, 'ARTIFACTS', self.root).start()
-        self.plan = {'filter': 'all()', 'pg_inputs': [], 'full': True, 'packages': [], 'reasons': ['explicit-full'], 'deep': True, 'coverage': True, 'sha': 'sha', 'base': 'base'}
+        self.plan = {'format': 'risk-inventory-1', 'requested': 'all()', 'risk_groups': [], 'full': True, 'packages': [], 'reasons': ['explicit-full'], 'deep': True, 'coverage': True, 'sha': 'sha', 'base': 'base'}
         self.bundle = self.root / 'build'
         self.bundle.mkdir()
-        (self.bundle / 'tests.tar.zst').write_bytes(b'archive')
+        (self.bundle / 'workspace.tar.zst').write_bytes(b'archive')
         self.manifest = {'plan': self.plan, 'toolchain': 'rustc', 'cargo_home': str(self.root / 'build-cargo'),
-                         'archive': pipeline.sha(self.bundle / 'tests.tar.zst'),
-                         'launcher': None, 'supplemental': {}, 'groups': {g: {'filter': 'all()', 'tests': ['test']} for g in pipeline.GROUPS}}
+                         'archives': {'workspace': {'digest': pipeline.sha(self.bundle / 'workspace.tar.zst')}},
+                         'launcher': None, 'supplemental': {}, 'groups': {g: [dict(expression='all()', tests=['test'], archive='workspace', ignored=False, launcher=False, brokers=[])] for g in pipeline.GROUPS}}
         pipeline.write(self.bundle / 'manifest.json', self.manifest)
 
     def test_build_records_the_cargo_home_used_by_compilation(self):
@@ -41,8 +41,12 @@ class PipelineTests(unittest.TestCase):
                     calls = []
                     def run(command, **kwargs):
                         calls.append((command, kwargs.get('env')))
+                        if command[:2] == ['/usr/bin/git', 'rev-parse']: return 'sha'
                         if command[:3] == ['cargo', 'nextest', 'archive']:
-                            (self.bundle / 'tests.tar.zst').write_bytes(b'archive')
+                            (self.bundle / 'workspace.tar.zst').write_bytes(b'archive')
+                        if '--extract-to' in command:
+                            meta = Path(command[command.index('--extract-to') + 1]) / 'target/nextest/binaries-metadata.json'
+                            pipeline.write(meta, {'rust-build-meta': {'platforms': {}}})
                         return '' if kwargs.get('capture') else 0
                     env = {'CARGO_TARGET_DIR': str(self.root / 'target')}
                     if configured is not None: env['CARGO_HOME'] = configured
@@ -50,9 +54,11 @@ class PipelineTests(unittest.TestCase):
                          patch.object(pipeline, 'ROOT', self.root), \
                          patch.object(Path, 'home', return_value=home), \
                          patch.object(pipeline, 'run', run), \
-                         patch.object(pipeline, 'inventory', return_value=[]):
+                         patch.object(pipeline, 'inventory', return_value={}) as discovery:
                         self.assertEqual(pipeline.build(self.plan | {
                             'full': False, 'packages': ['sample'], 'coverage': covered}), 0)
+                    for call in discovery.call_args_list:
+                        self.assertTrue(call.kwargs['env']['LLVM_PROFILE_FILE'].endswith('/list-%p-%m.profraw'))
                     manifest = json.loads((self.bundle / 'manifest.json').read_text())
                     self.assertEqual(manifest['cargo_home'], str(expected))
                     cargo_calls = [env for command, env in calls if command[0] == 'cargo']
@@ -90,9 +96,11 @@ class PipelineTests(unittest.TestCase):
                                 env=os.environ | {'CARGO_TARGET_DIR': str(self.root / 'target')},
                                 check=True, capture_output=True, text=True, timeout=60).stdout
         with patch.object(pipeline, 'ROOT', self.root.resolve()):
-            self.assertEqual(pipeline.pg_fixture_filter(['tests/postgres-integration/tests/dr.rs'], output),
-                             'not (package(=postgres-integration) and (binary(=unrelated)))')
-            self.assertEqual(pipeline.pg_fixture_filter(['tests/missing.rs'], output), 'all()')
+            sources_by_target = {m['target']['name']: pipeline.compiled_sources(m)
+                                 for m in map(json.loads, output.splitlines())
+                                 if m.get('reason') == 'compiler-artifact' and m.get('executable')}
+            self.assertEqual({t for t, sources in sources_by_target.items() if 'tests/shared.rs' in sources},
+                             {'dr_provider', 'secondary'})
 
     def test_build_requires_valid_cargo_home_without_legacy_fallback(self):
         missing = dict(self.manifest)
@@ -131,11 +139,11 @@ class PipelineTests(unittest.TestCase):
         for group in pipeline.GROUPS:
             folder = self.root / 'results' / group
             folder.mkdir(parents=True)
-            profile = folder / 'profiles/test.profraw'
-            profile.parent.mkdir()
+            profile = folder / 'profiles/0/test.profraw'
+            profile.parent.mkdir(parents=True)
             profile.write_bytes(b'profile')
             pipeline.write(folder / 'result.json', {'group': group, 'manifest': pipeline.sha(self.bundle / 'manifest.json'),
-                'exit': 0, 'execution_error': None, 'profile_error': False, 'profiles': {'test.profraw': pipeline.sha(profile)}})
+                'exit': 0, 'execution_error': None, 'profile_error': False, 'batches':[{'archive':'workspace','exit':0,'profiles':{'test.profraw':pipeline.sha(profile)}}]})
 
     def report(self):
         calls = []
@@ -148,35 +156,27 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(any('build' in c or 'run' in c or 'nextest' in c for c in calls))
         return status
 
-    def test_explicit_filter_overrides_empty_affected_selection(self):
-        with patch.dict(os.environ, {'CI_FULL': '0', 'CI_FILTER': 'test(only_this)'}), \
-             patch.object(pipeline, 'run', return_value='sha'):
-            plan = pipeline.selection()
-        self.assertTrue(pipeline.active(plan))
-        self.assertFalse(plan['coverage'])
-        self.assertFalse(plan['deep'])
-        self.assertEqual(plan['filter'], 'test(only_this)')
+    def test_selector_contract_and_candidate_identity(self):
+        with patch.object(pipeline, 'run', side_effect=['other', 'sha']), self.assertRaisesRegex(ValueError, 'CI_HEAD'):
+            pipeline.selection()
+        with patch.object(pipeline, 'run', side_effect=['sha', 'sha', '{}']), self.assertRaisesRegex(ValueError, 'contract'):
+            pipeline.selection()
 
-    def test_full_keeps_coverage_and_selects_outbox_scale_by_impact(self):
-        for fallback, reasons, expression in [
-            (False, ["package-change"], "default()"),
-            (False, ["outbox-scale", "package-change"], "all()"),
-            (True, ["unknown-path"], "all()"),
-        ]:
-            impact = {"full": fallback, "packages": [] if fallback else ["postgres-integration"],
-                      "filter": "all()", "pg_inputs": [], "reasons": reasons}
-            with self.subTest(reasons=reasons), patch.dict(os.environ, {"CI_FULL": "1", "CI_FILTER": "all()"}), \
-                 patch.object(pipeline, "run", side_effect=[json.dumps(impact), "sha"]):
+    def test_full_and_explicit_role_selection(self):
+        groups = [dict(role=role, reason='no-related-input') for role in ['regular','scale','child','measurement']]
+        impact = dict(full=False, packages=[], reasons=['no-changes'], risk_groups=groups)
+        for requested, fallback, expected in [('all()', False, [True, False, False, False]),
+                                              ('all()', True, [True, True, False, False]),
+                                              ('test(sample)', False, [True, True, False, False])]:
+            with patch.dict(os.environ, dict(CI_FULL='1', CI_FILTER=requested)), patch.object(
+                    pipeline, 'run', side_effect=['sha','sha',json.dumps(impact | {'full': fallback})]):
                 plan = pipeline.selection()
-                self.assertTrue(plan["full"] and plan["coverage"])
-                self.assertEqual(plan["filter"], expression)
+                self.assertEqual([g['selected'] for g in plan['risk_groups']], expected)
+                self.assertEqual(plan['coverage'], requested == 'all()')
 
     def test_explicit_filter_with_no_matches_fails(self):
-        with patch.dict(os.environ, {'CARGO_TARGET_DIR': str(self.root / 'target')}), \
-             patch.object(pipeline, 'run', return_value=''), \
-             patch.object(pipeline, 'inventory', return_value=[]):
-            with self.assertRaisesRegex(ValueError, 'matched no runnable tests'):
-                pipeline.build(self.plan | {'coverage': False, 'filter': 'test(typo)', 'reasons': ['explicit-filter']})
+        with patch.object(pipeline, 'verify_source'), patch.object(pipeline, 'archive_specs', return_value=[]), self.assertRaisesRegex(ValueError, 'matched no runnable'):
+            pipeline.build(self.plan | {'coverage': False, 'requested': 'test(typo)'})
 
     def test_consumer_prepares_downloads_and_records_fetch_failure(self):
         for fetched in (0, 17):
@@ -236,7 +236,7 @@ class PipelineTests(unittest.TestCase):
     def test_profile_failure_keeps_test_exit_but_blocks_gate(self):
         def run(command, **kwargs):
             if kwargs.get('capture'): return 'rustc'
-            profile = self.root / 'results/unit/profiles/unreadable.profraw'
+            profile = self.root / 'results/unit/profiles/0/unreadable.profraw'
             profile.symlink_to(self.root / 'missing')
             return 9
         with patch.object(pipeline, 'run', run):
@@ -279,15 +279,33 @@ class PipelineTests(unittest.TestCase):
         self.results()
         path = self.root / 'results/kafka/result.json'
         good = json.loads(path.read_text())
-        for key, value in [('group', 'other-group'), ('manifest', 'other-sha'), ('profiles', {}), ('profiles', []), ('profiles', 'corrupt'), ('exit', '0'), ('profiles', {'../../escape.profraw': 'digest'})]:
+        for key, value in [('group','other-group'), ('manifest','other-sha'), ('batches',[]), ('exit','0')]:
             with self.subTest(key=key, value=value):
                 pipeline.write(path, good | {key: value})
                 self.assertNotEqual(self.report(), 0)
+        for bad in ({}, [], 'corrupt', {'../../escape.profraw':'digest'}):
+            pipeline.write(path, good | {'batches':[good['batches'][0] | {'profiles':bad}]})
+            self.assertNotEqual(self.report(), 0)
         pipeline.write(path, good)
-        (path.parent / 'profiles/test.profraw').write_bytes(b'corrupt')
+        (path.parent / 'profiles/0/test.profraw').write_bytes(b'corrupt')
         self.assertNotEqual(self.report(), 0)
         path.unlink()
         self.assertNotEqual(self.report(), 0)
+
+    def test_each_batch_requires_its_own_coverage_evidence(self):
+        self.manifest['groups']['unit'] *= 2
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
+        self.results()
+        folder = self.root/'results/unit'
+        result = json.loads((folder/'result.json').read_text())
+        result['batches'].append(result['batches'][0] | {'profiles':{}})
+        pipeline.write(folder/'result.json', result)
+        self.assertNotEqual(self.report(), 0)
+        (folder/'profiles/1').mkdir()
+        (folder/'profiles/1/test.profraw').write_bytes(b'profile')
+        result['batches'][1]['profiles'] = result['batches'][0]['profiles']
+        pipeline.write(folder/'result.json', result)
+        self.assertEqual(self.report(), 0)
 
     def test_affected_does_not_claim_workspace_coverage(self):
         with patch.object(pipeline, 'run', side_effect=AssertionError('must not report')):
@@ -402,7 +420,7 @@ class PipelineTests(unittest.TestCase):
     def test_archive_or_toolchain_mismatch_rejected_before_execution(self):
         with patch.object(pipeline, 'run', return_value='wrong-toolchain'):
             with self.assertRaisesRegex(ValueError, 'identity'): pipeline.load_build(self.plan, self.root / 'snapshot')
-        (self.bundle / 'tests.tar.zst').write_bytes(b'corrupted')
+        (self.bundle / 'workspace.tar.zst').write_bytes(b'corrupted')
         with patch.object(pipeline, 'run', return_value='rustc'):
             with self.assertRaisesRegex(ValueError, 'corrupt'): pipeline.load_build(self.plan, self.root / 'snapshot')
 
@@ -413,12 +431,12 @@ class PipelineTests(unittest.TestCase):
         def replace(command, *, capture=False, env=None):
             if capture:
                 return 'rustc'
-            archive = self.bundle / 'tests.tar.zst'
+            archive = self.bundle / 'workspace.tar.zst'
             archive.write_bytes(b'new archive')
-            pipeline.write(self.bundle / 'manifest.json', self.manifest | {'archive': pipeline.sha(archive)})
+            pipeline.write(self.bundle / 'manifest.json', self.manifest | {'archives': {'workspace': {'digest': pipeline.sha(archive)}}})
             used = Path(command[command.index('--archive-file') + 1])
             self.assertEqual(used.read_bytes(), b'archive')
-            (self.root / 'results/unit/profiles/test.profraw').write_bytes(b'profile')
+            (self.root / 'results/unit/profiles/0/test.profraw').write_bytes(b'profile')
             return 0
 
         with patch.object(pipeline, 'run', replace):

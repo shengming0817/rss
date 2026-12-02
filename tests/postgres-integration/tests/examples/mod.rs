@@ -2,20 +2,13 @@
 use std::time::Duration;
 use testkit::example_process::run_binary;
 
+pub(super) const ROUTE: &str = "rss.example";
+
 pub(super) async fn run(
     pg: &testkit::PgTlsFixture,
-    network: &testkit::BridgeNetwork,
+    broker: &testkit::RabbitTlsFixture,
     owner: &sqlx::PgPool,
 ) -> anyhow::Result<()> {
-    let route = "rss.example";
-    let broker = testkit::rabbitmq_tls(
-        route,
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "example-broker",
-        },
-    )
-    .await?;
     let params = pg.params();
     let binaries: Vec<String> = match std::env::var("RSS_EXAMPLE_CONSUMERS") {
         Ok(value) => {
@@ -32,7 +25,7 @@ pub(super) async fn run(
             "host": params.host, "port": params.port, "database": params.database,
             "username": "tmsg_runtime", "password": "fixture-only", "pg_ca": pg.ca_pem(),
             "tenant": "f47ac10b-58cc-4372-a567-0e02b2c3d479", "target": ([1; 16]), "lineage": ([2; 16]), "epoch": 1,
-            "id": id, "route": route, "publisher_url": broker.publisher_url(), "subscriber_url": broker.subscriber_url(), "amqp_ca": broker.ca_pem(),
+            "id": id, "route": ROUTE, "publisher_url": broker.publisher_url(), "subscriber_url": broker.subscriber_url(), "amqp_ca": broker.ca_pem(),
         });
         if binary.is_empty() {
             rss_examples::providers::run(serde_json::from_value(input)?).await?;

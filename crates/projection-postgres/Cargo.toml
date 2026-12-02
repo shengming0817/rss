@@ -23,7 +23,6 @@ futures = { workspace = true, features = ["std"] }
 
 [features]
 default = []
-integration = []
 
 [dev-dependencies]
 anyhow.workspace = true

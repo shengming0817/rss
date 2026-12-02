@@ -217,12 +217,12 @@ class GraphProof(unittest.TestCase):
 
 class ExecutionProof(unittest.TestCase):
     def test_zero_tests_missing_consumer_and_duplicate_run_are_not_proof(self):
-        suite = "test postgres_transactional_messaging_suite ... ok\n"
+        suite = "test provider_consumer ... ok\n"
         consumer = "external-provider-consumer PASS /proof/provider\n"
-        proof.validate_execution(suite + consumer, "postgres_transactional_messaging_suite", ["/proof/provider"])
+        proof.validate_execution(suite + consumer, "provider_consumer", ["/proof/provider"])
         for log in ["test result: ok. 0 passed", suite, suite + consumer * 2]:
             with self.subTest(log=log), self.assertRaises(ValueError):
-                proof.validate_execution(log, "postgres_transactional_messaging_suite", ["/proof/provider"])
+                proof.validate_execution(log, "provider_consumer", ["/proof/provider"])
 
     def test_feature_expansion_keeps_opposite_port_and_provider_out(self):
         import tomllib
@@ -251,13 +251,13 @@ class ExecutionProof(unittest.TestCase):
             self.assertEqual("rss-transactional-messaging-postgres" in dependencies, scenario == "outbox-writer")
 
     def test_writer_execution_requires_each_selected_binary_once(self):
-        suite = "test postgres_transactional_messaging_suite ... ok\n"
+        suite = "test writer_consumer ... ok\n"
         binary = "/proof/outbox-writer"
         receipt = f"external-provider-consumer PASS {binary}\n"
-        proof.validate_execution(suite + receipt, "postgres_transactional_messaging_suite", [binary])
+        proof.validate_execution(suite + receipt, "writer_consumer", [binary])
         for log in (suite, suite + receipt * 2, receipt):
             with self.subTest(log=log), self.assertRaises(ValueError):
-                proof.validate_execution(log, "postgres_transactional_messaging_suite", [binary])
+                proof.validate_execution(log, "writer_consumer", [binary])
 
 
 

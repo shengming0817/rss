@@ -213,8 +213,6 @@ pub(crate) fn decode(row: PgRow) -> Result<Entry, Error> {
         .map_err(|_| Error::StorageContract)?,
     );
     let payload: Vec<u8> = row.try_get("payload").map_err(|_| Error::StorageContract)?;
-    #[cfg(feature = "integration")]
-    tracing::trace!(target: "batch_cost::ledger_body", bytes = payload.len() as u64);
     let request = AppendRequest::new(
         ledger,
         RecordId::parse(

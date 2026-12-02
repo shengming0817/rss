@@ -76,7 +76,7 @@ def main():
         if name == "local-projection":
             cargo(["build", "--locked", "--bin", "rss-examples"], directory)
             provider_consumer(directory, "postgres-integration", "local_projection",
-                              "local_projection_atomicity_scope_and_recovery",
+                              "consumer::projection_consumer",
                               {"RSS_LOCAL_PROJECTION_EXAMPLE": "rss-examples"})
         if name == "postgres":
             cargo(

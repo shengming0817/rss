@@ -20,6 +20,7 @@ class MakeTests(unittest.TestCase):
         shutil.copy(ROOT / "Makefile", self.root)
         shutil.copy(ROOT / "hack/ci-run.py", self.root / "hack")
         shutil.copy(ROOT / "hack/ci-pipeline.py", self.root / "hack")
+        shutil.copy(ROOT / "hack/ci_risk.py", self.root / "hack")
         (self.root / 'crates/testkit').mkdir(parents=True)
         (self.root / 'crates/testkit/check-advisory.py').write_text(
             'import os, sys\n'
@@ -41,7 +42,7 @@ class MakeTests(unittest.TestCase):
         self.env = os.environ | {"PATH": f"{self.bin}:{os.environ['PATH']}",
                                  "RSS_COMPILER_CACHE": "off", "RSS_TARGET_POOL_N": "off",
                                  "COMMAND_LOG": str(self.log),
-                                 "DECISION": json.dumps({"full": False, "packages": ["rss-contract"], "reasons": [], "filter": "all()", "pg_inputs": []})}
+                                 "DECISION": json.dumps({"full": False, "packages": ["rss-contract"], "reasons": [], "risk_groups": []})}
         # Each fixture is an independent Make invocation, not a recursive parent build.
         for key in ('CARGO_TARGET_DIR', 'MAKEFLAGS', 'MFLAGS', 'MAKELEVEL', 'CI_FULL',
                     'CI_PART', 'CI_PACKAGES', 'CI_BASE', 'CI_HEAD', 'CI_PLAN', 'CI_ARTIFACTS', 'CI_FILTER'):
@@ -68,9 +69,8 @@ class MakeTests(unittest.TestCase):
     def test_scope_and_depth_are_independent(self):
         for target, decision, deep, packages in [
             ("ci", self.env['DECISION'], False, '-p rss-contract'),
-            ("ci", '{"full":true,"packages":[],"reasons":["global"],"filter":"all()", "pg_inputs":[]}', False, '--workspace'),
+            ("ci", '{"full":true,"packages":[],"reasons":["global"],"risk_groups": []}', False, '--workspace'),
             ("ci-full", self.env['DECISION'], True, '--workspace'),
-            ("ci", 'invalid json', False, '--workspace'),
         ]:
             result, commands = self.run_make("checks", target=target, DECISION=decision)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -80,6 +80,12 @@ class MakeTests(unittest.TestCase):
                         f'clippy --locked --all-targets --all-features {packages} -- -D warnings']
             if deep: expected += ['deny check -D unused-wrapper']
             self.assertEqual(commands, expected)
+
+    def test_malformed_selector_is_a_contract_failure(self):
+        for decision in ('{}', 'invalid json'):
+            result, commands = self.run_make('checks', DECISION=decision)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(commands)
 
     def test_every_check_runs_after_multiple_failures(self):
         green, expected = self.run_make("checks", target="ci-full")
@@ -124,7 +130,7 @@ class MakeTests(unittest.TestCase):
         result, commands = self.run_make("typo")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(commands)
-        result, commands = self.run_make("all", DECISION='{"full": false, "packages": [], "reasons": [], "filter": "all()", "pg_inputs": []}')
+        result, commands = self.run_make("all", DECISION='{"full": false, "packages": [], "reasons": [], "risk_groups": []}')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(commands)
 

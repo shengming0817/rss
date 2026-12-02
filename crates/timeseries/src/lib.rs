@@ -5,8 +5,7 @@ mod definition;
 mod lifecycle;
 pub use aggregate::*;
 pub use lifecycle::*;
-#[cfg(feature = "integration")]
-pub mod measurement;
+
 mod model;
 mod ports;
 mod query;
@@ -91,68 +90,19 @@ fn append_canonical<T: serde::Serialize>(
 ) -> Result<Digest, Error> {
     use sha2::Digest as _;
     let begin = bytes.len();
-    #[cfg(feature = "integration")]
-    let start = measurement::encoding_timer();
     if serde_json::to_writer(&mut *bytes, value).is_err() {
         bytes.truncate(begin);
         return Err(Error::InvalidInput);
     }
     let appended = &bytes[begin..];
-    #[cfg(feature = "integration")]
-    let start = {
-        measurement::record(
-            if domain == b"sample" {
-                "sample_payload"
-            } else {
-                "definition_payload"
-            },
-            start,
-            appended.len(),
-            0,
-        );
-        measurement::encoding_timer()
-    };
     let mut h = hasher(domain);
     h.update(appended);
     let digest = Digest(h.finalize().into());
-    #[cfg(feature = "integration")]
-    measurement::record(
-        if domain == b"sample" {
-            "sample_sha"
-        } else {
-            "definition_sha"
-        },
-        start,
-        0,
-        DIGEST_V1.len() + domain.len() + 1 + appended.len(),
-    );
     Ok(digest)
 }
 fn digest<T: serde::Serialize>(domain: &[u8], value: &T) -> Result<Digest, Error> {
     use sha2::Digest as _;
     let mut h = hasher(domain);
-    #[cfg(feature = "integration")]
-    if let Some(start) = measurement::encoding_timer() {
-        let mut count = measurement::Count {
-            writer: &mut h,
-            bytes: 0,
-        };
-        serde_json::to_writer(&mut count, value).map_err(|_| Error::InvalidInput)?;
-        let bytes = count.bytes;
-        measurement::record(
-            match domain {
-                b"batch" => "batch_sha",
-                b"sample" => "sample_sha",
-                b"series" => "series_sha",
-                b"definition" => "definition_sha",
-                _ => "other_sha",
-            },
-            Some(start),
-            bytes,
-            bytes + DIGEST_V1.len() + domain.len() + 1,
-        );
-        return Ok(Digest(h.finalize().into()));
-    }
     serde_json::to_writer(&mut h, value).map_err(|_| Error::InvalidInput)?;
     Ok(Digest(h.finalize().into()))
 }

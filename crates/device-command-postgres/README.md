@@ -105,17 +105,7 @@ head blocks successors, including later commands. This component does not bypass
 
 ## Evidence and independent consumption
 
-`device-command-postgres-integration` exercises real TLS PostgreSQL, minimum runtime grants,
-concurrency, transaction rollback, suppressed commit ACK, Inbox early-report redelivery and
-process kills before/after commit. The outbox settlement fixture supplies simulated confirmation;
-it proves database recovery, not a real broker or device deployment. Command decisions use the explicit constructor argument `CommandClock::Postgres`; `PgStore::now`
-exposes the same Unix-microsecond source to consumer deadline validation. The `integration` feature
-adds an instance-scoped `IntegrationClock`, shared explicitly by stores via `CommandClock::Controlled`.
-Freeze before queueing and advance only after committed acceptance; negative values and rollback
-are rejected. It changes command decision time only: transaction budgets, authorization, message
-leases and audit time retain their own providers. Controlled stores still enforce original storage
-admission and transaction ownership. Tests reuse the messaging adapter's separate integration hooks
-for commit uncertainty.
+The public consumer runs on TLS PostgreSQL with the device runtime grants.
 
 `python3 hack/device-command-package-proof.py --source` runs independent core-only and PostgreSQL source consumers. With
 `--artifacts DIR --revision SHA` it consumes the exact candidate bundle and checks its identities.
@@ -130,8 +120,7 @@ ref: launchbadge/sqlx sqlx-core/src/transaction.rs@v0.9.0
 执行示例和输入/结果说明见 [rss-examples](../examples/README.md)。独立源码使用
 `python3 hack/device-command-package-proof.py --source`；固定 artifact 使用
 `python3 hack/device-command-package-proof.py --artifacts DIR --revision SHA`。
-两种模式实际运行公共 API 场景，正式验收绑定同一 clean revision、版本和 archive digest；
-完整故障矩阵仍归本组件 T1/T2，不把示例通过解释为生产验收或实际发布。
+两种模式实际运行公共 API 场景，正式验收绑定同一 clean revision、版本和 archive digest。
 
 ref: postgres src/backend/utils/adt/acl.c@REL_16_10
 

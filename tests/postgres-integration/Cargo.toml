@@ -8,17 +8,11 @@ publish = false
 [lints]
 workspace = true
 
-[features]
-default = []
-rss-runtime = ["rss-transactional-messaging-postgres/rss-runtime", "rss-examples/managed"]
-
 [dev-dependencies]
 tracing-subscriber.workspace = true
 futures.workspace = true
-rss-diag-context = { path = "../../crates/diagctx", version = "0.1.0" }
 rss-examples = { path = "../../crates/examples", features = ["providers", "outbox-writer", "recovery-pg"] }
 tokio-util.workspace = true
-rss-transactional-messaging-recovery.workspace = true
 rss-data-protection.workspace = true
 ring.workspace = true
 serde_json.workspace = true
@@ -28,8 +22,7 @@ rss-transactional-messaging-runtime.workspace = true
 rss-transactional-messaging-testkit.workspace = true
 rss-contract.workspace = true
 rss-request-context.workspace = true
-rss-runtime.workspace = true
 testkit = { path = "../../crates/testkit", features = ["containers"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "any", "migrate", "json"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
 anyhow.workspace = true

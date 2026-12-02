@@ -31,8 +31,6 @@ pub struct ChStore<C> {
     material: RwLock<Option<Material>>,
     retired: AtomicBool,
     pub(crate) guarantees: Guarantees,
-    #[cfg(feature = "integration")]
-    pub(crate) fault: std::sync::atomic::AtomicU8,
 }
 
 pub(crate) struct Shared<C> {
@@ -65,8 +63,6 @@ pub(crate) struct Operation<'a, C> {
     pub(crate) limits: &'a Limits,
     pub(crate) instance: &'a str,
     pub(crate) tenant: TenantId,
-    #[cfg(feature = "integration")]
-    pub(crate) fault: &'a std::sync::atomic::AtomicU8,
 }
 
 pub(crate) async fn bounded<C: Clock, T>(
@@ -155,8 +151,6 @@ impl<C: Clock> ChOwner<C> {
                     atomicity: Atomicity::RecoverableBatch,
                     replay_micros: self.inner.limits.replay_micros,
                 },
-                #[cfg(feature = "integration")]
-                fault: std::sync::atomic::AtomicU8::new(0),
             })
         })
         .await
@@ -252,8 +246,6 @@ impl<C: Clock> Shared<C> {
                 limits: &self.limits,
                 instance: &self.instance,
                 tenant: store.tenant,
-                #[cfg(feature = "integration")]
-                fault: &store.fault,
             })
         })
         .await

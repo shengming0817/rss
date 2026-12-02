@@ -188,7 +188,7 @@ impl<C: Clock> Operation<'_, C> {
             .with_setting("max_threads", "1")
             .execute()
             .await
-            .map_err(|e| provider_error("insert-response", e))
+            .map_err(|_| Error::Unavailable)
     }
     /// Revocation must already be committed. A zero-result kill is safe only because
     /// late arrivals must start a new PG guard read and cannot acquire that permit.
@@ -208,7 +208,7 @@ impl<C: Clock> Operation<'_, C> {
         self.ch_query(self.resources.ch.maintenance.query_raw(&sql), deadline)?
             .execute()
             .await
-            .map_err(|e| provider_error("drain-kill", e))?;
+            .map_err(|_| Error::Unavailable)?;
         let remaining = self
             .ch_query(
                 self.resources.ch.maintenance.query_raw(&format!(
@@ -218,50 +218,12 @@ impl<C: Clock> Operation<'_, C> {
             )?
             .fetch_all::<u64>()
             .await
-            .map_err(|e| provider_error("drain-check", e))?;
+            .map_err(|_| Error::Unavailable)?;
         if remaining != vec![0] {
             return Err(Error::Unavailable);
         }
         Ok(())
     }
-}
-
-pub(crate) fn provider_error(stage: &str, error: clickhouse::error::Error) -> Error {
-    #[cfg(feature = "integration")]
-    {
-        let (kind, code) = match &error {
-            clickhouse::error::Error::BadResponse(s) => (
-                "server",
-                s.strip_prefix("Code: ")
-                    .and_then(|s| s.split('.').next())
-                    .and_then(|s| s.parse::<u32>().ok()),
-            ),
-            clickhouse::error::Error::SchemaMismatch(_) => ("schema", None),
-            clickhouse::error::Error::Network(_) => ("network", None),
-            _ => ("decode", None),
-        };
-        eprintln!("ClickHouse {stage}: {kind} code={code:?}");
-        if let clickhouse::error::Error::BadResponse(s) = &error {
-            for cap in [
-                "CREATE TEMPORARY TABLE",
-                "POSTGRES",
-                "NAMED COLLECTION",
-                "SELECT",
-                "INSERT",
-                "rss_ts_ch.raw",
-                "rss_ts_ch.active_attempts",
-                "system.settings",
-                "input",
-            ] {
-                if s.contains(cap) {
-                    eprintln!("ClickHouse diagnostic category: {cap}");
-                }
-            }
-        }
-    }
-    #[cfg(not(feature = "integration"))]
-    let _ = (stage, error);
-    Error::Unavailable
 }
 
 // Read failures do not have the ambiguous-commit semantics of INSERT failures.

@@ -252,11 +252,7 @@ impl Batch {
             id,
             samples,
         };
-        #[cfg(feature = "integration")]
-        let start = crate::measurement::encoding_timer();
         batch.encoded_len = batch.write_to(std::io::sink())?;
-        #[cfg(feature = "integration")]
-        crate::measurement::record("batch_check", start, batch.encoded_len, 0);
         Ok(batch)
     }
     pub const fn stream(&self) -> &Stream {

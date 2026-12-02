@@ -1,3 +1,9 @@
+/* rss-ci
+[[risk_group]]
+id = "kafka.auth"
+owner_package = "rss-transactional-messaging-kafka"
+brokers = ["kafka"]
+*/
 mod support;
 use rss_transactional_messaging::{
     message::{MessageRoute, MessagingDomain},

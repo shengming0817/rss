@@ -6,24 +6,8 @@ use super::*;
 #[derive(Default)]
 struct Ranges(Vec<(Timestamp, Timestamp)>);
 impl Ranges {
-    fn locate(&self, mut before: impl FnMut(&(Timestamp, Timestamp)) -> bool) -> usize {
-        #[cfg(feature = "integration")]
-        let start = crate::measurement::cpu_start();
-        #[cfg(feature = "integration")]
-        let mut checks = 0;
-        let n = self.0.partition_point(|entry| {
-            #[cfg(feature = "integration")]
-            {
-                checks += 1;
-            }
-            before(entry)
-        });
-        #[cfg(feature = "integration")]
-        crate::measurement::record(|m| {
-            m.boundary_checks += checks;
-            m.match_cpu += crate::measurement::elapsed(start);
-        });
-        n
+    fn locate(&self, before: impl FnMut(&(Timestamp, Timestamp)) -> bool) -> usize {
+        self.0.partition_point(before)
     }
 
     fn push(&mut self, window: Interval) {
@@ -43,8 +27,6 @@ pub(crate) struct Boundaries {
 }
 impl Boundaries {
     pub(crate) fn new(fences: &[Fence]) -> Self {
-        #[cfg(feature = "integration")]
-        let start = crate::measurement::cpu_start();
         let mut ranges = Self::default();
         for fence in fences {
             match fence.kind.as_str() {
@@ -60,8 +42,6 @@ impl Boundaries {
                 fence.window.end().micros()
             ));
         }
-        #[cfg(feature = "integration")]
-        crate::measurement::record(|m| m.build_cpu += crate::measurement::elapsed(start));
         ranges
     }
 
@@ -91,8 +71,6 @@ impl Cuts<'_> {
         builder: &mut SummaryBuilder,
         through: Timestamp,
     ) -> Result<(), Error> {
-        #[cfg(feature = "integration")]
-        let start = crate::measurement::cpu_start();
         // Only visible samples enter the builder. Once interrupted, another cut
         // before the next observation can only repeat the same Gaps marker.
         let n = self
@@ -100,17 +78,10 @@ impl Cuts<'_> {
             .iter()
             .take_while(|(lo, _)| *lo <= through)
             .count();
-        #[cfg(feature = "integration")]
-        let checks = n + usize::from(n < self.pending.len());
         if n > 0 {
             builder.interrupt(self.pending[0].0)?;
             self.pending = &self.pending[n..];
         }
-        #[cfg(feature = "integration")]
-        crate::measurement::record(|m| {
-            m.boundary_checks += checks;
-            m.match_cpu += crate::measurement::elapsed(start);
-        });
         Ok(())
     }
 

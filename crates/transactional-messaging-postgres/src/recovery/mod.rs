@@ -75,11 +75,6 @@ impl<K: Aead + Send + Sync> PgRecoveryStore<K> {
     pub fn is_closed(&self) -> bool {
         self.runtime.is_closed()
     }
-    /// Inject one transaction fault without exposing raw connection authority.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_transaction_fault(&self, fault: crate::PgTransactionFault) {
-        self.runtime.inject_next_transaction_fault(fault);
-    }
 }
 
 fn error(value: PgError) -> Error {
