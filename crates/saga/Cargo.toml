@@ -30,7 +30,6 @@ futures = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 [dev-dependencies]
-saga-test-support = { path = "../../tests/saga-test-support" }
 tokio = { workspace = true, features = ["rt", "time", "sync"] }
 anyhow.workspace = true
 [lints]

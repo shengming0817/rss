@@ -37,7 +37,12 @@ async fn late_completion_and_release_cannot_overwrite_successor() -> Result<()> 
                 "live claim: {blocked:?}"
             );
             ensure!(b.snapshot(&old, read_budget()?, &c).await?.revision() == 1);
-            b.release(&old, &c).await?;
+            let expired = sqlx::query("UPDATE rss_saga.instances SET expires_at=clock_timestamp() WHERE saga_id=$1 AND lease_token=$2 AND epoch=$3")
+                .bind(s.id()).bind(token).bind(epoch).execute(&db.admin).await?;
+            ensure!(expired.rows_affected() == 1);
+            let refused = b.renew(&old, Duration::from_secs(30), &c).await.err().context("revived expired lease")?;
+            ensure!(refused.kind()==ErrorKind::Fenced && refused.diagnostic().and_then(|d|d.sqlstate())==Some("RS001"));
+            assert_forward(db,s,&d,false).await?;
             let successor = b.claim(s, Duration::from_secs(30), &c).await?;
             ensure!(successor.epoch() > epoch && successor.token() != token);
             paused.finish.notify_one();

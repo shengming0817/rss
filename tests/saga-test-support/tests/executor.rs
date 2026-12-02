@@ -1,11 +1,10 @@
 use rss_saga::*;
-use saga_test_support as support;
+use saga_test_support::*;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
-use support::*;
 use tokio_util::sync::CancellationToken;
 
 struct StoredInstance {

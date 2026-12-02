@@ -4476,7 +4476,6 @@ dependencies = [
  "rss-redact",
  "rss-request-context",
  "rss-runtime",
- "saga-test-support",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -4966,11 +4965,17 @@ dependencies = [
 name = "saga-test-support"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "ring",
  "rss-contract",
  "rss-data-protection",
+ "rss-request-context",
+ "rss-runtime",
  "rss-saga",
+ "serde_json",
  "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

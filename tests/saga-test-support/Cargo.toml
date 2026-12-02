@@ -5,12 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+rss-runtime = ["rss-saga/rss-runtime", "dep:rss-runtime"]
+
 [dependencies]
+rss-runtime = { workspace = true, optional = true }
 ring.workspace = true
 rss-contract.workspace = true
 rss-data-protection.workspace = true
 rss-saga.workspace = true
 tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+anyhow.workspace = true
+rss-request-context.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync"] }
+tokio-util.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [lints]
 workspace = true

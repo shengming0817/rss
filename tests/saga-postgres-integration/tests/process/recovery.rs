@@ -91,9 +91,8 @@ async fn interrupt(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_loss_after_external_write() -> Result<()> {
-    let redis = tokio::time::timeout(Duration::from_secs(240), testkit::managed_redis())
+    let redis = testkit::managed_redis(Duration::from_secs(240), Duration::from_secs(15))
         .await
-        .context("Redis preparation deadline")?
         .context("Redis preparation")?;
     let result = pg::prove(async |db| {
         let run = Run::new();

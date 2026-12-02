@@ -114,3 +114,72 @@ async fn lost_completion_ack_reopens_the_already_committed_receipt() -> Result<(
     })
     .await
 }
+
+#[tokio::test]
+async fn cancelling_commit_retires_the_unsettled_connection() -> Result<()> {
+    use rss_saga::{Control, Store as _};
+    use tokio_util::sync::CancellationToken;
+    pg::prove(async |db| {
+        let run = Run::new();
+        let pool = db.login.pool_with_connections(1).await?;
+        let worker = rss_saga_postgres::PgStore::new(pool.clone(), &run.control()).await?;
+        let s = scope()?;
+        let d = definition(&["one"])?;
+        let old: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        configure(
+            &db.admin,
+            "ALTER SYSTEM SET synchronous_standby_names='unavailable'",
+        )
+        .await?;
+        loop {
+            let names: String = sqlx::query_scalar("SHOW synchronous_standby_names")
+                .fetch_one(&pool)
+                .await?;
+            if names == "unavailable" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancel = CancellationToken::new();
+        let clock = crate::core_fixture::Clock::new();
+        let control = Control::new(&clock, Duration::from_secs(30), &cancel);
+        let interrupt = async {
+            ensure!(waiting(&db.admin, "COMMIT", Some("saga-worker")).await? == old);
+            cancel.cancel();
+            anyhow::Ok(())
+        };
+        let (error, ()) = tokio::try_join!(
+            async {
+                anyhow::Ok(
+                    worker
+                        .register(s, &d, crate::core_fixture::history_capacity()?, &control)
+                        .await
+                        .err()
+                        .context("client acknowledged commit")?,
+                )
+            },
+            interrupt
+        )?;
+        configure(&db.admin, "ALTER SYSTEM RESET synchronous_standby_names").await?;
+        ensure!(error.kind() == ErrorKind::CommitUnknown, "{error:?}");
+        let new: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        ensure!(new != old, "unsettled backend was reused");
+        loop {
+            let present: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(old)
+                    .fetch_one(&db.admin)
+                    .await?;
+            if !present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+}

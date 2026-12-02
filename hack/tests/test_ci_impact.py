@@ -923,6 +923,8 @@ pub use cases::shared::Original;
         self.assertEqual(direct(worker), {"saga.process-recovery", "saga.process-child"})
         self.assertFalse(direct(unrelated))
         self.assertEqual(direct(shared), {g["id"] for g in groups.values() if g["binary"] != "suite"})
+        selected, _ = impact.analyze_side(RSS_ROOT, "HEAD", [("M", shared)], facts, groups, set(), {}, old=False)
+        self.assertEqual(selected, {"saga-test-support", "saga-postgres-integration"})
         self.assertEqual(direct(schema), {g["id"] for g in groups.values()})
         parent = next(g for g in groups.values() if g["id"] == "saga.process-recovery")
         child = next(g for g in groups.values() if g["id"] == "saga.process-child")

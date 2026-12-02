@@ -1,4 +1,6 @@
+use anyhow::Context as _;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 use testcontainers::core::{IntoContainerPort as _, WaitFor};
 use testcontainers::{ContainerAsync, GenericImage};
@@ -11,26 +13,69 @@ use super::{
 
 // ── redis ─────────────────────────────────────────────────────────────────-
 
-/// redis fixture guard：持容器句柄（自起路径）到 `Drop` + `redis://` URL。**须绑定到测试结束**。
+/// Redis endpoint and teardown acknowledgment. The Docker handle stays on its owner thread.
 pub struct RedisFixture {
-    pub(super) container: ContainerAsync<GenericImage>,
-    pub(super) url: String,
+    stop: oneshot::Sender<()>,
+    removed: oneshot::Receiver<Result<()>>,
+    url: String,
 }
 
 impl RedisFixture {
-    /// Remove the owned container and wait for Docker to acknowledge teardown.
+    /// Wait for physical removal after signalling the fixture owner.
     pub async fn remove(self) -> Result<()> {
-        Ok(self.container.rm().await?)
+        drop(self.stop);
+        self.removed.await?
     }
 
-    /// `redis://host:port` 连接 URL。
     pub fn url(&self) -> &str {
         &self.url
     }
 }
 
-/// Starts an owned Redis container. Keep the guard alive for the entire scenario suite.
-pub async fn managed_redis() -> Result<RedisFixture> {
+/// Start an isolated Redis server. Docker's synchronous destructor runs on the owner thread.
+pub async fn managed_redis(prepare: Duration, cleanup: Duration) -> Result<RedisFixture> {
+    let (ready, started) = oneshot::channel();
+    let (stop, mut stopped) = oneshot::channel();
+    let (done, removed) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("dedicated-redis".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut stopped => Ok(()),
+                    server = start() => match server {
+                        Ok((container,url)) => {
+                            if ready.send(Ok(url)).is_ok() { let _ = stopped.await; }
+                            container.rm().await.map_err(anyhow::Error::from)
+                        }
+                        Err(error) => { let _ = ready.send(Err(error)); Ok(()) }
+                    },
+                };
+                let _ = done.send(result);
+            })
+        })?;
+    let prepared = tokio::time::timeout(prepare, started)
+        .await
+        .context("Redis preparation deadline")
+        .and_then(|r| r.context("Redis preparation worker exited"))
+        .and_then(|r| r);
+    match prepared {
+        Ok(url) => Ok(RedisFixture { stop, removed, url }),
+        Err(error) => {
+            drop(stop);
+            let cleanup = tokio::time::timeout(cleanup, removed)
+                .await
+                .context("Redis removal deadline")
+                .and_then(|r| r.context("Redis removal worker exited"))
+                .and_then(|r| r);
+            Err(error.context(format!("Redis preparation failed; cleanup={cleanup:?}")))
+        }
+    }
+}
+
+async fn start() -> Result<(ContainerAsync<GenericImage>, String)> {
     for attempt in 1..=PUBLISHED_PORT_MAX_ATTEMPTS {
         let image = GenericImage::new("redis", "7.4-alpine")
             .with_exposed_port(REDIS_PORT.tcp())
@@ -39,10 +84,7 @@ pub async fn managed_redis() -> Result<RedisFixture> {
         let host = container.get_host().await?;
         match container.get_host_port_ipv4(REDIS_PORT).await {
             Ok(port) => {
-                return Ok(RedisFixture {
-                    container,
-                    url: format!("redis://{host}:{port}"),
-                });
+                return Ok((container, format!("redis://{host}:{port}")));
             }
             Err(error) if retry_published_port_resolution(&error, attempt) => {
                 drop(container);

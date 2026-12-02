@@ -58,7 +58,11 @@ async fn same_instance_id_isolated_by_tenant_and_direct_write_denied() -> Result
             ensure!(err.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"));
             tx.rollback().await?;
         }
-        sqlx::query("GRANT UPDATE (revision) ON rss_saga.instances TO saga_runtime").execute(&db.admin).await?;
+        sqlx::raw_sql("CREATE ROLE saga_writer NOLOGIN;
+            GRANT UPDATE (revision) ON rss_saga.instances TO saga_writer;
+            GRANT saga_writer TO saga_runtime WITH INHERIT FALSE, SET TRUE;").execute(&db.admin).await?;
+        let reachable: (bool,bool) = sqlx::query_as("SELECT has_column_privilege(current_user, 'rss_saga.instances','revision','UPDATE'), pg_has_role(current_user,'saga_writer','SET')").fetch_one(&pool).await?;
+        ensure!(reachable==(false,true), "fixture role exposure: {reachable:?}");
         let rejected = store(db,&run).await.err().context("admitted role with direct write privilege")?;
         let error = rejected.downcast_ref::<rss_saga::Error>().context("missing storage diagnostic")?;
         ensure!(error.kind() == rss_saga::ErrorKind::StorageContract && error.diagnostic().map(|d|d.phase()) == Some(rss_saga::DiagnosticPhase::Probe), "admission error: {error:?}");
