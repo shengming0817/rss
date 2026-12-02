@@ -11,3 +11,12 @@ mod crash_child;
 mod guard;
 mod pg_ack;
 mod publication;
+
+mod late_write;
+mod measurement;
+mod permissions;
+mod predecessor;
+mod resources;
+mod retention;
+mod scale;
+mod snapshot;
