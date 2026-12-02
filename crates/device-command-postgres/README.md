@@ -132,3 +132,19 @@ a command or outbox row. A new command with the old coordinate remains fenced.
 The final `PgStore::new` argument selects authority-supersede page size using `BatchLimit` (1–1024).
 `BatchLimit::default()` retains 64. All pages share the caller's transaction and deadline; recovery
 cursors become usable only after the caller confirms commit.
+
+### Reproducing authority takeover measurements
+
+Use an isolated PostgreSQL fixture on the same host and choose the comparison revision, active
+command counts and supersession page size explicitly. For PostgreSQL 17.6 and page size 64:
+
+```sh
+export CI_MEASUREMENT='{"baseline":"<40-hex-comparison-commit>","load":{"active":[0,1,64,65,256,1024]},"configuration":{"pg_version_num":170006,"page_size":64}}'
+NEXTEST_SUCCESS_OUTPUT=immediate make ci CI_PART=tests \
+  CI_FILTER='package(=device-command-postgres-integration) and test(=authority_cost::takeover_under_fixed_load)'
+```
+
+The successful run saves the candidate SHA and per-load commit time, WAL and contended peer
+wait samples in `results/providers/authority-cost.json` under `CI_ARTIFACTS` (default
+`.local-ci-runs/current`). Each run measures its checked-out candidate. For a comparison,
+use identical fixture code, load, configuration and hardware for both revisions.

@@ -75,7 +75,8 @@ async fn takeover_under_fixed_load() -> Result<()> {
         !loads.is_empty() && loads.len() <= 6 && loads.iter().all(|n| (0..=1024).contains(n)),
         "expected 1..6 loads of 0..1024 active commands"
     );
-    run(async move |db| {
+    let mut samples = Vec::new();
+    run(async |db| {
         let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
             .fetch_one(&db.owner)
             .await?;
@@ -91,19 +92,41 @@ async fn takeover_under_fixed_load() -> Result<()> {
                     2 * index + usize::from(contended)
                 );
                 let metrics = sample(db, &caller, scope(TENANT, &device)?, n, contended).await?;
-                println!(
-                    "{}",
-                    json!({
-                        "measurement": "authority-cost", "parameters": params,
-                        "active": n, "contended": contended, "result": metrics,
-                    })
-                );
+                let sample = json!({
+                    "measurement": "authority-cost", "parameters": params,
+                    "active": n, "contended": contended, "result": metrics,
+                });
+                println!("{sample}");
+                samples.push(sample);
             }
         }
         caller.runtime.close().await;
         Ok(())
     })
-    .await
+    .await?;
+    if let Some(dir) = std::env::var_os("CI_ARTIFACTS") {
+        let mut dir = std::path::PathBuf::from(dir);
+        if dir.is_relative() {
+            let root = std::process::Command::new("/usr/bin/git")
+                .args(["rev-parse", "--show-toplevel"])
+                .output()?;
+            ensure!(root.status.success(), "cannot resolve CI artifact root");
+            dir = std::path::Path::new(std::str::from_utf8(&root.stdout)?.trim()).join(dir);
+        }
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("build/manifest.json"))?)?;
+        let candidate = manifest["plan"]["sha"]
+            .as_str()
+            .context("missing archive revision")?;
+        let target = dir.join("results/providers/authority-cost.json");
+        let data = json!({"candidate":candidate,"samples":samples});
+        std::fs::write(
+            target.with_extension("tmp"),
+            serde_json::to_vec_pretty(&data)?,
+        )?;
+        std::fs::rename(target.with_extension("tmp"), target)?;
+    }
+    Ok(())
 }
 
 async fn sample(

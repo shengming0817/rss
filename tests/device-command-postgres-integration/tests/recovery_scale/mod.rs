@@ -1,33 +1,38 @@
+mod queries;
 use super::support::*;
 use anyhow::{Context, Result, ensure};
 use rss_device_command::*;
-use rss_transactional_messaging_postgres::{PgError, PgTransaction};
+
 use serde_json::Value;
 use sqlx::PgConnection;
 
-async fn calls(tx: &mut PgTransaction<'_>) -> Result<i64, PgError> {
-    tx.with_connection(|c| {
-        Box::pin(async move {
-            sqlx::query_scalar(
-                "SELECT coalesce(sum(generic_plans+custom_plans),0)::bigint
-             FROM pg_prepared_statements WHERE statement NOT LIKE '%pg_prepared_statements%'",
-            )
-            .fetch_one(c)
-            .await
+/// Extract the actual page SELECT from this recovery only. Parameter bindings below
+/// match active_rows; equivalent changes to the projection or whitespace are immaterial.
+fn page_select(statements: &[String]) -> Result<&str, sqlx::Error> {
+    let candidates: Vec<_> = statements
+        .iter()
+        .filter(|sql| {
+            let lower = sql.to_ascii_lowercase();
+            let tokens: Vec<_> = lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .collect();
+            tokens.contains(&"commands") && tokens.contains(&"limit")
         })
-    })
-    .await
+        .collect();
+    match candidates.as_slice() {
+        [sql] => Ok(sql.as_str()),
+        _ => Err(sqlx::Error::Protocol(format!(
+            "expected one observed command page SELECT, got {candidates:?}"
+        ))),
+    }
 }
-/// Explain the SELECT actually prepared by recover, using its original bindings and runtime login.
 async fn buffers(
     conn: &mut PgConnection,
+    sql: String,
     s: Scope,
     size: u16,
     cursor: Option<String>,
 ) -> Result<u64, sqlx::Error> {
-    let sql:String=sqlx::query_scalar("SELECT statement FROM pg_prepared_statements WHERE statement LIKE 'SELECT *,claim_id::text AS issuance,%'
-        AND statement LIKE '%terminal_at IS NULL%' AND (position('$5' in statement)>0)=$1 LIMIT 1")
-        .bind(cursor.is_some()).fetch_one(&mut *conn).await?;
     let explain = sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {sql}"));
     let mut q = sqlx::query_scalar::<_, Value>(explain)
         .bind(s.tenant().to_string())
@@ -46,7 +51,7 @@ async fn buffers(
     };
     Ok(blocks("Shared Hit Blocks")? + blocks("Shared Read Blocks")?)
 }
-async fn scan(db: &Db<'_>, s: Scope, size: u16) -> Result<Vec<i64>> {
+async fn scan(db: &Db<'_>, s: Scope, size: u16) -> Result<Vec<usize>> {
     let limit = BatchLimit::new(size)?;
     let mut cursor = None;
     let mut seen = Vec::new();
@@ -62,12 +67,16 @@ async fn scan(db: &Db<'_>, s: Scope, size: u16) -> Result<Vec<i64>> {
             .caller
             .attempt(s, move |st, tx| {
                 Box::pin(async move {
-                    let before = calls(tx).await?;
-                    let page = st.recover(tx, s, limit, after.as_ref()).await?;
-                    let count = calls(tx).await? - before;
+                    let (result, sql) =
+                        queries::observe(st.recover(tx, s, limit, after.as_ref())).await;
+                    let page = result?;
+                    let count = sql.len();
+                    let select = page_select(&sql)?.to_owned();
                     let cursor = after.map(|id| id.as_str().to_owned());
                     let blocks = tx
-                        .with_connection(move |conn| Box::pin(buffers(conn, s, size, cursor)))
+                        .with_connection(move |conn| {
+                            Box::pin(buffers(conn, select, s, size, cursor))
+                        })
                         .await?;
                     Ok((page, count, blocks))
                 })
@@ -143,7 +152,7 @@ async fn roundtrips_grow_with_pages_and_skip_terminal_history() -> Result<()> {
             "per-page SQL grew with page width"
         );
         ensure!(
-            large.iter().sum::<i64>() < small.iter().sum::<i64>(),
+            large.iter().sum::<usize>() < small.iter().sum::<usize>(),
             "fewer pages did not reduce SQL"
         );
         Ok(())
@@ -160,6 +169,32 @@ async fn exact_publication_and_save_cost_is_bounded_per_page() -> Result<()> {
         let caller = &db.caller;
         caller.initialize(s, coord).await?;
         let mut costs = Vec::new();
+        // A noncached or simple per-row query must contribute to the same cost metric.
+        let observed = caller
+            .attempt(s, |_, tx| {
+                Box::pin(async move {
+                    let (result, sql) = queries::observe(tx.with_connection(|c| {
+                        Box::pin(async move {
+                            sqlx::raw_sql("SELECT 1").execute(&mut *c).await?;
+                            sqlx::query("SELECT $1::int")
+                                .bind(2_i32)
+                                .persistent(false)
+                                .execute(c)
+                                .await?;
+                            Ok(())
+                        })
+                    }))
+                    .await;
+                    result?;
+                    Ok(sql.len())
+                })
+            })
+            .await?
+            .into_result()?;
+        assert_eq!(
+            observed, 2,
+            "statement observer missed a simple or unnamed query"
+        );
         for width in [1, 16] {
             let mut ids = Vec::new();
             for index in 0..width {
@@ -178,9 +213,9 @@ async fn exact_publication_and_save_cost_is_bounded_per_page() -> Result<()> {
                     ExactCommandIds::new(&ids)?,
                     move |page, tx| {
                         Box::pin(async move {
-                            let before = calls(tx).await?;
-                            let rows = store.recover_exact(tx, s, *page).await?;
-                            Ok((calls(tx).await? - before, rows))
+                            let (result, sql) =
+                                queries::observe(store.recover_exact(tx, s, *page)).await;
+                            Ok((sql.len(), result?))
                         })
                     },
                 )

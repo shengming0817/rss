@@ -191,50 +191,47 @@ pub struct Db<'a> {
     pub owner: PgPool,
     pub caller: Caller,
 }
-impl<'a> Db<'a> {
-    async fn install(pg: &'a testkit::DedicatedPg) -> Result<Self> {
-        let p = pg.params();
-        let owner = PgPoolOptions::new()
-            .max_connections(5)
-            .connect_with(
-                PgConnectOptions::new()
-                    .host(&p.host)
-                    .port(p.port)
-                    .database(&p.database)
-                    .username(&p.username)
-                    .password(&p.password)
-                    .options([
-                        ("rss.tenant_id", TENANT),
-                        ("rss.storage_target", "01010101010101010101010101010101"),
-                        ("rss.storage_lineage", "02020202020202020202020202020202"),
-                        ("rss.execution_epoch", "1"),
-                    ])
-                    .ssl_mode(PgSslMode::VerifyFull)
-                    .ssl_root_cert_from_pem(pg.ca_pem().as_bytes().to_vec()),
-            )
-            .await?;
-        let mut tx = owner.begin().await?;
-        sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS;
+async fn install(pg: &testkit::DedicatedPg) -> Result<PgPool> {
+    let p = pg.params();
+    let owner = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(
+            PgConnectOptions::new()
+                .host(&p.host)
+                .port(p.port)
+                .database(&p.database)
+                .username(&p.username)
+                .password(&p.password)
+                .options([
+                    ("rss.tenant_id", TENANT),
+                    ("rss.storage_target", "01010101010101010101010101010101"),
+                    ("rss.storage_lineage", "02020202020202020202020202020202"),
+                    ("rss.execution_epoch", "1"),
+                ])
+                .ssl_mode(PgSslMode::VerifyFull)
+                .ssl_root_cert_from_pem(pg.ca_pem().as_bytes().to_vec()),
+        )
+        .await?;
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS;
             CREATE ROLE device_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
             CREATE ROLE device_runtime LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'fixture-only';
             DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO device_owner',current_database()); END $$;")
             .execute(&mut *tx).await?;
-        sqlx::raw_sql(rss_transactional_messaging_postgres::MIGRATION_SQL)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql("SET LOCAL ROLE device_owner")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql(rss_device_command_postgres::MIGRATION_SQL)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql("RESET ROLE").execute(&mut *tx).await?;
-        grant(&mut tx, "device_runtime").await?;
-        tx.commit().await?;
-        fence_fixture::provision(&owner).await?;
-        let caller = Caller::connect(pg, "device_runtime", DOMAIN, BatchLimit::new(1)?).await?;
-        Ok(Self { pg, owner, caller })
-    }
+    sqlx::raw_sql(rss_transactional_messaging_postgres::MIGRATION_SQL)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("SET LOCAL ROLE device_owner")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(rss_device_command_postgres::MIGRATION_SQL)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("RESET ROLE").execute(&mut *tx).await?;
+    grant(&mut tx, "device_runtime").await?;
+    tx.commit().await?;
+    fence_fixture::provision(&owner).await?;
+    Ok(owner)
 }
 pub async fn grant(conn: &mut sqlx::PgConnection, login: &str) -> Result<()> {
     grant_consumer(conn, login).await?;
@@ -254,6 +251,33 @@ fn combine(first: Result<()>, cleanup: Result<()>) -> Result<()> {
     }
 }
 pub async fn run(scenario: impl AsyncFnOnce(&Db<'_>) -> Result<()>) -> Result<()> {
+    with_database(async |pg, owner, end| {
+        let caller = tokio::time::timeout_at(
+            end,
+            Caller::connect(pg, "device_runtime", DOMAIN, BatchLimit::new(1)?),
+        )
+        .await
+        .context("PG caller preparation timed out")?
+        .context("PG caller preparation")?;
+        let db = Db {
+            pg,
+            owner: owner.clone(),
+            caller,
+        };
+        let behavior = tokio::time::timeout(Duration::from_secs(40), Box::pin(scenario(&db)))
+            .await
+            .context("PG behavior timed out")
+            .and_then(|r| r.context("PG behavior"));
+        let close = tokio::time::timeout(Duration::from_secs(4), db.caller.runtime.close())
+            .await
+            .context("PG runtime cleanup");
+        combine(behavior, close)
+    })
+    .await
+}
+pub async fn with_database(
+    scenario: impl AsyncFnOnce(&testkit::DedicatedPg, &PgPool, tokio::time::Instant) -> Result<()>,
+) -> Result<()> {
     #[allow(
         clippy::disallowed_methods,
         reason = "Shared preparation deadline for container and schema"
@@ -264,19 +288,14 @@ pub async fn run(scenario: impl AsyncFnOnce(&Db<'_>) -> Result<()>) -> Result<()
         .await
         .context("PG preparation")?;
     let work = std::panic::AssertUnwindSafe(async {
-        let db = tokio::time::timeout_at(end, Db::install(&pg))
+        let owner = tokio::time::timeout_at(end, install(&pg))
             .await
             .context("PG preparation timed out")?
             .context("PG preparation")?;
-        let result = tokio::time::timeout(Duration::from_secs(42), Box::pin(scenario(&db)))
+        let result = scenario(&pg, &owner, end).await;
+        let close = tokio::time::timeout(Duration::from_secs(4), owner.close())
             .await
-            .context("PG behavior timed out")
-            .and_then(|r| r.context("PG behavior"));
-        let close = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(db.caller.runtime.close(), db.owner.close());
-        })
-        .await
-        .context("PG pool cleanup");
+            .context("PG pool cleanup");
         combine(result, close)
     })
     .catch_unwind()

@@ -48,7 +48,7 @@ async fn deliver(
     c: &Caller,
     s: Scope,
     bytes: &[u8],
-    unknown: bool,
+    fault: Option<PgTransactionFault>,
 ) -> Result<(Option<TxStatus>, Option<TerminalDisposition>)> {
     let m = message(std::str::from_utf8(bytes)?, s, DOMAIN, bytes)?;
     let envelope = m.envelope();
@@ -100,12 +100,15 @@ async fn deliver(
             decoder,
         },
     );
-    if unknown {
-        c.runtime
-            .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
+    let mut cutoff = deadline();
+    if let Some(fault) = fault {
+        cutoff = rss_transactional_messaging::policy::OperationDeadline::from_remaining(
+            Duration::from_secs(1),
+        );
+        c.runtime.inject_next_transaction_fault(fault);
     }
     let status = tx
-        .execute(&claim, envelope, verified.receipt_intent(), deadline())
+        .execute(&claim, envelope, verified.receipt_intent(), cutoff)
         .await
         .status();
     let receipt = inbox
@@ -119,7 +122,9 @@ async fn deliver(
                 .map_err(|_| anyhow::anyhow!("foreign terminal receipt"))
         })
         .transpose()?;
-    if status == TxStatus::HandlerTransient {
+    if disposition.is_none()
+        && matches!(status, TxStatus::HandlerTransient | TxStatus::CommitUnknown)
+    {
         inbox.release(claim, deadline()).await?;
     }
     Ok((Some(status), disposition))
@@ -147,11 +152,11 @@ async fn effect_and_terminal_receipt_share_commit_and_redelivery() -> Result<()>
             .context("no published command")?;
         assert_eq!(initial.status(), Status::Published);
         assert_eq!(
-            deliver(c, s, b"effect", false).await?,
+            deliver(c, s, b"effect", None).await?,
             (Some(TxStatus::HandlerTransient), None)
         );
         assert_eq!(
-            deliver(c, s, b"stale", false).await?,
+            deliver(c, s, b"stale", None).await?,
             (
                 Some(TxStatus::Committed),
                 Some(TerminalDisposition::Rejected(RejectKind::Permanent))
@@ -159,14 +164,30 @@ async fn effect_and_terminal_receipt_share_commit_and_redelivery() -> Result<()>
         );
         assert_eq!(c.load("apply", s).await?, Some(initial.clone()));
         assert_eq!(
-            deliver(c, s, b"receipt", false).await?,
+            deliver(c, s, b"receipt", None).await?,
             (
                 Some(TxStatus::Committed),
                 Some(TerminalDisposition::Succeeded)
             )
         );
+        let received = c
+            .load("apply", s)
+            .await?
+            .context("missing received command")?;
+        assert_eq!(received.status(), Status::Received);
         assert_eq!(
-            deliver(c, s, b"effect", true).await?,
+            deliver(c, s, b"effect", Some(PgTransactionFault::CommitPending)).await?,
+            (Some(TxStatus::CommitUnknown), None)
+        );
+        assert_eq!(c.load("apply", s).await?, Some(received));
+        assert_eq!(
+            deliver(
+                c,
+                s,
+                b"effect",
+                Some(PgTransactionFault::CommitUnknownAfterAck)
+            )
+            .await?,
             (
                 Some(TxStatus::CommitUnknown),
                 Some(TerminalDisposition::Succeeded)
@@ -178,7 +199,7 @@ async fn effect_and_terminal_receipt_share_commit_and_redelivery() -> Result<()>
             "effect not committed once"
         );
         assert_eq!(
-            deliver(c, s, b"effect", false).await?,
+            deliver(c, s, b"effect", None).await?,
             (None, Some(TerminalDisposition::Succeeded))
         );
         assert_eq!(c.load("apply", s).await?, Some(applied));
