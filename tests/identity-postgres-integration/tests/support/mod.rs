@@ -83,6 +83,10 @@ pub struct Fixture {
     _network: testkit::BridgeNetwork,
 }
 impl Fixture {
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "assemble service logins and Authority in dependency order"
+    )]
     async fn start(integrity: Integrity, oidc: Option<Arc<dyn UpstreamOidc>>) -> Result<Self> {
         let network = testkit::bridge_network("identity-authority").await?;
         let pg = testkit::postgres_tls(
@@ -120,48 +124,7 @@ impl Fixture {
         if let Some(upstream) = oidc {
             config = config.with_oidc(upstream);
         }
-        let mut tx = owner.begin().await?;
-        sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN; CREATE ROLE identity_runtime LOGIN PASSWORD 'fixture-only'; CREATE ROLE identity_maintenance LOGIN PASSWORD 'fixture-only'; CREATE ROLE identity_audit_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO identity_audit_owner").execute(&mut *tx).await?;
-        sqlx::raw_sql(rss_transactional_messaging_postgres::MIGRATION_SQL)
-            .execute(&mut *tx)
-            .await?;
-        install(&mut tx, instance).await?;
-        sqlx::query("SET LOCAL ROLE identity_audit_owner")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql(rss_audit_postgres::MIGRATION_SQL)
-            .execute(&mut *tx)
-            .await?;
-        #[cfg(feature = "ledger")]
-        if matches!(integrity, Integrity::Ledger(_)) {
-            sqlx::raw_sql(rss_ledger_postgres::MIGRATION_SQL)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query("RESET ROLE").execute(&mut *tx).await?;
-        grant_profile(&mut tx, RUNTIME, AuthorityProfile::Runtime).await?;
-        grant_profile(
-            &mut tx,
-            "identity_maintenance",
-            AuthorityProfile::Maintenance,
-        )
-        .await?;
-        #[cfg(feature = "ledger")]
-        if matches!(integrity, Integrity::Ledger(_)) {
-            grant_ledger(&mut tx, "identity_runtime, identity_maintenance").await?;
-        }
-        sqlx::query("INSERT INTO rss_transactional_messaging.storage_lineage VALUES(true,$1,$2)")
-            .bind([1u8; 16].as_slice())
-            .bind([2u8; 16].as_slice())
-            .execute(&mut *tx)
-            .await?;
-        for tenant in [A, B] {
-            sqlx::query("INSERT INTO rss_transactional_messaging.tenant_epoch VALUES($1::uuid,1)")
-                .bind(tenant)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
+        install_database(&owner, instance, &integrity).await?;
         let kdf = Arc::new(PasswordKdf::new(
             4usize.try_into()?,
             (128u64 * 1024 * 1024).try_into()?,
@@ -232,6 +195,59 @@ impl Fixture {
     pub async fn runtime_as(&self, role: &str) -> Result<Arc<PgRuntime>> {
         runtime_as(&self.pg, role).await
     }
+}
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "one fresh installation transaction in dependency order"
+)]
+async fn install_database(
+    owner: &PgPool,
+    instance: InstanceId,
+    _integrity: &Integrity,
+) -> Result<()> {
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN; CREATE ROLE identity_runtime LOGIN PASSWORD 'fixture-only'; CREATE ROLE identity_maintenance LOGIN PASSWORD 'fixture-only'; CREATE ROLE identity_audit_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO identity_audit_owner").execute(&mut *tx).await?;
+    sqlx::raw_sql(rss_transactional_messaging_postgres::MIGRATION_SQL)
+        .execute(&mut *tx)
+        .await?;
+    install(&mut tx, instance).await?;
+    sqlx::query("SET LOCAL ROLE identity_audit_owner")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(rss_audit_postgres::MIGRATION_SQL)
+        .execute(&mut *tx)
+        .await?;
+    #[cfg(feature = "ledger")]
+    if matches!(_integrity, Integrity::Ledger(_)) {
+        sqlx::raw_sql(rss_ledger_postgres::MIGRATION_SQL)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("RESET ROLE").execute(&mut *tx).await?;
+    grant_profile(&mut tx, RUNTIME, AuthorityProfile::Runtime).await?;
+    grant_profile(
+        &mut tx,
+        "identity_maintenance",
+        AuthorityProfile::Maintenance,
+    )
+    .await?;
+    #[cfg(feature = "ledger")]
+    if matches!(_integrity, Integrity::Ledger(_)) {
+        grant_ledger(&mut tx, "identity_runtime, identity_maintenance").await?;
+    }
+    sqlx::query("INSERT INTO rss_transactional_messaging.storage_lineage VALUES(true,$1,$2)")
+        .bind([1u8; 16].as_slice())
+        .bind([2u8; 16].as_slice())
+        .execute(&mut *tx)
+        .await?;
+    for tenant in [A, B] {
+        sqlx::query("INSERT INTO rss_transactional_messaging.tenant_epoch VALUES($1::uuid,1)")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 #[cfg(feature = "ledger")]
 pub async fn grant_ledger(c: &mut sqlx::PgConnection, trusted_roles: &'static str) -> Result<()> {

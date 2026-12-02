@@ -24,7 +24,8 @@ async fn exercise(f: &Fixture) -> Result<()> {
         .store
         .inspect_session(scope, secret(&session), deadline())
         .await?;
-    let context = StepUpContext::new("fixture.change".into(), [7; 32])?;
+    let context =
+        StepUpContext::new("fixture.change".into(), [7; 32]).map_err(anyhow::Error::msg)?;
     let request = LoginRequest {
         binding: scope,
         provider: p.id,
@@ -50,18 +51,28 @@ async fn exercise(f: &Fixture) -> Result<()> {
     let FederatedOutcome::StepUp { grant, .. } = outcome else {
         anyhow::bail!("expected step-up grant")
     };
+    consume_in_host_transaction(f, &session, &context, grant.expose()).await
+}
+
+async fn consume_in_host_transaction(
+    f: &Fixture,
+    session: &rss_identity_postgres::IssuedSession,
+    context: &StepUpContext,
+    grant: &str,
+) -> Result<()> {
+    let scope = binding(f.key.tenant);
     sqlx::raw_sql("CREATE TABLE public.host_effect(value integer); GRANT INSERT ON public.host_effect TO identity_runtime").execute(&f.owner).await?;
     let proof = f
         .store
-        .inspect_session(scope, secret(&session), deadline())
+        .inspect_session(scope, secret(session), deadline())
         .await?;
-    let wrong = StepUpContext::new("fixture.other".into(), [7; 32])?;
+    let wrong = StepUpContext::new("fixture.other".into(), [7; 32]).map_err(anyhow::Error::msg)?;
     let mut c = service_login::connect(f, RUNTIME).await?;
     for (purpose, commit, accepted, effects) in [
         (&wrong, false, false, 0_i64),
-        (&context, false, true, 0),
-        (&context, true, true, 1),
-        (&context, false, false, 1),
+        (context, false, true, 0),
+        (context, true, true, 1),
+        (context, false, false, 1),
     ] {
         let mut tx = c.begin().await?;
         service_login::fence(&mut tx, f.key.tenant).await?;
@@ -70,7 +81,7 @@ async fn exercise(f: &Fixture) -> Result<()> {
             .await?;
         let result = f
             .store
-            .consume_step_up_on(&mut tx, &proof, purpose, grant.expose())
+            .consume_step_up_on(&mut tx, &proof, purpose, grant)
             .await;
         ensure!(result.is_ok() == accepted);
         if accepted {

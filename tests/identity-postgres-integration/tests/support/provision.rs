@@ -20,6 +20,10 @@ async fn persisted(f: &Fixture) -> Result<(i64, i64, i64)> {
         .bind(B).fetch_one(&f.owner).await?)
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "compare externally visible outcomes for the same host transaction"
+)]
 pub async fn settlement(f: &Fixture) -> Result<()> {
     let mut c = f.owner.acquire().await?;
     sqlx::raw_sql("CREATE ROLE provisioner LOGIN PASSWORD 'fixture-only'; CREATE TABLE public.host_marker(id integer); GRANT INSERT ON public.host_marker TO provisioner").execute(&mut *c).await?;

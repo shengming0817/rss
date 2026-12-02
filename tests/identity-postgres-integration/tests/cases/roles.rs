@@ -1,7 +1,10 @@
 use crate::{service_login, support::*};
 use anyhow::{Context, Result, ensure};
 use rss_audit_postgres::Integrity;
-use rss_identity_postgres::*;
+use rss_identity_postgres::{
+    personnel_facts::{PersonnelField, read_personnel_facts_on},
+    *,
+};
 use rss_request_context::TenantId;
 use sqlx::Connection;
 
@@ -18,33 +21,45 @@ async fn exercise(f: &Fixture) -> Result<()> {
     grant_profile(&mut owner, "combined", AuthorityProfile::Runtime).await?;
     drop(owner);
     for role in ["personnel", "combined"] {
-        let mut c = service_login::connect(f, role).await?;
-        verify_personnel_connection(&mut c).await?;
-        let mut tx = c.begin().await?;
-        service_login::fence(&mut tx, f.key.tenant).await?;
-        let subject = [f.key.principal];
-        let field = || PersonnelField::Profile {
-            source: ProfileSource::IdentityLocal,
-            path: &[],
-            max_age_seconds: std::num::NonZeroU32::MAX,
-        };
-        let page =
-            read_personnel_facts_on(&mut tx, f.store.instance(), f.key.tenant, &subject, field())
-                .await?;
-        ensure!(page.items.len() == 1 && page.items[0].principal == f.key.principal);
-        ensure!(matches!(
-            read_personnel_facts_on(
-                &mut tx,
-                f.store.instance(),
-                TenantId::parse(B)?,
-                &subject,
-                field()
-            )
-            .await,
-            Err(AuthorityError::Rejected)
-        ));
-        tx.rollback().await?;
+        personnel_reads(f, role).await?;
     }
+    read_only_grant(f).await?;
+    combined_runtime(f).await?;
+    tenant_visibility(f).await
+}
+
+async fn personnel_reads(f: &Fixture, role: &str) -> Result<()> {
+    let mut c = service_login::connect(f, role).await?;
+    verify_personnel_connection(&mut c).await?;
+    let mut tx = c.begin().await?;
+    service_login::fence(&mut tx, f.key.tenant).await?;
+    let subject = [f.key.principal];
+    let path = [String::from("displayName")];
+    let field = || PersonnelField::Profile {
+        source: ProfileSource::IdentityLocal,
+        path: &path,
+        max_age_seconds: std::num::NonZeroU32::MAX,
+    };
+    let page =
+        read_personnel_facts_on(&mut tx, f.store.instance(), f.key.tenant, &subject, field())
+            .await?;
+    ensure!(page.items.len() == 1 && page.items[0].principal == f.key.principal);
+    ensure!(matches!(
+        read_personnel_facts_on(
+            &mut tx,
+            f.store.instance(),
+            TenantId::parse(B)?,
+            &subject,
+            field()
+        )
+        .await,
+        Err(AuthorityError::Rejected)
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn read_only_grant(f: &Fixture) -> Result<()> {
     let mut c = service_login::connect(f, "personnel").await?;
     let mut tx = c.begin().await?;
     service_login::fence(&mut tx, f.key.tenant).await?;
@@ -55,6 +70,10 @@ async fn exercise(f: &Fixture) -> Result<()> {
         .context("reader unexpectedly allowed to update")?;
     ensure!(error.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"));
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn combined_runtime(f: &Fixture) -> Result<()> {
     let rt = f.runtime_as("combined").await?;
     let combined = Authority::connect_runtime(
         rt.clone(),
@@ -82,6 +101,11 @@ async fn exercise(f: &Fixture) -> Result<()> {
             .account()
             == f.key
     );
+    rt.close().await;
+    Ok(())
+}
+
+async fn tenant_visibility(f: &Fixture) -> Result<()> {
     let mut c = service_login::connect(f, "combined").await?;
     for (tenant, n) in [(A, 1_i64), (B, 0)] {
         let mut tx = c.begin().await?;
@@ -95,6 +119,5 @@ async fn exercise(f: &Fixture) -> Result<()> {
         ensure!(rows == n, "RLS scope {tenant} saw {rows} accounts");
         tx.commit().await?;
     }
-    rt.close().await;
     Ok(())
 }

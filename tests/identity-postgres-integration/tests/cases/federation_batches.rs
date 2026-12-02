@@ -63,6 +63,10 @@ async fn edit_after_scan_is_preserved_and_next_pass_sees_earlier_insert() -> Res
     .await
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "one controlled interleaving with observations before and after the cursor passes"
+)]
 async fn edit_during_scan(f: &Fixture) -> Result<()> {
     let candidates = ids(2);
     seed(f, &candidates, true).await?;
