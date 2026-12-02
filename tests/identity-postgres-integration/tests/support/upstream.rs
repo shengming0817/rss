@@ -112,12 +112,14 @@ impl UpstreamOidc for ScriptedOidc {
 pub fn service(f: &Fixture) -> Federation {
     service_on(f.store.clone(), credential_keys())
 }
+#[allow(clippy::expect_used, reason = "fixed fixture key")]
 pub fn credential_keys() -> Arc<CredentialKeys> {
     Arc::new(
         CredentialKeys::new("fixture".into(), vec![("fixture".into(), [8; 32])])
             .expect("fixture key"),
     )
 }
+#[allow(clippy::unwrap_used, reason = "valid fixture configuration")]
 pub fn service_on(authority: Authority, keys: Arc<CredentialKeys>) -> Federation {
     Federation::new(
         rss_identity_core::groups::GroupFactsMaxAge::new(300).unwrap(),

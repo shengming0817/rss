@@ -21,39 +21,75 @@ async fn coordinates(f: &Fixture) -> Result<Vec<(i64, i64, Vec<u8>)>> {
 }
 #[tokio::test]
 async fn second_batch_failure_rolls_back_its_entire_prefix() -> Result<()> {
-    run(Integrity::Plain,Some(ScriptedOidc::new(true)),async |f|{
-        seed(f,&ids(10),true).await?;
-        let s=service(f);let scope=binding(f.key.tenant);let before=events(f).await?;
-        sqlx::raw_sql("CREATE SEQUENCE public.audit_attempt; CREATE FUNCTION public.reject_tenth() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    run(
+        Integrity::Plain,
+        Some(ScriptedOidc::new(true)),
+        partial_batch,
+    )
+    .await
+}
+
+async fn partial_batch(f: &Fixture) -> Result<()> {
+    seed(f, &ids(10), true).await?;
+    let s = service(f);
+    let scope = binding(f.key.tenant);
+    let before = events(f).await?;
+    sqlx::raw_sql("CREATE SEQUENCE public.audit_attempt; CREATE FUNCTION public.reject_tenth() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
         BEGIN IF nextval('public.audit_attempt')=10 THEN RAISE EXCEPTION 'fixture audit rejection'; END IF; RETURN NEW; END $$;
         CREATE TRIGGER reject_tenth BEFORE INSERT ON rss_audit.records FOR EACH ROW EXECUTE FUNCTION public.reject_tenth()").execute(&f.owner).await?;
-        ensure!(matches!(s.reconcile_assurance_profiles(scope,deadline()).await,Err(AuthorityError::RolledBack(_))));
-        let rows=coordinates(f).await?;let changed=(2,2,vec![1;32]);let original=(1,1,vec![0;32]);
-        ensure!(rows==[vec![changed.clone();8],vec![original;2]].concat());
-        ensure!(events(f).await?==before+8);
-        sqlx::query("DROP TRIGGER reject_tenth ON rss_audit.records").execute(&f.owner).await?;
-        s.reconcile_assurance_profiles(scope,deadline()).await?;
-        ensure!(coordinates(f).await?==vec![changed;10] && events(f).await?==before+10);
-        Ok(())
-    }).await
+    ensure!(matches!(
+        s.reconcile_assurance_profiles(scope, deadline()).await,
+        Err(AuthorityError::RolledBack(_))
+    ));
+    let rows = coordinates(f).await?;
+    let changed = (2, 2, vec![1; 32]);
+    let original = (1, 1, vec![0; 32]);
+    ensure!(rows == [vec![changed.clone(); 8], vec![original; 2]].concat());
+    ensure!(events(f).await? == before + 8);
+    sqlx::query("DROP TRIGGER reject_tenth ON rss_audit.records")
+        .execute(&f.owner)
+        .await?;
+    s.reconcile_assurance_profiles(scope, deadline()).await?;
+    ensure!(coordinates(f).await? == vec![changed; 10] && events(f).await? == before + 10);
+    Ok(())
 }
 #[tokio::test]
 async fn edit_after_scan_is_preserved_and_next_pass_sees_earlier_insert() -> Result<()> {
-    run(Integrity::Plain,Some(ScriptedOidc::new(true)),async |f|{
-        let candidates=ids(2);seed(f,&candidates,true).await?;
-        let before=events(f).await?;let mut editor=f.owner.begin().await?;
-        let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM identity_authority.tenants WHERE tenant_id=$1::uuid FOR UPDATE").bind(A).fetch_one(&mut *editor).await?;
-        let s=service(f);let worker=s.clone();let scope=binding(f.key.tenant);
-        let task=tokio::spawn(async move{worker.reconcile_assurance_profiles(scope,deadline()).await});
-        wait_for_lock(f,pid,1).await?;
-        sqlx::query("UPDATE identity_authority.providers SET config_version=3,revocation_epoch=3,assurance_profile=$2 WHERE provider_id=$1").bind(candidates[0]).bind([1u8;32].as_slice()).execute(&mut *editor).await?;
-        sqlx::query("INSERT INTO identity_authority.providers SELECT tenant_id,$2,1,1,true,settings,$3,1 FROM identity_authority.providers WHERE provider_id=$1").bind(candidates[0]).bind(Uuid::from_u128(1)).bind([0u8;32].as_slice()).execute(&mut *editor).await?;
-        editor.commit().await?;task.await??;
-        let edited=(3,3,vec![1;32]);let synced=(2,2,vec![1;32]);
-        ensure!(coordinates(f).await?==vec![(1,1,vec![0;32]),edited.clone(),synced.clone()] && events(f).await?==before+1);
-        s.reconcile_assurance_profiles(scope,deadline()).await?;
-        s.reconcile_assurance_profiles(scope,deadline()).await?;
-        ensure!(coordinates(f).await?==vec![synced.clone(),edited,synced] && events(f).await?==before+2);
-        Ok(())
-    }).await
+    run(
+        Integrity::Plain,
+        Some(ScriptedOidc::new(true)),
+        edit_during_scan,
+    )
+    .await
+}
+
+async fn edit_during_scan(f: &Fixture) -> Result<()> {
+    let candidates = ids(2);
+    seed(f, &candidates, true).await?;
+    let before = events(f).await?;
+    let mut editor = f.owner.begin().await?;
+    let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM identity_authority.tenants WHERE tenant_id=$1::uuid FOR UPDATE").bind(A).fetch_one(&mut *editor).await?;
+    let s = service(f);
+    let worker = s.clone();
+    let scope = binding(f.key.tenant);
+    let task =
+        tokio::spawn(async move { worker.reconcile_assurance_profiles(scope, deadline()).await });
+    wait_for_lock(f, pid, 1).await?;
+    sqlx::query("UPDATE identity_authority.providers SET config_version=3,revocation_epoch=3,assurance_profile=$2 WHERE provider_id=$1").bind(candidates[0]).bind([1u8;32].as_slice()).execute(&mut *editor).await?;
+    sqlx::query("INSERT INTO identity_authority.providers SELECT tenant_id,$2,1,1,true,settings,$3,1 FROM identity_authority.providers WHERE provider_id=$1").bind(candidates[0]).bind(Uuid::from_u128(1)).bind([0u8;32].as_slice()).execute(&mut *editor).await?;
+    editor.commit().await?;
+    task.await??;
+    let edited = (3, 3, vec![1; 32]);
+    let synced = (2, 2, vec![1; 32]);
+    ensure!(
+        coordinates(f).await? == vec![(1, 1, vec![0; 32]), edited.clone(), synced.clone()]
+            && events(f).await? == before + 1
+    );
+    s.reconcile_assurance_profiles(scope, deadline()).await?;
+    s.reconcile_assurance_profiles(scope, deadline()).await?;
+    ensure!(
+        coordinates(f).await? == vec![synced.clone(), edited, synced]
+            && events(f).await? == before + 2
+    );
+    Ok(())
 }

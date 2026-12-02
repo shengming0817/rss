@@ -71,24 +71,57 @@ impl<S: Subscriber> Layer<S> for Observer {
 
 #[tokio::test]
 async fn candidate_pages_and_write_transactions_follow_fixed_work() -> Result<()> {
-    run(rss_audit_postgres::Integrity::Plain,Some(ScriptedOidc::new(true)),async |f|{
-        let s=service(f);
-        // Contiguous populations exercise both boundaries; split changes must pay one write per page.
-        for (n,changed) in [(8,vec![]),(8,(0..8).collect()),(9,(0..9).collect()),
-                             (64,vec![0]),(65,vec![63,64]),(65,(0..65).collect())] {
-            sqlx::query("DELETE FROM identity_authority.providers WHERE tenant_id=$1::uuid").bind(A).execute(&f.owner).await?;
-            let rows=ids(n);
-            seed(f,&rows,false).await?;
-            let stale:Vec<_>=changed.iter().map(|i|rows[*i]).collect();
-            sqlx::query("UPDATE identity_authority.providers SET assurance_profile=$1 WHERE provider_id=ANY($2)").bind([0u8;32].as_slice()).bind(&stale).execute(&f.owner).await?;
-            let sql=Arc::new(Sql::default());
-            s.reconcile_assurance_profiles(binding(f.key.tenant),deadline())
-                .with_subscriber(tracing_subscriber::registry().with(Observer(sql.clone()))).await?;
-            let pages=rows.len().div_ceil(64);
-            let writes:usize=rows.chunks(64).map(|page|page.iter().filter(|id|stale.contains(id)).count().div_ceil(8)).sum();
-            let observed=(sql.scans.load(Ordering::Relaxed),sql.candidates.load(Ordering::Relaxed),
-                          sql.writes.load(Ordering::Relaxed),sql.transactions.load(Ordering::Relaxed));
-            ensure!(observed==(pages,rows.len(),writes,1+pages+writes),"N={n} changed={changed:?} observations={observed:?}");
-        }Ok(())
-    }).await
+    run(
+        rss_audit_postgres::Integrity::Plain,
+        Some(ScriptedOidc::new(true)),
+        exercise,
+    )
+    .await
+}
+
+async fn exercise(f: &Fixture) -> Result<()> {
+    let s = service(f);
+    // Contiguous populations exercise both boundaries; split changes must pay one write per page.
+    for (n, changed) in [
+        (8, vec![]),
+        (8, (0..8).collect()),
+        (9, (0..9).collect()),
+        (64, vec![0]),
+        (65, vec![63, 64]),
+        (65, (0..65).collect()),
+    ] {
+        sqlx::query("DELETE FROM identity_authority.providers WHERE tenant_id=$1::uuid")
+            .bind(A)
+            .execute(&f.owner)
+            .await?;
+        let rows = ids(n);
+        seed(f, &rows, false).await?;
+        let stale: Vec<_> = changed.iter().map(|i| rows[*i]).collect();
+        sqlx::query("UPDATE identity_authority.providers SET assurance_profile=$1 WHERE provider_id=ANY($2)").bind([0u8;32].as_slice()).bind(&stale).execute(&f.owner).await?;
+        let sql = Arc::new(Sql::default());
+        s.reconcile_assurance_profiles(binding(f.key.tenant), deadline())
+            .with_subscriber(tracing_subscriber::registry().with(Observer(sql.clone())))
+            .await?;
+        let pages = rows.len().div_ceil(64);
+        let writes: usize = rows
+            .chunks(64)
+            .map(|page| {
+                page.iter()
+                    .filter(|id| stale.contains(id))
+                    .count()
+                    .div_ceil(8)
+            })
+            .sum();
+        let observed = (
+            sql.scans.load(Ordering::Relaxed),
+            sql.candidates.load(Ordering::Relaxed),
+            sql.writes.load(Ordering::Relaxed),
+            sql.transactions.load(Ordering::Relaxed),
+        );
+        ensure!(
+            observed == (pages, rows.len(), writes, 1 + pages + writes),
+            "N={n} changed={changed:?} observations={observed:?}"
+        );
+    }
+    Ok(())
 }

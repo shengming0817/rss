@@ -25,24 +25,31 @@ pub const A: &str = "11111111-1111-4111-8111-111111111111";
 pub const B: &str = "22222222-2222-4222-8222-222222222222";
 pub const RUNTIME: &str = "identity_runtime";
 
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 pub fn password() -> Password {
     Password::new("correct horse battery staple".into()).expect("valid fixture password")
 }
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 pub fn login(name: &str) -> LoginKey {
     LoginKey::parse(name).expect("valid fixture login")
 }
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 pub fn source() -> AttemptSource {
     AttemptSource::parse("local-test").expect("valid fixture source")
 }
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 pub fn deadline() -> Deadline {
     Deadline::from_timeout(&TestClock, Duration::from_secs(30)).expect("bounded operation")
 }
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 fn storage() -> StorageIdentity {
     StorageIdentity::new([1; 16], [2; 16]).expect("fixture storage")
 }
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 pub fn binding(tenant: TenantId) -> ExecutionBinding {
     ExecutionBinding::new(storage(), tenant, Epoch::new(1).expect("nonzero epoch"))
 }
+#[allow(clippy::expect_used, reason = "validated fixture value")]
 pub fn secret(issued: &IssuedSession) -> SessionSecret {
     SessionSecret::parse(issued.secret().expose().into()).expect("issued secret")
 }
