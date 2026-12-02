@@ -132,7 +132,7 @@ async fn changed_current_body_rolls_back_and_repair_allows_replay() -> anyhow::R
 }
 
 #[tokio::test]
-async fn fixed_snapshot_rejects_borrowed_resolution() -> anyhow::Result<()> {
+async fn borrowed_resolution_rejects_foreign_tenants_and_fixed_snapshots() -> anyhow::Result<()> {
     pg::prove(SCHEMAS, async |db| {
         seed(db).await?;
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -158,6 +158,25 @@ async fn fixed_snapshot_rejects_borrowed_resolution() -> anyhow::Result<()> {
             .into_iter()
             .next()
             .context("missing local observation")?;
+        let foreign = rss_projection::SourceScope::new(
+            rss_request_context::TenantId::parse(pg::OTHER)?,
+            bridge.source.scope().source(),
+        )?;
+        let ordinary = rss_projection_postgres::PgStore::new(db.writer.clone(), &control).await?;
+        let source = bridge.source.clone();
+        let same_item = item.clone();
+        let rejected = ordinary
+            .local_tx(&foreign, &control, move |tx| {
+                Box::pin(async move { Ok(source.resolve_in_transaction(tx, &same_item).await) })
+            })
+            .await?
+            .err()
+            .context("accepted a foreign tenant transaction")?;
+        assert_eq!(rejected.kind(), rss_projection::ErrorKind::ScopeMismatch);
+        assert_eq!(
+            rejected.diagnostic().map(|d| d.phase()),
+            Some(Phase::Admission)
+        );
         let source = bridge.source.clone();
         let result = bridge
             .projection

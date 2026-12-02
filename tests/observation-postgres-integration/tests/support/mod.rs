@@ -87,7 +87,7 @@ pub async fn retire(store: &PgStore<TestClock>, scope: &Scope, revision: u64) ->
         .await
 }
 pub async fn maintenance(db: &pg::Database) -> anyhow::Result<PgMaintenance<TestClock>> {
-    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) FROM proof_writer; GRANT EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) TO proof_reader").execute(&db.admin).await?;
+    sqlx::raw_sql("REVOKE ALL ON ALL TABLES IN SCHEMA rss_observation FROM proof_reader; REVOKE EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) FROM proof_writer; GRANT EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) TO proof_reader").execute(&db.admin).await?;
     Ok(PgMaintenance::new(db.reader().await?, TestClock, deadline()).await?)
 }
 pub fn grant(scope: &Scope, cutoff: i64, through: i64) -> Result<MaintenanceGrant, Error> {

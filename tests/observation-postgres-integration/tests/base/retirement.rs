@@ -133,19 +133,20 @@ async fn verify_grants(
         ErrorKind::Unauthorized
     );
     let reader = db.reader().await?;
-    for invalid in [0, 1025] {
+    let foreign = scope(pg::OTHER, "windows", "old")?;
+    for (target, limit, state) in [(s, 0, "OB005"), (s, 1025, "OB005"), (&foreign, 1, "OB007")] {
         let mut tx = pg::begin(&reader, pg::TENANT).await?;
         let err = sqlx::query("SELECT * FROM rss_observation.reclaim($1,$2,1,NULL,$3)")
-            .bind(s.encode()?)
+            .bind(target.encode()?)
             .bind(cutoff)
-            .bind(invalid)
+            .bind(limit)
             .execute(&mut *tx)
             .await
             .err()
             .context("operation unexpectedly succeeded")?;
         assert_eq!(
             err.as_database_error().and_then(|e| e.code()).as_deref(),
-            Some("OB005")
+            Some(state)
         );
         tx.rollback().await?;
     }

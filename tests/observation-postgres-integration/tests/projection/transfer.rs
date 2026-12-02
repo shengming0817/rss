@@ -21,7 +21,9 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
         .await?;
     ensure!(
         out.status.success(),
-        "failed to observe isolated PG network counter"
+        "docker {args:?} exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
@@ -85,16 +87,23 @@ pub async fn sample(
     let initial = rss(measure).await?;
     let before = transmitted(id).await?;
     let start = TestClock.now();
-    let (loaded, held, logical) = match mode {
+    let (loaded, held, logical, elapsed) = match mode {
         "reference" => {
             let items = try_join_all((0..pages).map(|_| async {
                 anyhow::Ok(events(src.read(src.scope(), None, page(2)?, &c).await?)?)
             }))
             .await?;
+            let read_time = TestClock.now() - start;
             let loaded = transmitted(id).await?;
             let held = rss(measure).await?;
+            let resolve_start = TestClock.now();
             let bytes = reference_bytes(&src, &items, &c).await?;
-            (loaded, held, bytes)
+            (
+                loaded,
+                held,
+                bytes,
+                read_time + (TestClock.now() - resolve_start),
+            )
         }
         "local" => {
             let src = Arc::new(src.into_local());
@@ -102,14 +111,20 @@ pub async fn sample(
                 anyhow::Ok(events(src.read(src.scope(), None, page(2)?, &c).await?)?)
             }))
             .await?;
+            let read_time = TestClock.now() - start;
             let loaded = transmitted(id).await?;
             let held = rss(measure).await?;
+            let resolve_start = TestClock.now();
             let bytes = local_bytes(&src, &pg, &items, &c).await?;
-            (loaded, held, bytes)
+            (
+                loaded,
+                held,
+                bytes,
+                read_time + (TestClock.now() - resolve_start),
+            )
         }
         _ => anyhow::bail!("unsupported resolution mode"),
     };
-    let elapsed = TestClock.now() - start;
     let after = transmitted(id).await?;
     Ok(Sample {
         source_bytes: loaded.checked_sub(before).context("server counter reset")?,

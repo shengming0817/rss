@@ -35,6 +35,11 @@ owns_containers = true
 role = "measurement"
 test_inputs = ["tests/projection/measurement.rs","tests/projection/transfer.rs"]
 */
+pub const SCHEMAS: &[(&str, &str)] = &[
+    SCHEMA,
+    ("rss_projection", rss_projection_postgres::MIGRATION_SQL),
+];
+
 mod body_access;
 mod measurement;
 #[path = "../../../fixtures/pg_roles.rs"]

@@ -1,5 +1,4 @@
 use super::*;
-use bridge::SCHEMAS;
 #[tokio::test]
 async fn local_recheck_does_not_transfer_a_second_body() -> anyhow::Result<()> {
     pg::prove(SCHEMAS, async |db| {

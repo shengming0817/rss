@@ -6,10 +6,6 @@ use rss_projection::{
 use rss_projection_postgres::{
     EffectIsolation, PgEffect, PgEffectOutcome, PgOperationError, PgTransaction,
 };
-pub const SCHEMAS: &[(&str, &str)] = &[
-    SCHEMA,
-    ("rss_projection", rss_projection_postgres::MIGRATION_SQL),
-];
 const DEFINITION: DefinitionIdentity = DefinitionIdentity::new([42; 32]);
 pub struct Facts(pub Arc<PgSource<TestClock, LocalPages>>);
 impl PgEffect for Facts {
