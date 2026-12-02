@@ -122,6 +122,7 @@ def selection():
             or not isinstance(impact['reasons'], list) or (impact['full'] and impact['packages'])):
         raise ValueError('invalid impact contract or unavailable candidate risk declarations')
     requested = os.environ.get('CI_FILTER', 'all()')
+    scope = explicit_targets(requested)
     deep = os.environ.get('CI_FULL') == '1'
     full = deep or impact['full'] or requested != 'all()'
     measurement = json.loads(os.environ['CI_MEASUREMENT']) if os.environ.get('CI_MEASUREMENT') else None
@@ -130,7 +131,9 @@ def selection():
         raise ValueError('measurement requires an explicit filter, baseline, load and configuration')
     for group in impact['risk_groups']:
         role = group['role']
-        if role == 'child':
+        if scope is not None and (group['consumer'], group['binary']) not in scope:
+            reason = 'outside-explicit-target'
+        elif role == 'child':
             reason = 'parent-only'
         elif role == 'measurement':
             reason = 'explicit-measurement' if measurement else 'measurement-not-requested'
@@ -143,9 +146,10 @@ def selection():
         else:
             reason = group['reason']
         group['reason'] = reason
-        group['selected'] = reason not in ('parent-only', 'measurement-not-requested', 'no-related-input')
+        group['selected'] = reason not in ('parent-only', 'measurement-not-requested', 'no-related-input', 'outside-explicit-target')
     return impact | {'full': full, 'packages': [] if full else impact['packages'], 'format': 'risk-inventory-1',
-                     'requested': requested, 'measurement': measurement, 'coverage': full and requested == 'all()',
+                     'requested': requested, 'explicit_targets': [list(t) for t in sorted(scope)] if scope is not None else None,
+                     'measurement': measurement, 'coverage': full and requested == 'all()',
                      'deep': deep, 'sha': head, 'base': base}
 
 
@@ -215,7 +219,9 @@ def archive_specs(plan):
     groups = plan['risk_groups']
     integrations = {g['consumer'] for g in groups if g['consumer'].endswith('-integration')}
     regular = sorted(set(plan['packages']) - integrations)
-    scope = explicit_targets(plan['requested'])
+    scope = plan.get('explicit_targets')
+    if scope is not None:
+        scope = {tuple(t) for t in scope}
     if scope is not None:
         declared = {(g['consumer'], g['binary']) for g in groups}
         regular = sorted({p for p, _ in scope - declared if p not in integrations})
@@ -227,13 +233,27 @@ def archive_specs(plan):
     for group in groups:
         profile = (group['consumer'], tuple(ci_risk.feature_args(group)))
         profiles.setdefault(profile, []).append(group)
-    for i, ((package, flags), members) in enumerate(sorted(profiles.items())):
+    # Equivalent Cargo requests (e.g. a default feature also requested explicitly)
+    # prove the same profile. Resolve only consumers that declare multiple variants.
+    variants = {}
+    for (package, flags), members in sorted(profiles.items()):
+        closure = ''
+        if sum(p == package for p, _ in profiles) > 1:
+            closure = run(['cargo', 'tree', '--locked', '-p', package, *flags, '--prefix', 'none',
+                           '--format', '{p}|{f}'], capture=True)
+        representative, merged = variants.setdefault((package, closure), (flags, []))
+        merged.extend(members)
+    for i, ((package, _), (flags, members)) in enumerate(variants.items()):
         binaries = sorted({g['binary'] for g in members if g['selected'] and
                            (scope is None or (package, g['binary']) in scope)})
         if binaries:
             built = [g for g in members if g['binary'] in binaries]
-            yield f'{provider_lane(package)}-risk-{i}', ['-p', package, *flags,
-                   *[v for b in binaries for v in ('--test', b)]], built
+            targets = [v for b in binaries for v in ('--test', b)]
+            all_declared = {g['binary'] for g in groups if g['consumer'] == package}
+            if package.endswith('-integration') and set(binaries) == all_declared and scope is None:
+                # Include Cargo lib/bin harnesses too: unowned entries must surface in discovery.
+                targets = ['--tests']
+            yield f'{provider_lane(package)}-risk-{i}', ['-p', package, *flags, *targets], built
 
 
 def risk_ref(group):
@@ -262,14 +282,14 @@ def archived_tests(plan, members, args, dep_info, available, decisions):
         for g in owners:
             if not g['selected'] or (ignored and g['role'] not in ('measurement', 'scale')):
                 continue
-            matched.add(risk_ref(g))
+            matched.add((risk_ref(g), g['binary'], g['namespace']))
             if entry in permitted:
                 selected.append(g)
         if selected:
-            rows.append(dict(package=package, binary=binary, name=name, risks=[risk_ref(g) for g in selected],
+            rows.append(dict(package=package, binary=binary, name=name, risks=sorted({risk_ref(g) for g in selected}),
                              ignored=ignored, brokers=sorted({b for g in selected for b in g['brokers']})))
     for g in members:
-        if g['selected'] and risk_ref(g) not in matched:
+        if g['selected'] and (risk_ref(g), g['binary'], g['namespace']) not in matched:
             raise ValueError(f"selected risk group {g['id']} has zero runnable entries")
     # Narrow only when every requested reader was found in the candidate's compiled binaries.
     readers = {e['compiled_input'] for g in members for e in g['triggers'] if e['compiled_input']}

@@ -77,6 +77,16 @@ class ConsumerProof(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'zero runnable|unowned'):
                         pipeline.build(plan)
 
+    def test_equivalent_feature_requests_have_one_execution_archive(self):
+        group = dict(id='one', consumer='proof-integration', binary='suite', default=True,
+                     features=[], selected=True)
+        plan = dict(packages=['proof-integration'], full=False, requested='all()',
+                    risk_groups=[group, group | {'id':'two','features':['already-default']}])
+        with patch.object(pipeline, 'run', return_value='proof-integration v1|already-default,default'):
+            specs = list(pipeline.archive_specs(plan))
+        self.assertEqual(len(specs), 1)
+        self.assertEqual({g['id'] for g in specs[0][2]}, {'one','two'})
+
     def test_actual_binary_identity_and_role_conflicts(self):
         group = dict(id='one', consumer='sample', binary='first', namespace='', selected=True, role='regular',
                      brokers=[], reason='regular-full', triggers=[], owner_package='sample')

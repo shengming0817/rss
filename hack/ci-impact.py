@@ -561,8 +561,6 @@ def select(root, base, head):
             if not changes:
                 reason = 'selector-only' if selector else ('docs-only' if had_changes else 'no-changes')
                 return selection(False, [], [reason], decisions(groups, {}))
-            if any(is_global(path) for _, path in changes):
-                raise SelectionError('global-input')
             with checkout(root, base) as previous:
                 before, after = metadata(previous), metadata(current)
                 roots, _, _ = workspace_graph(current, after)
@@ -576,6 +574,8 @@ def select(root, base, head):
                 retired = {g['source'] for g in old_groups.values()} - {g['source'] for g in groups.values()}
                 if retired & current_targets:
                     raise ValueError(f'test target lost its risk declarations: {sorted(retired & current_targets)}')
+                if any(is_global(path) for _, path in changes):
+                    raise SelectionError('global-input')
                 old_evidence, evidence = {}, {}
                 old_affected, _ = analyze_side(previous, base, [(s,p) for s,p in changes if s != 'A'],
                                               before, old_groups, seeds, old_evidence, old=True)

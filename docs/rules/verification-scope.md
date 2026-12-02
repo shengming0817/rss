@@ -44,7 +44,7 @@
 ## 默认选择
 
 - 普通 PR 验证改动所属 Cargo 包、其仓内反向依赖及必要 T2。移动文件覆盖旧、新路径的使用方，复制文件按新增目标选择。
-- T2 风险组在 Cargo test target 入口文件头声明。以 `/* rss-ci` 独占一行开始、`*/` 结束，中间使用 TOML 的 `[[risk_group]]`。每组给出唯一 `id` 和生产 `owner_package`。默认选整个 binary、常规角色和 consumer 的默认 features。可用 `namespace` 限定 Rust 模块，用 `features` / `no_default_features` 指定独立构建。完整函数名由归档的 nextest 发现。
+- T2 风险组在 Cargo test target 入口文件头声明。以 `/* rss-ci` 独占一行开始、`*/` 结束，中间使用 TOML 的 `[[risk_group]]`。组身份由生产 `owner_package`、风险 `id` 和实际 consumer/profile 共同确定。默认选整个 binary、常规角色和 consumer 的默认 features。可用 `namespace` 限定 Rust 模块，用 `features` / `no_default_features` 指定独立构建。完整函数名由归档的 nextest 发现。
 - `inputs` 是相对于生产 owner 的已知私有路径，`test_inputs` 是相对于 consumer 的测试模块路径。目录以斜杠结尾。公共接口、schema、事务或未映射输入按两侧实际 Cargo 消费关系扩大。共享 fixture 按 Git 两侧读者和 rustc dep-info 选择，缺证据时扩大到相关目标。显式共享 broker 由 `brokers` 声明。
 - `role` 可取 regular、scale、measurement、child。常规 full 运行 regular；规模专项由 `scale_inputs`（owner 相对路径）、`workspace_inputs`（跨包路径）、测试变更、相关未知影响或显式选择触发。用 `make ci CI_PART=tests CI_FILTER='binary(=local_projection) and test(/^partition_head::/)'` 复跑 Outbox 专项。measurement 必须显式筛选，并通过 `CI_MEASUREMENT` 提供含 baseline、load 和 configuration 的 JSON；child 由父测试启动。
 - plan 记录选中或跳过的原因，build manifest 记录 SHA、独立归档、Cargo 参数、实际 features、平台和执行入口。选中组零匹配、角色冲突或制品身份错误均阻断执行。部署及产品 T3 仍归产品。
