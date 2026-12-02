@@ -100,6 +100,26 @@ impl Fixture {
         )
     }
 }
+async fn install(
+    pg: &testkit::PgTlsFixture,
+    owner: &PgPool,
+    candidate: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(binary) = candidate {
+        let mut input =
+            testkit::example_process::pg_input(pg, &pg.params().username, &tenant().to_string());
+        input["install"] = true.into();
+        input["password"] = pg.params().password.clone().into();
+        testkit::example_process::run_binary(binary, &input, Duration::from_secs(60)).await?;
+    } else {
+        sqlx::raw_sql(MIGRATION_SQL).execute(owner).await?;
+        let mut tx = owner.begin().await?;
+        grant_consumer(&mut tx, "projection_worker").await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn run(
     candidate: Option<&str>,
     scenario: impl AsyncFnOnce(&Fixture, &testkit::PgTlsFixture) -> anyhow::Result<()>,
@@ -133,18 +153,7 @@ async fn run(
         .connect_with(options.clone())
         .await?;
     sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
-    if let Some(binary) = candidate {
-        let mut input =
-            testkit::example_process::pg_input(&pg, &params.username, &tenant().to_string());
-        input["install"] = true.into();
-        input["password"] = params.password.clone().into();
-        testkit::example_process::run_binary(binary, &input, Duration::from_secs(60)).await?;
-    } else {
-        sqlx::raw_sql(MIGRATION_SQL).execute(&owner).await?;
-        let mut tx = owner.begin().await?;
-        grant_consumer(&mut tx, "projection_worker").await?;
-        tx.commit().await?;
-    }
+    install(&pg, &owner, candidate).await?;
     sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_producer; GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO projection_producer; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO projection_producer,projection_worker;").execute(&owner).await?;
     fence_fixture::provision(&owner).await?;
     let config = |user| -> anyhow::Result<PgConfig> {
