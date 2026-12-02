@@ -4471,6 +4471,7 @@ dependencies = [
  "anyhow",
  "futures",
  "hmac 0.12.1",
+ "ring",
  "rss-contract",
  "rss-data-protection",
  "rss-redact",

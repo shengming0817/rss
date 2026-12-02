@@ -30,6 +30,7 @@ futures = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 [dev-dependencies]
+ring.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync"] }
 anyhow.workspace = true
 [lints]
