@@ -810,6 +810,26 @@ pub use cases::shared::Original;
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.entra"})
 
+    def test_declared_target_move_and_exit(self):
+        old = 'tests/leaf-integration/tests/provider.rs'
+        new = 'tests/leaf-integration/tests/renamed.rs'
+        declaration = '/* rss-ci\n[[risk_group]]\nid="leaf.provider"\nowner_package="leaf"\n*/\n'
+        base = self.repo.change(old, declaration + '#[test] fn smoke() {}\n')
+        head = self.repo.rename(old, new)
+        _, plan = self.repo.select(base=base, head=head)
+        group, = plan['risk_groups']
+        self.assertEqual(group['binary'], 'renamed')
+        self.assertEqual({(e['side'],e['changed_input']) for e in group['triggers']},
+                         {('base',old), ('head',new)})
+        removed = self.repo.change(new, '#[test] fn smoke() {}\n')
+        result = subprocess.run([*selector_command(), '--base',head,'--head',removed],cwd=self.repo.root,
+                                capture_output=True,text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing risk declaration', result.stderr)
+        exited = self.repo.delete(new)
+        _, plan = self.repo.select(base=head, head=exited)
+        self.assertEqual(plan['risk_groups'], [])
+
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")
         _, added = self.repo.select(head=head)
