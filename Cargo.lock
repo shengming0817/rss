@@ -1565,8 +1565,12 @@ name = "device-command-postgres-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
+ "rss-contract",
+ "rss-device-command",
  "rss-device-command-postgres",
  "rss-examples",
+ "rss-request-context",
  "rss-transactional-messaging",
  "rss-transactional-messaging-postgres",
  "serde_json",
