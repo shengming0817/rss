@@ -119,7 +119,7 @@ The injected monotonic Clock shares the caller Deadline domain. One absolute bud
 covers acquire, lock, statements, decoding and settlement, with server statement/lock
 watchdogs. PostgreSQL provides persisted UTC receipt timestamps. `close(deadline)`
 closes the adopted pool (including its clones) and waits for borrowers within budget;
-the host owns worker/task shutdown. The `integration` feature can simulate loss of a successful commit acknowledgement.
+the host owns worker/task shutdown.
 
 ## Query and cursor contract
 
@@ -148,6 +148,12 @@ not bound the scan. Receipt reconstruction verifies structural fields; the trust
 provider still owns the truth of durable admission.
 
 ## Proof and examples
+
+For the explicit mixed-write measurement, select `measurement::mixed_write_load` in the
+`pg_storage` test target. Supply `CI_MEASUREMENT` with the baseline revision,
+host configuration and a `load` object containing `pairs`, `large_samples` and
+`concurrency`. Compare candidate and baseline with identical input. The output
+records committed samples, elapsed time, small-write p99 and sampled process RSS.
 
 The public consumers exercise plain PostgreSQL and the shared and native TimescaleDB profiles.
 `crates/examples` provides `timeseries-install` and `timeseries-pg`; fixture input arrives

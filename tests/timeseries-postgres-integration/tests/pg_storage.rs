@@ -35,33 +35,75 @@ owner_package = "rss-timeseries-postgres"
 namespace = "lifecycle"
 inputs = ["src/maintain/prune.rs"]
 test_inputs = ["tests/lifecycle/"]
+[[risk_group]]
+id = "pg.scale-expiry"
+owner_package = "rss-timeseries-postgres"
+role = "scale"
+namespace = "cost::expiry"
+scale_inputs = ["src/maintain/prune.rs", "migrations/functions.sql", "migrations/tables.sql"]
+test_inputs = ["tests/cost/expiry.rs", "tests/cost/mod.rs"]
+scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
+[[risk_group]]
+id = "pg.scale-invalidation"
+owner_package = "rss-timeseries-postgres"
+role = "scale"
+namespace = "cost::invalidation"
+scale_inputs = ["src/write.rs", "src/write/", "migrations/admission.sql", "migrations/functions.sql", "migrations/tables.sql"]
+test_inputs = ["tests/cost/invalidation.rs", "tests/cost/mod.rs"]
+scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
+[[risk_group]]
+id = "pg.scale-density"
+owner_package = "rss-timeseries-postgres"
+role = "scale"
+namespace = "cost::density"
+scale_inputs = ["src/aggregate.rs", "src/aggregate/", "src/read/query.rs", "src/maintain/recompute.rs", "migrations/tables.sql"]
+test_inputs = ["tests/cost/density.rs", "tests/cost/mod.rs"]
+scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
+[[risk_group]]
+id = "pg.write-measurement"
+owner_package = "rss-timeseries-postgres"
+role = "measurement"
+namespace = "measurement"
+test_inputs = ["tests/measurement/"]
 */
-#[path="../../fixtures/timeseries_store.rs"] mod fixture;
+#[path = "../../fixtures/timeseries_store.rs"]
+mod fixture;
 use fixture::*;
 
 mod admission;
-mod settlement;
+mod cost;
 mod isolation;
+mod lifecycle;
+mod measurement;
 mod pages;
 mod rollup;
-mod lifecycle;
-async fn database(a:testkit::NetworkAttachment<'_>)->anyhow::Result<testkit::PgTlsFixture>{
-    Ok(testkit::postgres_tls(a,testkit::PgTlsServerIdentity::MatchingHost).await?)
+mod settlement;
+async fn database(a: testkit::NetworkAttachment<'_>) -> anyhow::Result<testkit::PgTlsFixture> {
+    Ok(testkit::postgres_tls(a, testkit::PgTlsServerIdentity::MatchingHost).await?)
 }
-async fn install(admin:&PgPool,p:&StorageProfile,_base:&PgConnectOptions)->anyhow::Result<Option<PgPool>>{
+async fn install(
+    admin: &PgPool,
+    p: &StorageProfile,
+    _base: &PgConnectOptions,
+) -> anyhow::Result<Option<PgPool>> {
     schema(admin,p,"SELECT rss_timeseries.create_partition(0,100); GRANT USAGE ON SCHEMA rss_timeseries TO ts_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA rss_timeseries TO ts_runtime; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_timeseries TO ts_runtime; REVOKE EXECUTE ON FUNCTION rss_timeseries.create_partition(bigint,bigint) FROM ts_runtime").await?;
     Ok(None)
 }
-fn connections(pool:&PgPool,_:Option<&PgPool>)->StoreConnections { StoreConnections::Runtime(pool.clone()) }
-async fn postgres(name:&str)->anyhow::Result<Fixture>{
-    Fixture::open(name,StorageProfile::PostgreSQL,limits()?).await
+fn connections(pool: &PgPool, _: Option<&PgPool>) -> StoreConnections {
+    StoreConnections::Runtime(pool.clone())
+}
+async fn postgres(name: &str) -> anyhow::Result<Fixture> {
+    Fixture::open(name, StorageProfile::PostgreSQL, limits()?).await
 }
 
-fn assert_same_receipt(a:&Receipt,b:&Receipt){
-    assert_eq!(a.identity().stream,b.identity().stream);
-    assert_eq!(a.identity().batch_id,b.identity().batch_id);
-    assert_eq!(a.identity().digest,b.identity().digest);
-    assert_eq!(a.received_at(),b.received_at());
-    assert_eq!(a.replay_until(),b.replay_until());
-    assert_eq!((a.new_samples(),a.replayed_samples()),(b.new_samples(),b.replayed_samples()));
+fn assert_same_receipt(a: &Receipt, b: &Receipt) {
+    assert_eq!(a.identity().stream, b.identity().stream);
+    assert_eq!(a.identity().batch_id, b.identity().batch_id);
+    assert_eq!(a.identity().digest, b.identity().digest);
+    assert_eq!(a.received_at(), b.received_at());
+    assert_eq!(a.replay_until(), b.replay_until());
+    assert_eq!(
+        (a.new_samples(), a.replayed_samples()),
+        (b.new_samples(), b.replayed_samples())
+    );
 }

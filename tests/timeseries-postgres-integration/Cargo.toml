@@ -14,6 +14,6 @@ rss-timeseries.workspace = true
 rss-timeseries-postgres.workspace = true
 rss-examples = { path = "../../crates/examples", features = ["timeseries-pg"] }
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

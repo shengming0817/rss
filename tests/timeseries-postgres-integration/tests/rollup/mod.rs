@@ -1,26 +1,69 @@
 use super::*;
 
 #[tokio::test]
-async fn mixed_replay_invalidates_only_changed_buckets_and_restarts_partial_fold() -> anyhow::Result<()>{
-    let f=postgres("pg-ts-rollup").await?;
-    let d=definition(TENANT)?;f.register(&d).await?;
-    let control=sample(&d,"control",11,20)?;
-    confirmed(f.write(&batch("initial",vec![sample(&d,"a",2,2)?,sample(&d,"b",3,3)?,control.clone()])?).await?)?;
-    let sp=spec(&d,10)?;
-    let recalc=|name|plan(name,MaintenanceAction::Recompute{spec:sp.clone(),window:window(0,20)?},1);
-    complete(&f.store,recalc("seed")?).await?;
-    confirmed(f.write(&batch("mixed",vec![control,sample(&d,"fresh",4,4)?])?).await?)?;
-    assert_eq!(aggregate(&f.store,sp.clone(),0,10).await?.refreshed_through,None);
-    assert_eq!(aggregate(&f.store,sp.clone(),10,20).await?.refreshed_through,Some(Timestamp::new(20)?));
-    let work=recalc("again")?;
-    let req=Authorized::<MaintenanceRequest>::verify(&authority(TENANT)?,work)?;
-    let MaintenanceProgress::More{next,..}=confirmed(f.store.step(&req,None,deadline()?).await?)? else{anyhow::bail!("expected a partial fold")};
-    confirmed(f.write(&batch("late",vec![sample(&d,"earlier",1,11)?])?).await?)?;
-    let reopened=f.reopen().await?;
-    complete_after(&reopened,&req,Some(next)).await?;
-    let page=aggregate(&reopened,sp,0,10).await?;
-    assert_eq!(page.refreshed_through,Some(Timestamp::new(10)?));
-    assert!(matches!(page.buckets[0].value,AggregateValue::Mean{sum:Sum::U128(20),count} if count.get()==4));
+async fn mixed_replay_invalidates_only_changed_buckets_and_restarts_partial_fold()
+-> anyhow::Result<()> {
+    let f = postgres("pg-ts-rollup").await?;
+    let d = definition(TENANT)?;
+    f.register(&d).await?;
+    let control = sample(&d, "control", 11, 20)?;
+    confirmed(
+        f.write(&batch(
+            "initial",
+            vec![
+                sample(&d, "a", 2, 2)?,
+                sample(&d, "b", 3, 3)?,
+                control.clone(),
+            ],
+        )?)
+        .await?,
+    )?;
+    let sp = spec(&d, 10)?;
+    let recalc = |name| {
+        plan(
+            name,
+            MaintenanceAction::Recompute {
+                spec: sp.clone(),
+                window: window(0, 20)?,
+            },
+            1,
+        )
+    };
+    complete(&f.store, recalc("seed")?).await?;
+    confirmed(
+        f.write(&batch("mixed", vec![control, sample(&d, "fresh", 4, 4)?])?)
+            .await?,
+    )?;
+    assert_eq!(
+        aggregate(&f.store, sp.clone(), 0, 10)
+            .await?
+            .refreshed_through,
+        None
+    );
+    assert_eq!(
+        aggregate(&f.store, sp.clone(), 10, 20)
+            .await?
+            .refreshed_through,
+        Some(Timestamp::new(20)?)
+    );
+    let work = recalc("again")?;
+    let req = Authorized::<MaintenanceRequest>::verify(&authority(TENANT)?, work)?;
+    let MaintenanceProgress::More { next, .. } =
+        confirmed(f.store.step(&req, None, deadline()?).await?)?
+    else {
+        anyhow::bail!("expected a partial fold")
+    };
+    confirmed(
+        f.write(&batch("late", vec![sample(&d, "earlier", 1, 11)?])?)
+            .await?,
+    )?;
+    let reopened = f.reopen().await?;
+    complete_after(&reopened, &req, Some(next)).await?;
+    let page = aggregate(&reopened, sp, 0, 10).await?;
+    assert_eq!(page.refreshed_through, Some(Timestamp::new(10)?));
+    assert!(
+        matches!(page.buckets[0].value,AggregateValue::Mean{sum:Sum::U128(20),count} if count.get()==4)
+    );
     Ok(())
 }
 fn ordered_sample(

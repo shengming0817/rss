@@ -1,12 +1,22 @@
 pub(crate) use rss_request_context::{Deadline, TenantId};
 pub(crate) use rss_timeseries::*;
-pub(crate) use rss_timeseries_postgres::{CursorKey, Limits, PgStore, StorageProfile, StoreConnections};
-pub(crate) use sqlx::{PgPool, postgres::{PgPoolOptions, PgConnectOptions, PgSslMode}};
-pub(crate) use std::{num::{NonZeroU32, NonZeroU64}, time::Duration};
-#[path="pg_clock.rs"] mod clock;
+pub(crate) use rss_timeseries_postgres::{
+    CursorKey, Limits, PgStore, StorageProfile, StoreConnections,
+};
+pub(crate) use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
+pub(crate) use std::{
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
+#[path = "pg_clock.rs"]
+mod clock;
 pub(crate) use clock::TestClock as Timer;
-#[path="timeseries_roles.rs"] mod roles;
-pub(crate) use roles::{TENANT,ROLES};
+#[path = "timeseries_roles.rs"]
+mod roles;
+pub(crate) use roles::{ROLES, TENANT};
 pub(crate) const OTHER: &str = "11111111-1111-4111-8111-111111111111";
 pub(crate) fn deadline() -> anyhow::Result<Deadline> {
     Ok(Deadline::from_timeout(&Timer, Duration::from_secs(15))?)
@@ -135,50 +145,117 @@ pub(crate) struct Fixture {
 impl Fixture {
     pub async fn open(name: &str, profile: StorageProfile, caps: Limits) -> anyhow::Result<Self> {
         let network = testkit::bridge_network(name).await?;
-        let attachment = testkit::NetworkAttachment { network: network.name(), dns_name: name };
+        let attachment = testkit::NetworkAttachment {
+            network: network.name(),
+            dns_name: name,
+        };
         let pg = crate::database(attachment).await?;
         let p = pg.params();
-        let base = PgConnectOptions::new().host(&p.host).port(p.port).database(&p.database)
-            .ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(pg.ca_pem().as_bytes().to_vec());
-        let admin = PgPoolOptions::new().max_connections(4)
-            .connect_with(base.clone().username(&p.username).password(&p.password)).await?;
+        let base = PgConnectOptions::new()
+            .host(&p.host)
+            .port(p.port)
+            .database(&p.database)
+            .ssl_mode(PgSslMode::VerifyFull)
+            .ssl_root_cert_from_pem(pg.ca_pem().as_bytes().to_vec());
+        let admin = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(base.clone().username(&p.username).password(&p.password))
+            .await?;
         sqlx::raw_sql(ROLES).execute(&admin).await?;
         let maintenance = crate::install(&admin, &profile, &base).await?;
-        let pool = PgPoolOptions::new().max_connections(1)
-            .connect_with(base.username("ts_runtime").password("fixture-only").application_name(name)).await?;
-        let store = PgStore::new(profile.clone(), crate::connections(&pool, maintenance.as_ref()),
-            Timer, caps, CursorKey::new([17;32]), deadline()?).await?;
-        Ok(Self { profile,admin,pool,maintenance,store,_pg:pg,_network:network })
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                base.username("ts_runtime")
+                    .password("fixture-only")
+                    .application_name(name),
+            )
+            .await?;
+        let store = PgStore::new(
+            profile.clone(),
+            crate::connections(&pool, maintenance.as_ref()),
+            Timer,
+            caps,
+            CursorKey::new([17; 32]),
+            deadline()?,
+        )
+        .await?;
+        Ok(Self {
+            profile,
+            admin,
+            pool,
+            maintenance,
+            store,
+            _pg: pg,
+            _network: network,
+        })
     }
-    pub async fn reopen(&self) -> Result<PgStore<Timer>,Error> {
-        PgStore::new(self.profile.clone(), crate::connections(&self.pool,self.maintenance.as_ref()),
-            Timer, limits().map_err(|_| Error::InvalidInput)?, CursorKey::new([17;32]),
-            deadline().map_err(|_| Error::InvalidInput)?).await
+    pub async fn reopen(&self) -> Result<PgStore<Timer>, Error> {
+        PgStore::new(
+            self.profile.clone(),
+            crate::connections(&self.pool, self.maintenance.as_ref()),
+            Timer,
+            limits().map_err(|_| Error::InvalidInput)?,
+            CursorKey::new([17; 32]),
+            deadline().map_err(|_| Error::InvalidInput)?,
+        )
+        .await
     }
-    pub async fn register(&self,d:&Definition)->anyhow::Result<()> {
-        confirmed(self.store.change(&Authorized::<DefinitionMutation>::verify(&Product(d.spec().scope.tenant()),
-            DefinitionMutation::Register { definition:d.clone(),expected_latest:None })?,deadline()?).await?)?;
+    pub async fn register(&self, d: &Definition) -> anyhow::Result<()> {
+        confirmed(
+            self.store
+                .change(
+                    &Authorized::<DefinitionMutation>::verify(
+                        &Product(d.spec().scope.tenant()),
+                        DefinitionMutation::Register {
+                            definition: d.clone(),
+                            expected_latest: None,
+                        },
+                    )?,
+                    deadline()?,
+                )
+                .await?,
+        )?;
         Ok(())
     }
-    pub async fn write(&self, b:&Batch) -> Result<Outcome<Receipt>,Error> {
-        self.store.write(&Authorized::<Batch>::verify(&Product(b.stream().scope().tenant()),b.clone())?,
-            Deadline::from_timeout(&Timer, Duration::from_secs(15)).map_err(|_|Error::InvalidInput)?).await
+    pub async fn write(&self, b: &Batch) -> Result<Outcome<Receipt>, Error> {
+        self.store
+            .write(
+                &Authorized::<Batch>::verify(&Product(b.stream().scope().tenant()), b.clone())?,
+                Deadline::from_timeout(&Timer, Duration::from_secs(15))
+                    .map_err(|_| Error::InvalidInput)?,
+            )
+            .await
     }
-    pub async fn count(&self)->anyhow::Result<i64> {
-        Ok(sqlx::query_scalar("SELECT count(*) FROM rss_timeseries.samples").fetch_one(&self.admin).await?)
+    pub async fn count(&self) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM rss_timeseries.samples")
+                .fetch_one(&self.admin)
+                .await?,
+        )
     }
-    pub async fn pid_waiting(&self, event:&str, prefix:&str) -> anyhow::Result<i32> {
+    pub async fn pid_waiting(&self, event: &str, prefix: &str) -> anyhow::Result<i32> {
         testkit::wait::await_try(Duration::from_secs(8), async || {
             Ok(sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND wait_event=$1 AND query LIKE $2 AND datname=current_database()")
                .bind(event).bind(prefix).fetch_optional(&self.admin).await?)
         }).await
     }
 }
-pub(crate) async fn schema(admin:&PgPool, profile:&StorageProfile, provision:&str) -> anyhow::Result<()> {
-    let mut tx=admin.begin().await?;
-    sqlx::query("SET LOCAL ROLE ts_owner").execute(&mut *tx).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(profile.installation_sql()?.as_str())).execute(&mut *tx).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(provision)).execute(&mut *tx).await?;
+pub(crate) async fn schema(
+    admin: &PgPool,
+    profile: &StorageProfile,
+    provision: &str,
+) -> anyhow::Result<()> {
+    let mut tx = admin.begin().await?;
+    sqlx::query("SET LOCAL ROLE ts_owner")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(profile.installation_sql()?.as_str()))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(provision))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
