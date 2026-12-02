@@ -5,10 +5,9 @@ use aws_sdk_s3::{
     config::{Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig},
     error::{ProvideErrorMetadata, SdkError},
     types::{
-        BucketLifecycleConfiguration, BucketVersioningStatus, DefaultRetention, ExpirationStatus,
-        LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
-        ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule,
-        VersioningConfiguration,
+        BucketLifecycleConfiguration, DefaultRetention, ExpirationStatus, LifecycleExpiration,
+        LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, ObjectLockConfiguration,
+        ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule,
     },
 };
 use aws_smithy_http_client::tls::{self, TrustStore};
@@ -18,9 +17,6 @@ use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt a
 use super::runtime::run_container_command_output;
 use super::{NetworkAttachment, Result, start_on_network, tls_material};
 const ARCHIVE_BUCKET: &str = "archive";
-const UNVERSIONED_BUCKET: &str = "archive-unversioned";
-const UNLOCKED_BUCKET: &str = "archive-unlocked";
-const NEIGHBOR_BUCKET: &str = "neighbor";
 const POLICY_NAME: &str = "archive-workload";
 const PORT: u16 = 9000;
 const ROOT_USER: &str = "fixture-root";
@@ -32,7 +28,7 @@ const IMAGE: &str = "1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87c
 
 fn archive_policy() -> String {
     format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration"],"Resource":["arn:aws:s3:::{ARCHIVE_BUCKET}","arn:aws:s3:::{UNVERSIONED_BUCKET}","arn:aws:s3:::{UNLOCKED_BUCKET}"]}},{{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:GetObjectRetention","s3:PutObject","s3:PutObjectRetention"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}/*"}}]}}"#
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}"}},{{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:GetObjectRetention","s3:PutObject","s3:PutObjectRetention"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}/*"}},{{"Effect":"Deny","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}/denied/*"}}]}}"#
     )
 }
 
@@ -70,7 +66,6 @@ pub struct S3ArchiveFixture {
     admin: Client,
     workload: S3Credentials,
     ca_pem: String,
-    wrong_ca_pem: String,
 }
 impl S3ArchiveFixture {
     pub fn workload(&self) -> &S3Credentials {
@@ -79,45 +74,21 @@ impl S3ArchiveFixture {
     pub const fn archive_bucket(&self) -> &'static str {
         ARCHIVE_BUCKET
     }
-    pub const fn neighbor_bucket(&self) -> &'static str {
-        NEIGHBOR_BUCKET
-    }
-    /// Readable bucket without versioning, for capability rejection.
-    pub const fn unversioned_bucket(&self) -> &'static str {
-        UNVERSIONED_BUCKET
-    }
-    /// Readable versioned bucket without Object Lock, for capability rejection.
-    pub const fn unlocked_bucket(&self) -> &'static str {
-        UNLOCKED_BUCKET
-    }
     pub fn ca_pem(&self) -> &str {
         &self.ca_pem
     }
-    pub fn wrong_ca_pem(&self) -> &str {
-        &self.wrong_ca_pem
+    /// Scoped client for exercising conditional writes and immutable versions.
+    pub fn workload_client(&self) -> Result<Client> {
+        client(
+            self.workload.endpoint_url(),
+            &self.ca_pem,
+            self.workload.access_key_id(),
+            self.workload.secret_access_key(),
+        )
     }
-    /// Delete an expired exact version using fixture administration, never the archive port.
-    pub async fn delete_expired_version(&self, key: &str, version: &str) -> Result<()> {
-        self.admin
-            .delete_object()
-            .bucket(ARCHIVE_BUCKET)
-            .key(key)
-            .version_id(version)
-            .send()
-            .await
-            .map_err(|e| sdk_failure("delete expired fixture version failed", e))?;
-        let result = self
-            .admin
-            .head_object()
-            .bucket(ARCHIVE_BUCKET)
-            .key(key)
-            .version_id(version)
-            .send()
-            .await;
-        anyhow::ensure!(
-            matches!(result, Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404)),
-            "deleted exact fixture version must be absent"
-        );
+    /// Explicit teardown before releasing the fixture bridge.
+    pub async fn remove(self) -> Result<()> {
+        self._container.rm().await?;
         Ok(())
     }
     /// Even the fixture root identity must be unable to delete a retained exact version.
@@ -186,7 +157,7 @@ fn sdk_failure<E: ProvideErrorMetadata>(
     anyhow::anyhow!("S3 fixture {operation} (category={category}, status={status:?})")
 }
 
-fn admin_client(endpoint: &str, ca: &str) -> Result<Client> {
+fn client(endpoint: &str, ca: &str, user: &str, password: &str) -> Result<Client> {
     let tls = tls::TlsContext::builder()
         .with_trust_store(TrustStore::empty().with_pem_certificate(ca.as_bytes().to_vec()))
         .build()?;
@@ -201,13 +172,7 @@ fn admin_client(endpoint: &str, ca: &str) -> Result<Client> {
             .behavior_version_latest()
             .endpoint_url(endpoint)
             .region(Region::new("us-east-1"))
-            .credentials_provider(Credentials::new(
-                ROOT_USER,
-                ROOT_PASSWORD,
-                None,
-                None,
-                "fixture",
-            ))
+            .credentials_provider(Credentials::new(user, password, None, None, "fixture"))
             .force_path_style(true)
             .retry_config(RetryConfig::standard().with_max_attempts(1))
             .timeout_config(
@@ -272,25 +237,6 @@ async fn buckets(admin: &Client) -> Result<()> {
         .send()
         .await
         .map_err(|e| sdk_failure("configure fixture lifecycle failed", e))?;
-    for bucket in [NEIGHBOR_BUCKET, UNVERSIONED_BUCKET, UNLOCKED_BUCKET] {
-        admin
-            .create_bucket()
-            .bucket(bucket)
-            .send()
-            .await
-            .map_err(|e| sdk_failure("create fixture posture bucket failed", e))?;
-    }
-    admin
-        .put_bucket_versioning()
-        .bucket(UNLOCKED_BUCKET)
-        .versioning_configuration(
-            VersioningConfiguration::builder()
-                .status(BucketVersioningStatus::Enabled)
-                .build(),
-        )
-        .send()
-        .await
-        .map_err(|e| sdk_failure("configure unlocked fixture versioning failed", e))?;
     Ok(())
 }
 
@@ -391,7 +337,7 @@ pub async fn s3_tls_archive(attachment: NetworkAttachment<'_>) -> Result<S3Archi
     let host = container.get_host().await?.to_string();
     let port = container.get_host_port_ipv4(PORT).await?;
     let endpoint_url = format!("https://{host}:{port}");
-    let admin = admin_client(&endpoint_url, &material.ca_pem)?;
+    let admin = client(&endpoint_url, &material.ca_pem, ROOT_USER, ROOT_PASSWORD)?;
     let mut last_failure = None;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -429,6 +375,5 @@ pub async fn s3_tls_archive(attachment: NetworkAttachment<'_>) -> Result<S3Archi
             secret_access_key: WORKLOAD_PASSWORD.into(),
         },
         ca_pem: material.ca_pem,
-        wrong_ca_pem: material.wrong_ca_pem,
     })
 }

@@ -66,7 +66,8 @@ impl Drop for BridgeNetwork {
     }
 }
 impl BridgeNetwork {
-    fn remove(mut self) -> std::io::Result<()> {
+    /// Report the actual bridge-removal result after its containers have stopped.
+    pub fn remove(mut self) -> std::io::Result<()> {
         remove_bridge(&std::mem::take(&mut self.name))
     }
 }
