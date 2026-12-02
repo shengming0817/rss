@@ -72,12 +72,13 @@ async fn lost_claim_confirmation_recovers_original_issuance() -> Result<()> {
             source: ReportSource::Direct(id),
             event: DeviceEvent::Received,
         };
-        fresh
+        let accepted = fresh
             .attempt(s, move |st, tx| {
                 Box::pin(async move { st.report(tx, &report).await })
             })
             .await?
             .into_result()?;
+        assert_eq!(accepted.outcome, Outcome::Advanced);
         let received = fresh
             .load("direct", s)
             .await?

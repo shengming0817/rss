@@ -123,7 +123,7 @@ async fn late_member_cas_conflict_rolls_back_page_and_caller_write() -> Result<(
         let recovery = async {
             let pid = started.await?;
             let ids = [CommandId::parse("a")?, CommandId::parse("b")?];
-            let marker = spec("caller", s, coord)?;
+            let marker = spec("0-caller", s, coord)?;
             let attempt = c.attempt(s, move |st, tx| {
                 Box::pin(async move {
                     st.queue(tx, marker, direct()).await?;
@@ -157,7 +157,7 @@ async fn late_member_cas_conflict_rolls_back_page_and_caller_write() -> Result<(
         assert_eq!(winner.status(), Status::Cancelled);
         assert_eq!(c.load("a", s).await?, Some(a));
         assert_eq!(c.load("b", s).await?, Some(winner));
-        assert_eq!(c.load("caller", s).await?, None);
+        assert_eq!(c.load("0-caller", s).await?, None);
         Ok(())
     })
     .await

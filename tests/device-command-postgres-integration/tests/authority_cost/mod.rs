@@ -21,7 +21,14 @@ async fn waiting_peer(
     next: Coordinate,
 ) -> Result<u128> {
     let mut gate = db.owner.begin().await?;
-    let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM rss_device_command.authorities WHERE tenant_id=$1::uuid AND device_id=$2::uuid FOR UPDATE").bind(s.tenant().to_string()).bind(s.device().as_uuid().to_string()).fetch_one(&mut *gate).await?;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM rss_device_command.authorities
+         WHERE tenant_id=$1::uuid AND device_id=$2::uuid FOR UPDATE",
+    )
+    .bind(s.tenant().to_string())
+    .bind(s.device().as_uuid().to_string())
+    .fetch_one(&mut *gate)
+    .await?;
     let observe = async {
         let writer = super::barrier::waiting(&db.owner, pid, None).await?;
         let release = async {
@@ -68,34 +75,73 @@ async fn takeover_under_fixed_load() -> Result<()> {
         !loads.is_empty() && loads.len() <= 6 && loads.iter().all(|n| (0..=1024).contains(n)),
         "expected 1..6 loads of 0..1024 active commands"
     );
-    run(async move |db|{
-        let version:i32=sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(&db.owner).await?;
-        ensure!(pg_version==i64::from(version),"PostgreSQL version differs from configuration");
-        let c=Caller::connect(db.pg,"device_runtime",DOMAIN,page).await?;
-        let old=Coordinate::new(1,1)?;
-        let next=Coordinate::new(1,2)?;
-        for (index,n) in loads.into_iter().enumerate() {
-            for contended in [false,true] {
-                let device=format!("550e8400-e29b-41d4-a716-{:012}",2*index+usize::from(contended));
-                let s=scope(TENANT,&device)?;
-                c.initialize(s,old).await?;
-                seed_rows(db,s,n,false).await?;
-                let metrics=if contended {
-                    json!({"release_to_peer_us":waiting_peer(db,&c,s,old,next).await?})
-                } else {
-                    let lsn:String=sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text").fetch_one(&db.owner).await?;
-                    let start=TestClock.now();
-                    advance(&c,s,old,next).await?;
-                    let elapsed=TestClock.now().saturating_duration_since(start).as_micros();
-                    let wal:i64=sqlx::query_scalar("SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::pg_lsn)::bigint").bind(lsn).fetch_one(&db.owner).await?;
-                    json!({"commit_us":elapsed,"wal_bytes":wal})
-                };
-                let superseded:i64=sqlx::query_scalar("SELECT count(*) FROM rss_device_command.commands WHERE tenant_id=$1::uuid AND device_id=$2::uuid AND status='superseded'").bind(TENANT).bind(device).fetch_one(&db.owner).await?;
-                ensure!(superseded==i64::from(n),"incomplete takeover");
-                println!("{}",json!({"measurement":"authority-cost","parameters":params,"active":n,"contended":contended,"result":metrics}));
+    run(async move |db| {
+        let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&db.owner)
+            .await?;
+        ensure!(
+            pg_version == i64::from(version),
+            "PostgreSQL version differs from configuration"
+        );
+        let caller = Caller::connect(db.pg, "device_runtime", DOMAIN, page).await?;
+        for (index, n) in loads.into_iter().enumerate() {
+            for contended in [false, true] {
+                let device = format!(
+                    "550e8400-e29b-41d4-a716-{:012}",
+                    2 * index + usize::from(contended)
+                );
+                let metrics = sample(db, &caller, scope(TENANT, &device)?, n, contended).await?;
+                println!(
+                    "{}",
+                    json!({
+                        "measurement": "authority-cost", "parameters": params,
+                        "active": n, "contended": contended, "result": metrics,
+                    })
+                );
             }
         }
-        c.runtime.close().await;
+        caller.runtime.close().await;
         Ok(())
-    }).await
+    })
+    .await
+}
+
+async fn sample(
+    db: &Db<'_>,
+    caller: &Caller,
+    scope: Scope,
+    count: i32,
+    contended: bool,
+) -> Result<Value> {
+    let old = Coordinate::new(1, 1)?;
+    let next = Coordinate::new(1, 2)?;
+    caller.initialize(scope, old).await?;
+    seed_rows(db, scope, count, false).await?;
+    let metrics = if contended {
+        json!({"release_to_peer_us":waiting_peer(db,caller,scope,old,next).await?})
+    } else {
+        let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+            .fetch_one(&db.owner)
+            .await?;
+        let start = TestClock.now();
+        advance(caller, scope, old, next).await?;
+        let elapsed = TestClock.now().saturating_duration_since(start).as_micros();
+        let wal: i64 = sqlx::query_scalar(
+            "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::pg_lsn)::bigint",
+        )
+        .bind(lsn)
+        .fetch_one(&db.owner)
+        .await?;
+        json!({"commit_us":elapsed,"wal_bytes":wal})
+    };
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rss_device_command.commands
+        WHERE tenant_id=$1::uuid AND device_id=$2::uuid AND status='superseded'",
+    )
+    .bind(scope.tenant().to_string())
+    .bind(scope.device().as_uuid().to_string())
+    .fetch_one(&db.owner)
+    .await?;
+    ensure!(superseded == i64::from(count), "incomplete takeover");
+    Ok(metrics)
 }

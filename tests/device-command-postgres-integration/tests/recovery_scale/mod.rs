@@ -6,7 +6,17 @@ use serde_json::Value;
 use sqlx::PgConnection;
 
 async fn calls(tx: &mut PgTransaction<'_>) -> Result<i64, PgError> {
-    tx.with_connection(|c|Box::pin(async move{sqlx::query_scalar("SELECT coalesce(sum(generic_plans+custom_plans),0)::bigint FROM pg_prepared_statements WHERE statement NOT LIKE '%pg_prepared_statements%'").fetch_one(c).await})).await
+    tx.with_connection(|c| {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT coalesce(sum(generic_plans+custom_plans),0)::bigint
+             FROM pg_prepared_statements WHERE statement NOT LIKE '%pg_prepared_statements%'",
+            )
+            .fetch_one(c)
+            .await
+        })
+    })
+    .await
 }
 /// Explain the SELECT actually prepared by recover, using its original bindings and runtime login.
 async fn buffers(
@@ -41,7 +51,11 @@ async fn scan(db: &Db<'_>, s: Scope, size: u16) -> Result<Vec<i64>> {
     let mut cursor = None;
     let mut seen = Vec::new();
     let mut costs = Vec::new();
-    let history_pages:i64=sqlx::query_scalar("SELECT pg_relation_size('rss_device_command.commands')/current_setting('block_size')::bigint").fetch_one(&db.owner).await?;
+    let history_pages: i64 = sqlx::query_scalar(
+        "SELECT pg_relation_size('rss_device_command.commands')/current_setting('block_size')::bigint",
+    )
+    .fetch_one(&db.owner)
+    .await?;
     loop {
         let after = cursor.take();
         let (page, roundtrips, blocks) = db
@@ -131,6 +145,58 @@ async fn roundtrips_grow_with_pages_and_skip_terminal_history() -> Result<()> {
         ensure!(
             large.iter().sum::<i64>() < small.iter().sum::<i64>(),
             "fewer pages did not reduce SQL"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "accepted same-page cost of caller-selected recovery"]
+async fn exact_publication_and_save_cost_is_bounded_per_page() -> Result<()> {
+    run(async |db| {
+        let s = scope(TENANT, DEVICE)?;
+        let coord = Coordinate::new(1, 1)?;
+        let caller = &db.caller;
+        caller.initialize(s, coord).await?;
+        let mut costs = Vec::new();
+        for width in [1, 16] {
+            let mut ids = Vec::new();
+            for index in 0..width {
+                let name = format!("exact-{width}-{index}");
+                let msg = message(&name, s, DOMAIN, b"immutable")?;
+                caller.queue(&name, s, coord, Delivery::Outbox(msg)).await?;
+                ids.push(CommandId::parse(&name)?);
+            }
+            publish(caller, s, DOMAIN, width).await?;
+            let store = caller.store.clone();
+            let (count, rows) = caller
+                .runtime
+                .local_tx_with_context(
+                    binding(s)?,
+                    deadline(),
+                    ExactCommandIds::new(&ids)?,
+                    move |page, tx| {
+                        Box::pin(async move {
+                            let before = calls(tx).await?;
+                            let rows = store.recover_exact(tx, s, *page).await?;
+                            Ok((calls(tx).await? - before, rows))
+                        })
+                    },
+                )
+                .await
+                .into_result()?;
+            assert_eq!(rows.len(), ids.len());
+            for (row, id) in rows.into_iter().zip(ids) {
+                let row = row.context("missing selected command")?;
+                assert_eq!((row.spec().id(), row.status()), (&id, Status::Published));
+                assert_eq!(caller.load(id.as_str(), s).await?, Some(row));
+            }
+            costs.push(count);
+        }
+        ensure!(
+            costs[0] > 0 && costs[1] <= costs[0],
+            "exact-page SQL grew with width: {costs:?}"
         );
         Ok(())
     })
