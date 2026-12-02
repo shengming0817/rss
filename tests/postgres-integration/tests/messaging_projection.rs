@@ -76,5 +76,5 @@ async fn one<H: PgConsumerEffect<Vec<u8>>>(
     let PgProjectionOutcome::Attempt(attempt) = item.into_outcome()? else {
         anyhow::bail!("source did not enter effect transaction")
     };
-    Ok((id, attempt))
+    Ok((id, *attempt))
 }
