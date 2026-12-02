@@ -5,8 +5,9 @@ owner_package = "rss-audit-postgres"
 no_default_features = true
 features = ["ledger"]
 inputs = ["src/verified.rs"]
+workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs"]
 */
-#[path = "../../fixtures/pg_roles.rs"]
+#[path = "../../ledger-postgres-integration/tests/support/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;

@@ -5,6 +5,7 @@ owner_package = "rss-audit-postgres"
 no_default_features = true
 features = ["messaging"]
 inputs = ["src/messaging.rs"]
+workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs", "tests/ledger-postgres-integration/tests/support/pg_message_owner.rs"]
 
 [[risk_group]]
 id = "audit.messaging"
@@ -12,10 +13,13 @@ owner_package = "rss-audit-postgres"
 no_default_features = true
 features = ["ledger","messaging"]
 inputs = ["src/messaging.rs"]
+workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs", "tests/ledger-postgres-integration/tests/support/pg_message_owner.rs"]
 */
-#[path = "../../fixtures/pg_message_owner.rs"]
+#[path = "../../fixtures/message_fence.rs"]
+pub mod message_fence;
+#[path = "../../ledger-postgres-integration/tests/support/pg_message_owner.rs"]
 pub mod message_owner;
-#[path = "../../fixtures/pg_roles.rs"]
+#[path = "../../ledger-postgres-integration/tests/support/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;

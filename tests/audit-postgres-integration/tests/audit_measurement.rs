@@ -7,6 +7,7 @@ role = "measurement"
 no_default_features = true
 features = ["ledger"]
 test_inputs = ["tests/measurement/batch.rs"]
+workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs"]
 
 [[risk_group]]
 id = "audit.write-pressure"
@@ -16,6 +17,7 @@ role = "measurement"
 no_default_features = true
 features = ["ledger"]
 test_inputs = ["tests/measurement/pressure.rs"]
+workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs"]
 */
 //! Select a namespace with CI_FILTER and pass CI_MEASUREMENT, for example
 //! {"baseline":"<comparison commit SHA>","load":{"rows":8,"payload_bytes":512},
@@ -24,7 +26,7 @@ test_inputs = ["tests/measurement/pressure.rs"]
 //! to retain measurement JSON in the command log. Wire bytes include PostgreSQL/TLS framing.
 #[path = "measurement/batch.rs"]
 mod batch;
-#[path = "../../fixtures/pg_roles.rs"]
+#[path = "../../ledger-postgres-integration/tests/support/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;

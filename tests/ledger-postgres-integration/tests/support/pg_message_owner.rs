@@ -1,9 +1,8 @@
+use crate::message_fence as fence;
 use crate::{
     pg::{Database, TENANT},
     pg_clock::TestClock,
 };
-#[path = "message_fence.rs"]
-mod fence;
 use rss_request_context::{Deadline, TenantId};
 use rss_transactional_messaging::{
     fence::{Epoch, ExecutionBinding},

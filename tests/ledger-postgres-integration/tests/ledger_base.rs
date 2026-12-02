@@ -33,9 +33,9 @@ test_inputs = ["tests/base/settlement.rs"]
 mod access;
 #[path = "base/append.rs"]
 mod append;
-#[path = "../../fixtures/pg_barrier.rs"]
+#[path = "support/pg_barrier.rs"]
 pub mod barrier;
-#[path = "../../fixtures/pg_roles.rs"]
+#[path = "support/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
