@@ -575,6 +575,7 @@ def run_group(group, bundle, manifest, manifest_digest):
     for key in ('RSS_TEST_FIXTURES', 'RSS_TEST_LAUNCH_RESULT', 'RSS_TEST_METRICS_DIR', 'RSS_TEST_RUN_ID'):
         env.pop(key, None)
     env.pop('CI_MEASUREMENT', None)
+    env.pop('RSS_MEASUREMENT_REVISION', None)
     start = time.monotonic()
     batches = manifest['groups'][group]
     outcomes = [dict(archive=b['archive'], role=b['role'], exit=None, fixture=None, profiles={},
@@ -622,6 +623,7 @@ def run_group(group, bundle, manifest, manifest_digest):
                 command = [str(launcher), *batch['brokers'], '--', *command]
             if batch['role'] == 'measurement':
                 batch_env['CI_MEASUREMENT'] = json.dumps(manifest['plan']['measurement'], allow_nan=False)
+                batch_env['RSS_MEASUREMENT_REVISION'] = manifest['plan']['sha']
             if not batch['launcher']:
                 # Testkit rejects an empty run label before starting a container or creating a bridge.
                 batch_env['RSS_TEST_RUN_ID'] = ''

@@ -228,6 +228,7 @@ mod regular {
     #[test]
     fn parent() {
         assert!(std::env::var_os("CI_MEASUREMENT").is_none());
+        assert!(std::env::var_os("RSS_MEASUREMENT_REVISION").is_none());
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child::run", "--nocapture"]).env("PARENT_INVOKED", "1").output().unwrap();
         assert!(output.status.success());
@@ -243,8 +244,9 @@ mod scale {
 }
 mod measurement {
     #[test] #[ignore] fn measure() {
-        std::fs::write(std::env::var("RSS_RECIPE_PROOF").unwrap(),
-                       std::env::var("CI_MEASUREMENT").unwrap()).unwrap();
+        let proof = std::path::PathBuf::from(std::env::var_os("RSS_RECIPE_PROOF").unwrap());
+        std::fs::write(proof.with_extension("sha"), std::env::var("RSS_MEASUREMENT_REVISION").unwrap()).unwrap();
+        std::fs::write(proof, std::env::var("CI_MEASUREMENT").unwrap()).unwrap();
     }
 }
 ''')
@@ -253,7 +255,7 @@ mod measurement {
                 subprocess.run(args, cwd=root, check=True, capture_output=True)
             artifacts = root/'proof-output'
             env = dict(CI_BASE='HEAD', CI_HEAD='HEAD', CI_FULL='0', CI_FILTER='binary(=suite)',
-                       RSS_RECIPE_PROOF=str(root/'target/observed-recipe.json'),
+                       RSS_RECIPE_PROOF=str(root/'target/observed-recipe.json'), RSS_MEASUREMENT_REVISION='untrusted',
                        CI_MEASUREMENT='{"baseline":"ref","load":4,"configuration":"bounded"}',
                        CARGO_TARGET_DIR=str(root/'target'))
             with chdir(root), patch.object(pipeline,'ROOT',root), patch.object(pipeline,'ARTIFACTS',artifacts), patch.dict(os.environ,env):
@@ -261,7 +263,10 @@ mod measurement {
                 self.assertEqual(pipeline.build(plan), 0)
                 manifest = json.loads((artifacts/'build/manifest.json').read_text())
                 self.assertEqual(len(manifest['archives']), 1)
+                subprocess.run(['/usr/bin/git','-c','user.name=CI','-c','user.email=ci@example.com',
+                                'commit','--allow-empty','-qm','advance checkout after archiving'], cwd=root, check=True)
                 self.assertEqual(pipeline.execute(plan, 'providers'), 0)
+                self.assertEqual(Path(env['RSS_RECIPE_PROOF']).with_suffix('.sha').read_text(), plan['sha'])
                 result = json.loads((artifacts/'results/providers/result.json').read_text())
                 self.assertEqual(json.loads(Path(env['RSS_RECIPE_PROOF']).read_text()), json.loads(env['CI_MEASUREMENT']))
                 self.assertEqual({(b['role'], e['name'], e['status']) for b in result['batches'] for e in b['entries']},

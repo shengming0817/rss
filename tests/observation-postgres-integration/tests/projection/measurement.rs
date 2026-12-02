@@ -63,13 +63,14 @@ async fn run(
             && sample.rss.iter().all(Option::is_some),
         "incomplete workload or observation"
     );
-    let revision = tokio::process::Command::new("/usr/bin/git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .await?;
-    ensure!(revision.status.success(), "missing measurement revision");
-    let revision = String::from_utf8(revision.stdout)?;
-    let result = json!({"revision":revision.trim(),"workload":"same-tenant-resident-prefix-v1","rows_per_page":rows.0,
+    let revision = std::env::var_os("RSS_MEASUREMENT_REVISION");
+    let source = if revision.is_some() {
+        "archive"
+    } else {
+        "standalone"
+    };
+    let result = json!({"revision":revision.as_deref().and_then(std::ffi::OsStr::to_str), "source":source,
+        "workload":"same-tenant-resident-prefix-v1","rows_per_page":rows.0,
         "parameters":params,"page_bytes":Batch::MAX_ENCODED_BYTES,"result":sample.json()});
     if let Some(artifacts) = std::env::var_os("CI_ARTIFACTS") {
         let directory = std::path::PathBuf::from(artifacts).join("results/providers");
