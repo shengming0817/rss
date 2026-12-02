@@ -1,5 +1,6 @@
 use crate::{federation_support::*, support::*};
 use rss_identity_core::federation::ProviderView;
+use rss_identity_postgres::personnel_facts::{PersonnelField, read_personnel_facts_on};
 use rss_identity_postgres::*;
 use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
