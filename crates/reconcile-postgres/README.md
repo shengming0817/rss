@@ -89,7 +89,7 @@ run_reconcile_measurement "$PAIR/base" "$PAIR/base-build" "$PAIR/base-results"
 run_reconcile_measurement "$REPO" "$PAIR/candidate-build" "$PAIR/candidate-results"
 ```
 
-`future` 将前缀放到未来；零个到期目标使用单扫描者，确保空窗口观察来自已执行的扫描。`hot-hit` 和 `hot-miss` 让前缀等待同一已占资源，分别把独立目标的到期时间排在热点之前和之后。调整独立目标数可跨越到期样本阈值。输出含领取调用、空页、有效领取、首次领取时间和测量期间独立集群插入的 WAL 字节；预置、更新 PG 统计和安装在计时前完成。随后重建同一队列，用单扫描者和 PostgreSQL auto_explain 单独统计首次领取（或空窗口结束）前的实际调用、目标扫描行访问、完成的目标/资源行锁和共享块访问。行访问和锁数计重复访问；多 worker 耗时来自关闭跟踪的阶段。
+`future` 将前缀放到未来；零个到期目标使用单扫描者，确保空窗口观察来自已执行的扫描。`hot-hit` 和 `hot-miss` 让前缀等待同一已占资源，分别把独立目标的到期时间排在热点之前和之后。调整独立目标数可跨越到期样本阈值。输出含领取调用、空页、有效领取、首次领取时间和测量期间独立集群插入的 WAL 字节；预置、更新 PG 统计和安装在计时前完成。随后重建同一队列，用单扫描者和 PostgreSQL auto_explain 单独统计首次领取（或空窗口结束）前的实际调用、目标扫描行访问估计值、完成的目标/资源行锁和共享块访问。PostgreSQL 对多循环计划的每循环平均行数取整，输出同时记录多循环目标扫描节点数。最后以相同队列和并发重放，使用行级触发器计数同值等待票更新，并用数据库时钟报告扫描行锁持有时间的 P50/P95 上下界。下界从取得行锁后到函数返回前，上界从尝试上锁前到提交确认后的读时钟。计时吞吐阶段使用原函数，关闭诊断。
 
 ref: launchbadge/sqlx `sqlx-core/src/transaction.rs@v0.9.0`；PostgreSQL 16 explicit-locking；固定历史 `5b63e10` 的 0041/0044/0084 仅提取通用 claim/wake 不变量。
 

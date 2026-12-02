@@ -16,6 +16,7 @@ use tracing_subscriber::{Layer, layer::SubscriberExt};
 struct Work {
     plans: u64,
     target_visits: u64,
+    multi_loop_target_nodes: u64,
     target_locks: u64,
     resource_locks: u64,
     shared_blocks: u64,
@@ -37,6 +38,7 @@ impl Work {
                 .as_str()
                 .is_some_and(|k| k.ends_with("Scan"))
         {
+            self.multi_loop_target_nodes += u64::from(loops > 1);
             self.target_visits += loops
                 * (rows
                     + number(node, "Rows Removed by Filter")
@@ -145,7 +147,7 @@ pub(super) async fn first(
         "missing PG target lock evidence"
     );
     Ok(
-        json!({"calls":calls,"claims":claims,"nested_and_outer_plans":work.plans,"target_scan_row_visits":work.target_visits,
+        json!({"calls":calls,"claims":claims,"nested_and_outer_plans":work.plans,"estimated_target_scan_row_visits":work.target_visits,"multi_loop_target_scan_nodes":work.multi_loop_target_nodes,
         "completed_target_row_locks":work.target_locks,"completed_resource_row_locks":work.resource_locks,"shared_blocks":work.shared_blocks}),
     )
 }

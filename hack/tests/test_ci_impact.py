@@ -840,9 +840,16 @@ pub use cases::shared::Original;
         install = "crates/reconcile-postgres/migrations/install.sql"
         example = "crates/examples/src/reconcile.rs"
         scan = "tests/reconcile-postgres-integration/tests/base/scan.rs"
+        bridge = "crates/reconcile-postgres/src/messaging.rs"
+        shared = "crates/reconcile-postgres/src/transaction.rs"
         events = {}
-        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (message_sql, install, example, scan)],
-                            facts, groups, set(), events, old=False)
+        for old in (False, True):
+            impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (message_sql, install, example, scan, bridge, shared)],
+                                facts, groups, set(), events, old=old)
+        for side in ("base", "head"):
+            self.assertEqual({groups[k]["id"] for k, rows in events.items()
+                              if any(e["changed_input"] == bridge and e["side"] == side for e in rows)},
+                             {"reconcile-postgres.messaging"})
 
         def selected(path, binary=None):
             return {(groups[k]["id"], tuple(groups[k]["features"])) for k, rows in events.items()
@@ -853,6 +860,7 @@ pub use cases::shared::Original;
         self.assertEqual(selected(example), {("reconcile-postgres.consumer", ())})
         self.assertEqual(selected(scan, "reconcile_pg"), {("reconcile-postgres.scan", ())})
         self.assertEqual(selected(install), {(g["id"], tuple(g["features"])) for g in groups.values()})
+        self.assertEqual(selected(shared), selected(install))
 
     def test_timeseries_provider_inputs_cover_their_actual_risks(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")

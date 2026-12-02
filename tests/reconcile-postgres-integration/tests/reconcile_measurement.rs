@@ -8,6 +8,8 @@ no_default_features = true
 */
 #[path = "measurement/diagnostics.rs"]
 mod diagnostics;
+#[path = "measurement/lock_samples.rs"]
+mod lock_samples;
 #[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 pub mod support;
@@ -57,6 +59,7 @@ async fn seed(
     load: &Load,
     control: &rss_reconcile::Control<'_, Clock>,
 ) -> anyhow::Result<rss_reconcile::Scope> {
+    sqlx::raw_sql("TRUNCATE rss_reconcile.target_resources,rss_reconcile.resources,rss_reconcile.targets,rss_reconcile.scans; ALTER SEQUENCE rss_reconcile.queue_tickets RESTART").execute(&db.admin).await?;
     let holder = target(pg::TENANT, "holder", "holder")?;
     wake(store, &holder, &["hot"], control).await?;
     let _holder = claim(store, &holder, control).await?;
@@ -201,14 +204,15 @@ async fn measure(db: &pg::Database, recipe: &Recipe, raw: &str) -> anyhow::Resul
         },
         "workload did not reach its expected result"
     );
-    sqlx::raw_sql("TRUNCATE rss_reconcile.target_resources,rss_reconcile.resources,rss_reconcile.targets,rss_reconcile.scans; ALTER SEQUENCE rss_reconcile.queue_tickets RESTART").execute(&db.admin).await?;
     seed(db, &store, load, &budget.control()).await?;
     let diagnostic = diagnostics::first(db, load, cfg).await?;
+    seed(db, &store, load, &budget.control()).await?;
+    let locks = lock_samples::replay(db, load, cfg).await?;
     println!(
         "{}",
         json!({"recipe":serde_json::from_str::<serde_json::Value>(raw)?,"calls":total.calls,"empty":total.empty,
             "claims":total.claims,"no_more_responses":total.no_more_responses,"first_claim_us":total.first.map(|v|v.as_micros()),
-            "elapsed_us":elapsed.as_micros(),"cluster_wal_bytes":wal,"single_scanner_to_first_result":diagnostic})
+            "elapsed_us":elapsed.as_micros(),"cluster_wal_bytes":wal,"single_scanner_to_first_result":diagnostic,"lock_replay":locks})
     );
     Ok(())
 }

@@ -6,6 +6,7 @@ owns_containers = true
 no_default_features = true
 features = ["messaging"]
 inputs = ["src/messaging.rs"]
+inputs_feature = "transactional-messaging"
 */
 #[path = "../../fixtures/message_fence.rs"]
 pub mod fence;
@@ -14,7 +15,7 @@ pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
 pub mod support;
-use rss_reconcile::{ReconcileStep, ResourceSet};
+use rss_reconcile::{DurableStore, ReconcileStep, ResourceSet};
 use rss_reconcile_postgres::{PgMessagingStore, PgStore, ProtectedStep};
 use rss_request_context::TenantId;
 use rss_transactional_messaging::{
@@ -183,13 +184,14 @@ async fn settlement(db: &pg::Database, rt: &Arc<PgRuntime>) -> anyhow::Result<()
             )
         );
     }
-    provenance(db, rt, &bridge).await
+    claim_guards(db, rt, &store, &bridge, &c).await
 }
 
 async fn provenance(
     db: &pg::Database,
     rt: &Arc<PgRuntime>,
     bridge: &PgMessagingStore,
+    live: &rss_reconcile_postgres::PgClaim,
 ) -> anyhow::Result<()> {
     let b = binding(pg::TENANT)?;
     let foreign = runtime(db).await?;
@@ -200,7 +202,7 @@ async fn provenance(
     ] {
         let t = target(pg::TENANT, "foreign", "denied")?;
         let result = owner
-            .local_tx_with_context(scope, deadline(), (bridge, &t), |(bridge, t), tx| {
+            .local_tx_with_context(scope, deadline(), (bridge, &t, live), |(bridge, t, live), tx| {
                 Box::pin(async move {
                     let denied: Result<(), PgError> = bridge
                         .wake_in(
@@ -212,6 +214,9 @@ async fn provenance(
                         )
                         .await;
                     assert!(matches!(denied, Err(error) if error.kind() == expected && !matches!(error, PgError::EffectInvariant)));
+                    let protected: Result<ReconcileStep<()>, _> =
+                        bridge.protect_in(tx, live, (), |_, _| Box::pin(async { Err(PgError::EffectInvariant) })).await;
+                    assert!(matches!(protected, Err(error) if error.kind() == expected && !matches!(error, PgError::EffectInvariant)));
                     // A server error would have aborted the original transaction.
                     tx.with_connection(|conn| {
                         Box::pin(async move {
@@ -233,4 +238,70 @@ async fn provenance(
     assert_eq!(denied, 0);
     foreign.close().await;
     Ok(())
+}
+
+async fn stale_binding(
+    db: &pg::Database,
+    rt: &PgRuntime,
+    bridge: &PgMessagingStore,
+    live: &rss_reconcile_postgres::PgClaim,
+) -> anyhow::Result<()> {
+    let outcome = rt
+        .local_tx_with_context(
+            binding(pg::TENANT)?,
+            deadline(),
+            (bridge, live),
+            |(bridge, live), tx| {
+                Box::pin(async move {
+                    let step: ReconcileStep<()> = bridge
+                        .protect_in(tx, live, (), |_, _| {
+                            Box::pin(async { Err(PgError::EffectInvariant) })
+                        })
+                        .await?;
+                    assert!(matches!(step, ReconcileStep::Deferred(after) if !after.is_zero()));
+                    tx.with_connection(|conn| {
+                        Box::pin(async move {
+                            sqlx::query(
+                                "INSERT INTO public.business_changes VALUES ('outer-after-rebind')",
+                            )
+                            .execute(conn)
+                            .await?;
+                            Ok(())
+                        })
+                    })
+                    .await
+                })
+            },
+        )
+        .await;
+    outcome.fold(Ok, Err, Err, Err, Err, Err)?;
+    let state: (String, bool) = sqlx::query_as(
+        "SELECT result,EXISTS(SELECT FROM public.business_changes WHERE id='outer-after-rebind')
+         FROM rss_reconcile.targets WHERE reconciler='rebind' AND entity='source'",
+    )
+    .fetch_one(&db.admin)
+    .await?;
+    assert_eq!(state, ("running".to_owned(), true));
+    Ok(())
+}
+
+async fn claim_guards(
+    db: &pg::Database,
+    rt: &Arc<PgRuntime>,
+    store: &PgStore,
+    bridge: &PgMessagingStore,
+    c: &rss_reconcile::Control<'_, Clock>,
+) -> anyhow::Result<()> {
+    let t = target(pg::TENANT, "rebind", "source")?;
+    wake(store, &t, &[], c).await?;
+    let live = claim(store, &t, c).await?;
+    provenance(db, rt, bridge, &live).await?;
+    store
+        .bind_resources(
+            &t,
+            &ResourceSet::new(t.scope().tenant(), ["replacement"])?,
+            c,
+        )
+        .await?;
+    stale_binding(db, rt, bridge, &live).await
 }
