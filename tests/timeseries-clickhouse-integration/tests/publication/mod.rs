@@ -30,6 +30,8 @@ async fn only_a_contiguous_verified_prefix_is_visible() -> anyhow::Result<()> {
             Lookup::NotVisible
         ));
         assert!(f.read(&d).await?.rows.is_empty());
+        assert!(matches!(f.maintain("while-pending",MaintenanceAction::CloseStream{stream:next.stream().clone()}).await?,
+            MaintenanceProgress::Blocked{reason:MaintenanceBlock::PendingWrite}));
         drop(gate.release());
         confirmed(writing.await?)?;
         let Lookup::Found(receipt) = f.store.receipt(&q, deadline()?).await? else {

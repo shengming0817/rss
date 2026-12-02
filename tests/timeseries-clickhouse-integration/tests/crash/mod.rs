@@ -29,7 +29,14 @@ async fn fresh_owner_recovers_after_writer_process_exits() -> anyhow::Result<()>
             ProjectionProgress::Prepared
         );
         child.start_kill()?;
-        assert!(!child.wait().await?.success());
+        let status = child.wait().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(),Some(9),"expected SIGKILL, observed {status}");
+        }
+        #[cfg(not(unix))]
+        assert!(!status.success(),"expected termination, observed {status}");
         drop(gate.release());
         let reopened = f.reopen().await?;
         assert!(matches!(

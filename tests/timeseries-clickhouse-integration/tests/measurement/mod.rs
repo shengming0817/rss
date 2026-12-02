@@ -72,12 +72,42 @@ async fn fixed_admission() -> anyhow::Result<()> {
         let b = batch("target", vec![sample(&d, "target", 10, 3)?])?;
         let start = Timer.now();
         let receipt = confirmed(f.write(&b).await?)?;
-        let elapsed = Timer.now().duration_since(start);
+        let elapsed = Timer.now().saturating_duration_since(start);
         assert_eq!(receipt.new_samples(), 1);
         workload.report("fixed_admission", elapsed, 1);
         Ok(())
     })
     .await
+}
+// Inspect the actual adapter SQL with its runtime role and tenant just before Delete.
+async fn invalidation_work(f: &Fixture<'_>, selection: &Selection) -> anyhow::Result<Json> {
+    let mut tx = f.pool.begin().await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+        .bind(TENANT)
+        .execute(&mut *tx)
+        .await?;
+    let plan: Json = sqlx::query_scalar(concat!(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ",
+        include_str!("../../../../crates/timeseries-clickhouse/src/invalidation_targets.sql")
+    ))
+    .bind(TENANT)
+    .bind("metrics")
+    .bind(5_i64)
+    .bind(101_i64)
+    .bind(serde_json::to_string(selection)?)
+    .bind(15_i64)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    let root = &plan[0]["Plan"];
+    let rows = root["Actual Rows"]
+        .as_u64()
+        .context("missing actual rows")?;
+    ensure!(rows == 1, "fixed invalidation must have one candidate");
+    Ok(
+        json!({"candidates":rows,"shared_hits":root["Shared Hit Blocks"].as_u64().context("missing buffer hits")?,
+        "shared_reads":root["Shared Read Blocks"].as_u64().context("missing buffer reads")?}),
+    )
 }
 #[tokio::test]
 #[ignore = "explicit invalidation workload"]
@@ -89,7 +119,11 @@ async fn fixed_invalidation() -> anyhow::Result<()> {
         let b = batch("seed", vec![sample(&d, "target", 10, 3)?])?;
         confirmed(f.write(&b).await?)?;
         let q = count_query(&b, 100 * i64::from(workload.noise + 1), workload.noise + 1)?;
+        recompute(&f,"target",&count_query(&b,100,1)?).await?;
+        let sel=q.request().spec().selection();
+        let isolated=invalidation_work(&f,&sel).await?;
         recompute(&f, "cache", &q).await?;
+        let grown=invalidation_work(&f,&sel).await?;
         let start = Timer.now();
         let result = f
             .maintain(
@@ -101,7 +135,7 @@ async fn fixed_invalidation() -> anyhow::Result<()> {
                 },
             )
             .await?;
-        let elapsed = Timer.now().duration_since(start);
+        let elapsed = Timer.now().saturating_duration_since(start);
         assert!(matches!(result, MaintenanceProgress::Complete { .. }));
         let (dirty, total): (i64, i64) = sqlx::query_as(
             "SELECT count(*) FILTER (WHERE dirty_from=0),count(*) FROM rss_ts_ch.summaries",
@@ -109,7 +143,9 @@ async fn fixed_invalidation() -> anyhow::Result<()> {
         .fetch_one(&f.admin)
         .await?;
         assert_eq!((dirty, total), (1, i64::from(workload.noise + 1)));
-        workload.report("fixed_invalidation", elapsed, 1);
+        println!("{}",json!({"workload":"fixed_invalidation","input":workload.parameters,"elapsed_ns":elapsed.as_nanos(),
+            "useful_units":dirty,"target_only":isolated,"with_unrelated_ranges":grown}));
+
         Ok(())
     })
     .await
@@ -138,14 +174,14 @@ async fn aggregate_boundaries() -> anyhow::Result<()> {
         }
         let start = Timer.now();
         let raw = f.store.aggregate(&q, None, deadline()?).await?;
-        let online = Timer.now().duration_since(start);
+        let online = Timer.now().saturating_duration_since(start);
         assert!(
             raw.refreshed_through.is_none()
                 && matches!(raw.buckets[0].value, AggregateValue::Count(1))
         );
         let start = Timer.now();
         recompute(&f, "fold", &q).await?;
-        let fold = Timer.now().duration_since(start);
+        let fold = Timer.now().saturating_duration_since(start);
         let cached = f.store.aggregate(&q, None, deadline()?).await?;
         assert!(
             cached.refreshed_through.is_some()

@@ -7,7 +7,13 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
         let replacement = f.reopen().await?;
         // Fixture-only deterministic pause inside the real PostgreSQLSource statement.
         // Its MVCC snapshot predates revocation, so guard rereading alone cannot save it.
-        sqlx::raw_sql("CREATE FUNCTION rss_ts_ch.test_guard_wait() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM pg_advisory_xact_lock(2813); RETURN true; END $$; CREATE OR REPLACE VIEW rss_ts_ch.active_attempts WITH (security_barrier=true) AS SELECT a.tenant_id::text AS tenant,a.namespace,a.id::text AS attempt,a.query_id::text AS query_id,a.target,a.digest,a.revision,i.id::text AS installation FROM rss_ts_ch.attempts a CROSS JOIN rss_ts_ch.installation i WHERE a.allowed AND NOT pg_is_in_recovery() AND (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AND rss_ts_ch.test_guard_wait(); ALTER VIEW rss_ts_ch.active_attempts OWNER TO ch_owner;").execute(&f.admin).await?;
+        sqlx::raw_sql("CREATE FUNCTION rss_ts_ch.test_guard_wait() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+                BEGIN PERFORM pg_advisory_xact_lock(2813); RETURN true; END $$;
+            ALTER VIEW rss_ts_ch.active_attempts RENAME TO installed_active_attempts;
+            CREATE VIEW rss_ts_ch.active_attempts WITH (security_barrier=true) AS
+              SELECT a.* FROM rss_ts_ch.installed_active_attempts a WHERE rss_ts_ch.test_guard_wait();
+            ALTER VIEW rss_ts_ch.active_attempts OWNER TO ch_owner;
+            GRANT SELECT ON rss_ts_ch.active_attempts TO ch_guard").execute(&f.admin).await?;
         let mut blocker = f.admin.acquire().await?;
         sqlx::query("SELECT pg_advisory_lock(2813)")
             .execute(&mut *blocker)
@@ -21,14 +27,9 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
                 if waiting {break;}tokio::time::sleep(Duration::from_millis(20)).await;
             }Ok::<_,anyhow::Error>(())
         }).await??;
-            assert_ne!(
-                f.ch.sql(
-                    "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO rss_ts_ch.raw%'"
-                )
-                .await?
-                .trim(),
-                "0"
-            );
+            let (attempt, query_id, revision):(String,String,i64)=sqlx::query_as("SELECT id::text,query_id::text,revision FROM rss_ts_ch.attempts WHERE allowed AND target='raw'").fetch_one(&f.admin).await?;
+            let active=format!("SELECT count() FROM system.processes WHERE query_id='{query_id}'");
+            assert_eq!(f.ch.sql(&active).await?.trim(),"1");
             let auth = authority(TENANT)?;
             let recovery = replacement.recover(
                 &d.spec().scope,
@@ -39,7 +40,7 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         if f.ch
-                            .sql("SELECT count() FROM system.processes WHERE query LIKE 'KILL QUERY%'")
+                            .sql(&format!("SELECT count() FROM system.processes WHERE startsWith(query,'KILL QUERY') AND position(query,'{query_id}')>0"))
                             .await?
                             .trim()
                             != "0"
@@ -51,12 +52,9 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;
-                let revoked: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT FROM rss_ts_ch.attempts WHERE NOT allowed AND target='raw')",
-                )
-                .fetch_one(&f.admin)
-                .await?;
-                assert!(revoked, "drain preceded durable revocation");
+                let (old,allowed):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER (WHERE id=$1::text::uuid AND NOT allowed),count(*) FILTER (WHERE allowed) FROM rss_ts_ch.attempts WHERE target='raw' AND revision=$2")
+                    .bind(&attempt).bind(revision).fetch_one(&f.admin).await?;
+                assert_eq!((old,allowed),(1,0),"old query must finish before replacement admission");
                 sqlx::query("SELECT pg_advisory_unlock(2813)")
                     .execute(&mut *blocker)
                     .await?;
@@ -93,7 +91,13 @@ async fn delayed_summary_insert_cannot_recreate_the_removed_object() -> anyhow::
         let d = definition(TENANT)?;
         f.register(&d).await?;
         let b = stream_batch(&d, "source", "seed", 5)?;
-        confirmed(f.write(&b).await?)?;
+        f.maintain(
+            "close",
+            MaintenanceAction::CloseStream {
+                stream: b.stream().clone(),
+            },
+        )
+        .await?;
         let q = count_query(&b, 100, 1)?;
         let spec = q.request().spec().clone();
         let relay = Relay::new(f.ch).await?;
@@ -129,6 +133,34 @@ async fn delayed_summary_insert_cannot_recreate_the_removed_object() -> anyhow::
         )
         .fetch_one(&f.admin)
         .await?;
+        let other = Stream::new(b.stream().scope().clone(), id("other")?, id("generation")?);
+        f.maintain(
+            "close-other",
+            MaintenanceAction::CloseStream {
+                stream: other.clone(),
+            },
+        )
+        .await?;
+        assert!(matches!(
+            f.maintain(
+                "reclaim-other",
+                MaintenanceAction::Reclaim { stream: other }
+            )
+            .await?,
+            MaintenanceProgress::Complete { .. }
+        ));
+        assert!(matches!(
+            f.maintain(
+                "early",
+                MaintenanceAction::Reclaim {
+                    stream: b.stream().clone()
+                }
+            )
+            .await?,
+            MaintenanceProgress::Blocked {
+                reason: MaintenanceBlock::PendingWrite
+            }
+        ));
         assert!(matches!(
             f.maintain(
                 "prune",
@@ -148,16 +180,27 @@ async fn delayed_summary_insert_cannot_recreate_the_removed_object() -> anyhow::
         .fetch_one(&f.admin)
         .await?;
         assert_eq!(permits, 0);
-        assert!(
-            gate.release().await?,
-            "late INSERT did not receive real success"
-        );
+        gate.release().await??;
         assert_eq!(
             f.ch.sql("SELECT count() FROM rss_ts_ch.summaries")
                 .await?
                 .trim(),
             "0"
         );
+        assert!(matches!(
+            f.maintain(
+                "reclaim",
+                MaintenanceAction::Reclaim {
+                    stream: b.stream().clone()
+                }
+            )
+            .await?,
+            MaintenanceProgress::Complete { .. }
+        ));
+        assert!(matches!(
+            writer.step(&request, next.as_ref(), deadline()?).await,
+            Err(Error::HistoryExpired)
+        ));
         Ok(())
     })
     .await

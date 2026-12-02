@@ -22,9 +22,6 @@ impl Clock for Timer {
 fn deadline() -> anyhow::Result<Deadline> {
     Ok(Deadline::from_timeout(&Timer, Duration::from_secs(15))?)
 }
-fn id(s: &str) -> anyhow::Result<Id> {
-    Ok(Id::new(s)?)
-}
 fn limits() -> anyhow::Result<Limits> {
     Ok(Limits {
         max_in_flight: NonZeroU32::new(16).ok_or(Error::InvalidInput)?,
@@ -42,108 +39,10 @@ fn limits() -> anyhow::Result<Limits> {
         cursor_micros: NonZeroU64::new(60_000_000).ok_or_else(|| anyhow::anyhow!("positive"))?,
     })
 }
-struct Product(TenantId);
-impl Authority for Product {
-    fn authorize(&self, a: Access<'_>) -> Result<(), Error> {
-        let tenant = match a {
-            Access::Write(v) => v.stream().scope().tenant(),
-            Access::Receipt(v) => v.stream.scope().tenant(),
-            Access::Query(v) => v.selection().scope().tenant(),
-            Access::Aggregate(v) => v.spec().stream().scope().tenant(),
-            Access::Maintain(v) => v.scope().tenant(),
-            Access::DefinitionRead(v) => v.scope.tenant(),
-            Access::Definition(DefinitionMutation::Register { definition, .. }) => {
-                definition.spec().scope.tenant()
-            }
-            Access::Definition(DefinitionMutation::Retire { id, .. }) => id.scope.tenant(),
-        };
-        if tenant == self.0 {
-            Ok(())
-        } else {
-            Err(Error::Unauthorized)
-        }
-    }
-}
-fn authority(tenant: &str) -> anyhow::Result<Product> {
-    Ok(Product(TenantId::parse(tenant)?))
-}
-fn definition(tenant: &str) -> anyhow::Result<Definition> {
-    Ok(Definition::new(DefinitionSpec {
-        scope: Scope::new(TenantId::parse(tenant)?, id("metrics")?),
-        key: id("temperature")?,
-        version: 1,
-        unit: id("units")?,
-        metric: Metric::Gauge {
-            number: NumberKind::U64,
-        },
-        dimensions: DimensionRules {
-            allowed: Default::default(),
-            required: Default::default(),
-            max_count: 0,
-            max_value_bytes: 256,
-            max_total_bytes: 32768,
-        },
-    })?)
-}
-fn sample(d: &Definition, name: &str, time: i64, value: u64) -> anyhow::Result<Sample> {
-    Ok(Sample::new(SampleInput {
-        stream: Stream::new(d.spec().scope.clone(), id("sensor")?, id("generation")?),
-        series: Series::new(
-            d.clone(),
-            id("device")?,
-            id("resource")?,
-            Default::default(),
-        )?,
-        id: id(name)?,
-        sequence: value,
-        observed_at: Timestamp::new(time)?,
-        interval: None,
-        reading: Reading::Valid(Value::Number(Number::U64(value))),
-    })?)
-}
-fn batch(name: &str, samples: Vec<Sample>) -> anyhow::Result<Batch> {
-    let stream = samples
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("empty"))?
-        .input()
-        .stream
-        .clone();
-    Ok(Batch::new(stream, id(name)?, samples)?)
-}
 fn stream_batch(d: &Definition, source: &str, name: &str, time: i64) -> anyhow::Result<Batch> {
     let mut input = sample(d, name, time, 1)?.input().clone();
     input.stream = Stream::new(d.spec().scope.clone(), id(source)?, id("generation")?);
     batch(name, vec![Sample::new(input)?])
-}
-
-fn query(d: &Definition, mode: QueryMode, points: u32) -> anyhow::Result<Query> {
-    Ok(Query::new(
-        Selection::Resource {
-            scope: d.spec().scope.clone(),
-            subject: id("device")?,
-            resource: id("resource")?,
-            keys: Default::default(),
-        },
-        Interval::new(Timestamp::new(0)?, Timestamp::new(i64::MAX)?)?,
-        QueryBudget {
-            max_points: NonZeroU32::new(points).ok_or_else(|| anyhow::anyhow!("positive"))?,
-            max_series: NonZeroU32::new(10).ok_or_else(|| anyhow::anyhow!("positive"))?,
-        },
-        mode,
-    )?)
-}
-fn receipt_query(b: &Batch) -> anyhow::Result<ReceiptQuery> {
-    Ok(ReceiptQuery {
-        stream: b.stream().clone(),
-        batch_id: b.id().clone(),
-        digest: b.digest()?,
-    })
-}
-fn confirmed<T>(v: Outcome<T>) -> anyhow::Result<T> {
-    match v {
-        Outcome::Accepted(v) | Outcome::Replay(v) => Ok(v),
-        Outcome::Unknown => anyhow::bail!("unexpected unknown"),
-    }
 }
 
 // Test assembly retains the explicit resource owner; production has no owning Store facade.
@@ -320,9 +219,6 @@ fn read_request(d: &Definition, points: u32) -> anyhow::Result<Authorized<Query>
     )?)
 }
 
-fn window(start: i64, end: i64) -> anyhow::Result<Interval> {
-    Ok(Interval::new(Timestamp::new(start)?, Timestamp::new(end)?)?)
-}
 fn count_query(b: &Batch, end: i64, points: u32) -> anyhow::Result<Authorized<AggregateQuery>> {
     let spec = SummarySpec::new(
         b.stream().clone(),

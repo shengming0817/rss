@@ -4,7 +4,7 @@ id = "ch.publication"
 owner_package = "rss-timeseries-clickhouse"
 namespace = "publication"
 owns_containers = true
-inputs = ["src/write.rs", "src/write/admission.rs", "src/write/blocked_sample.sql", "src/write/publication.rs", "src/write/reserve_summaries.sql", "src/projection.rs"]
+inputs = ["src/page.rs", "src/write.rs", "src/write/admission.rs", "src/write/blocked_sample.sql", "src/write/publication.rs", "src/write/reserve_summaries.sql", "src/projection.rs"]
 test_inputs = ["tests/publication/", "tests/support/relay.rs"]
 [[risk_group]]
 id = "ch.ch_ack"
@@ -45,7 +45,7 @@ id = "ch.snapshot"
 owner_package = "rss-timeseries-clickhouse"
 namespace = "snapshot"
 owns_containers = true
-inputs = ["src/page.rs", "src/read.rs", "src/aggregate.rs", "src/aggregate/", "src/visible_fences.sql", "src/cursor.rs", "src/maintain/recompute.rs"]
+inputs = ["src/projection.rs", "src/page.rs", "src/read.rs", "src/aggregate.rs", "src/aggregate/", "src/visible_fences.sql", "src/cursor.rs", "src/maintain/recompute.rs"]
 test_inputs = ["tests/snapshot/", "tests/support/relay.rs"]
 [[risk_group]]
 id = "ch.predecessor"
@@ -59,7 +59,7 @@ id = "ch.late_write"
 owner_package = "rss-timeseries-clickhouse"
 namespace = "late_write"
 owns_containers = true
-inputs = ["src/write.rs", "src/write/admission.rs", "src/write/reserve_summaries.sql", "src/write/publication.rs", "src/aggregate.rs", "src/aggregate/", "src/maintain/recompute.rs", "src/projection.rs"]
+inputs = ["src/page.rs", "src/write.rs", "src/write/admission.rs", "src/write/reserve_summaries.sql", "src/write/publication.rs", "src/aggregate.rs", "src/aggregate/", "src/maintain/recompute.rs", "src/projection.rs"]
 test_inputs = ["tests/late_write/", "tests/support/relay.rs"]
 [[risk_group]]
 id = "ch.retention"
@@ -104,6 +104,7 @@ mod deployment;
 mod relay;
 use relay::{Point, Relay, Stage};
 use rss_timeseries_clickhouse::ProjectionProgress;
+include!("../../fixtures/timeseries_inputs.rs");
 include!("support/store.rs");
 mod ch_ack;
 mod crash;

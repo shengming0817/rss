@@ -842,7 +842,8 @@ pub use cases::shared::Original;
         private = {
             owner + "src/write/reserve_summaries.sql": {"ch.late_write", "ch.publication"},
             owner + "src/capacity.rs": {"ch.resources"},
-            owner + "src/projection.rs": {"ch.publication", "ch.ch_ack", "ch.crash", "ch.guard", "ch.late_write"},
+            owner + "src/projection.rs": {"ch.publication", "ch.ch_ack", "ch.crash", "ch.guard", "ch.late_write", "ch.snapshot"},
+            owner + "src/page.rs": {"ch.publication", "ch.late_write", "ch.snapshot", "ch.predecessor", "ch.resources"},
             tests + "crash_child/mod.rs": {"ch.crash"},
             owner + "src/transaction.rs": regular,
             owner + "migrations/0001_create_control.sql": regular,

@@ -1,5 +1,6 @@
 //! One-shot barriers on requests to this test's loopback ClickHouse fixture.
 use super::*;
+use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, body::Incoming};
@@ -14,12 +15,13 @@ type Http = hyper_util::client::legacy::Client<
     Full<Bytes>,
 >;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Point {
     RawInsert,
     SummaryInsert,
     Page,
 }
+#[derive(Clone, Copy, Debug)]
 pub enum Stage {
     Before,
     After,
@@ -28,21 +30,26 @@ pub enum Stage {
 struct Barrier {
     point: Point,
     stage: Stage,
-    arrived: oneshot::Sender<()>,
+    arrived: oneshot::Sender<anyhow::Result<()>>,
     release: oneshot::Receiver<()>,
-    finished: oneshot::Sender<bool>,
+    finished: oneshot::Sender<anyhow::Result<()>>,
 }
 pub struct Gate {
-    arrived: oneshot::Receiver<()>,
+    point: Point,
+    stage: Stage,
+    arrived: oneshot::Receiver<anyhow::Result<()>>,
     release: oneshot::Sender<()>,
-    finished: oneshot::Receiver<bool>,
+    finished: oneshot::Receiver<anyhow::Result<()>>,
 }
 impl Gate {
     pub async fn wait(&mut self) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(15), &mut self.arrived).await??;
+        tokio::time::timeout(Duration::from_secs(15), &mut self.arrived)
+            .await
+            .with_context(|| format!("{:?} {:?} barrier timed out", self.point, self.stage))?
+            .with_context(|| format!("{:?} {:?} handler closed", self.point, self.stage))??;
         Ok(())
     }
-    pub fn release(self) -> oneshot::Receiver<bool> {
+    pub fn release(self) -> oneshot::Receiver<anyhow::Result<()>> {
         let _ = self.release.send(());
         self.finished
     }
@@ -146,6 +153,8 @@ impl Relay {
                 .is_none()
         );
         Gate {
+            point,
+            stage,
             arrived: seen,
             release,
             finished: result,
@@ -220,22 +229,45 @@ async fn serve(
         // The fixture owns one delayed delivery. The original operation has already
         // received a transport failure and can release its PG transaction.
         tokio::spawn(async move {
-            let _ = b.arrived.send(());
+            let _ = b.arrived.send(Ok(()));
             if matches!(
                 tokio::time::timeout(Duration::from_secs(30), b.release).await,
                 Ok(Ok(()))
             ) {
-                let ok = forward.await.is_ok_and(|r| r.status().is_success());
+                let ok = forward
+                    .await
+                    .map_err(|_| anyhow::anyhow!("late delivery transport failed"))
+                    .and_then(|r| {
+                        anyhow::ensure!(
+                            r.status().is_success(),
+                            "late delivery HTTP {}",
+                            r.status()
+                        );
+                        Ok(())
+                    });
                 let _ = b.finished.send(ok);
             }
         });
         anyhow::bail!("fixture delivery pending registration");
     }
-    let response = forward.await?;
-    anyhow::ensure!(response.status().is_success(), "gated CH request failed");
-    let _ = b.arrived.send(());
+    let response = match forward.await {
+        Ok(response) if response.status().is_success() => response,
+        result => {
+            let category = result.map_or_else(
+                |_| "upstream transport".to_owned(),
+                |r| format!("HTTP {}", r.status()),
+            );
+            let _ = b.arrived.send(Err(anyhow::anyhow!(
+                "{:?} {:?}: {category}",
+                b.point,
+                b.stage
+            )));
+            anyhow::bail!("fixture request failed before barrier")
+        }
+    };
+    let _ = b.arrived.send(Ok(()));
     b.release.await?;
-    let _ = b.finished.send(true);
+    let _ = b.finished.send(Ok(()));
     if matches!(b.stage, Stage::LoseAck) {
         anyhow::bail!("discarded fixture INSERT acknowledgement");
     }

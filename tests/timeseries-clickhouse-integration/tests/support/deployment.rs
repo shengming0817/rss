@@ -1,6 +1,8 @@
+use anyhow::Context;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::oneshot;
 pub const TENANT: &str = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
 pub const OTHER: &str = "11111111-1111-4111-8111-111111111111";
 const ROLES: &str = "CREATE ROLE ch_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE ch_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; CREATE ROLE ch_guard LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO ch_owner;";
@@ -10,20 +12,27 @@ pub struct Deployment<'a> {
     pub pg: &'a testkit::PgTlsFixture,
 }
 
-pub async fn run(
-    name: &str,
-    scenario: impl AsyncFnOnce(&Deployment<'_>, &PgPool) -> anyhow::Result<()>,
+// ContainerAsync's Drop can block on Docker even after a cancelled startup or rm.
+// Keep all last container handles on the worker so the caller can time-bound its receipt.
+type Ready = (
+    Arc<testkit::PgTlsFixture>,
+    Arc<testkit::ClickHouseFixture>,
+    PgPool,
+);
+
+async fn server_worker(
+    name: String,
+    ready: oneshot::Sender<anyhow::Result<Ready>>,
+    mut stop: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use futures::FutureExt;
     let mut bridge = None;
     let mut pg = None;
     let mut ch = None;
     let mut admin = None;
     let pg_name = format!("{name}-pg");
     let prepare = async {
-        let network = bridge.insert(testkit::bridge_network(name).await?);
-        let postgres = pg.insert(
+        let network = bridge.insert(testkit::bridge_network(&name).await?);
+        let postgres = pg.insert(Arc::new(
             testkit::postgres_tls(
                 testkit::NetworkAttachment {
                     network: network.name(),
@@ -32,7 +41,7 @@ pub async fn run(
                 testkit::PgTlsServerIdentity::MatchingHost,
             )
             .await?,
-        );
+        ));
         let p = postgres.params();
         let base = PgConnectOptions::new()
             .host(&p.host)
@@ -51,30 +60,84 @@ pub async fn run(
             .await?;
         let installation = schema(&instance).await?;
         install_control(pool, &installation.control, &instance).await?;
-        let server = ch.insert(
+        let server = ch.insert(Arc::new(
             testkit::clickhouse_tls(
                 testkit::NetworkAttachment {
                     network: network.name(),
-                    dns_name: name,
+                    dns_name: &name,
                 },
                 &pg_name,
                 postgres.ca_pem(),
             )
             .await?,
-        );
+        ));
         install_data(server, &installation.clickhouse).await?;
-        anyhow::Ok(())
+        anyhow::Ok((postgres.clone(), server.clone(), pool.clone()))
     };
-    let prepared = tokio::time::timeout(Duration::from_secs(540), prepare)
+    tokio::select! {
+        biased;
+        _ = &mut stop => {}
+        result = prepare => {
+            let acquired = result.is_ok();
+            if ready.send(result).is_ok() && acquired { let _ = stop.await; }
+        }
+    }
+    if let Some(pool) = admin {
+        pool.close().await;
+    }
+    let ch = match ch {
+        Some(c) => {
+            Arc::try_unwrap(c)
+                .map_err(|_| anyhow::anyhow!("CH handle retained"))?
+                .remove()
+                .await
+        }
+        None => Ok(()),
+    };
+    let pg = match pg {
+        Some(p) => {
+            Arc::try_unwrap(p)
+                .map_err(|_| anyhow::anyhow!("PG handle retained"))?
+                .remove()
+                .await
+        }
+        None => Ok(()),
+    };
+    let bridge = bridge.map(testkit::BridgeNetwork::remove).transpose();
+    anyhow::ensure!(
+        ch.is_ok() && pg.is_ok() && bridge.is_ok(),
+        "resource removal: CH {ch:?}, PG {pg:?}, bridge {bridge:?}"
+    );
+    Ok(())
+}
+
+pub async fn run(
+    name: &str,
+    scenario: impl AsyncFnOnce(&Deployment<'_>, &PgPool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use futures::FutureExt;
+    let (ready, mut started) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let (done, cleaned) = oneshot::channel();
+    let name = name.to_owned();
+    let handle = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("clickhouse-fixture".into())
+        .spawn(move || {
+            let _ = done.send(handle.block_on(server_worker(name, ready, stopped)));
+        })?;
+    let prepared = tokio::time::timeout(Duration::from_secs(540), &mut started)
         .await
         .context("PG/CH preparation timed out")
+        .and_then(|r| r.context("fixture worker exited during preparation"))
         .and_then(|r| r.context("PG/CH preparation failed"));
-    let result = match (prepared, &pg, &ch, &admin) {
-        (Ok(()), Some(pg), Some(ch), Some(admin)) => {
-            let deployment = Deployment { pg, ch };
+    drop(started);
+    let result = match prepared {
+        Ok((pg, ch, admin)) => {
+            let deployment = Deployment { pg: &pg, ch: &ch };
             std::panic::AssertUnwindSafe(tokio::time::timeout(
                 Duration::from_secs(150),
-                scenario(&deployment, admin),
+                scenario(&deployment, &admin),
             ))
             .catch_unwind()
             .await
@@ -82,31 +145,14 @@ pub async fn run(
             .and_then(|r| r.context("PG/CH behavior timed out"))
             .and_then(|r| r.context("PG/CH behavior failed"))
         }
-        (Err(e), ..) => Err(e),
-        _ => Err(anyhow::anyhow!("PG/CH preparation lost a resource")),
+        Err(e) => Err(e),
     };
-    let cleanup = tokio::time::timeout(Duration::from_secs(35), async {
-        if let Some(pool) = admin {
-            pool.close().await;
-        }
-        let ch = match ch {
-            Some(c) => c.remove().await,
-            None => Ok(()),
-        };
-        let pg = match pg {
-            Some(p) => p.remove().await,
-            None => Ok(()),
-        };
-        let bridge = bridge.map(testkit::BridgeNetwork::remove).transpose();
-        anyhow::ensure!(
-            ch.is_ok() && pg.is_ok() && bridge.is_ok(),
-            "resource removal: CH {ch:?}, PG {pg:?}, bridge {bridge:?}"
-        );
-        anyhow::Ok(())
-    })
-    .await
-    .context("PG/CH cleanup timed out")
-    .and_then(|r| r);
+    drop(stop);
+    let cleanup = tokio::time::timeout(Duration::from_secs(35), cleaned)
+        .await
+        .context("PG/CH cleanup timed out")
+        .and_then(|r| r.context("fixture worker exited during cleanup"))
+        .and_then(|r| r);
     match (result, cleanup) {
         (Err(e), Err(clean)) => Err(e.context(format!("PG/CH cleanup also failed: {clean:#}"))),
         (r, Ok(())) => r,

@@ -37,6 +37,18 @@ async fn one_small_write_passes_a_blocked_full_width_read() -> anyhow::Result<()
         drop(read_gate.release());
         assert_eq!(wide.await?.rows.len(), 1);
         confirmed(late.await?)?;
+        let mut last_gate=proxy.gate(Point::RawInsert,Stage::After).await;
+        let admitted=write(&other,stream_batch(&b,"last","retiring",3)?);
+        tokio::pin!(admitted);
+        tokio::select!{r=&mut admitted=>anyhow::bail!("last write missed response: {r:?}"),r=last_gate.wait()=>r?}
+        {
+            let retiring=other.retire(deadline()?);
+            tokio::pin!(retiring);
+            tokio::select!{biased; r=&mut retiring=>anyhow::bail!("retire did not drain: {r:?}"),()=std::future::ready(())=>{}}
+        }
+        assert!(matches!(other.query(&q,None,deadline()?).await,Err(Error::Unavailable)));
+        drop(last_gate.release());
+        confirmed(admitted.await?)?;
         other.retire(deadline()?).await?;
         assert_eq!(
             store

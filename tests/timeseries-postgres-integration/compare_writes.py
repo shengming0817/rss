@@ -14,7 +14,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "tests/timeseries-postgres-integration"
 HARNESS = [PACKAGE, *("tests/fixtures/" + f for f in (
-    "pg_clock.rs", "timeseries_store.rs", "timeseries_roles.rs", "timeseries_grants.sql"))]
+    "pg_clock.rs", "timeseries_store.rs", "timeseries_inputs.rs", "timeseries_roles.rs", "timeseries_grants.sql"))]
 
 
 def revision(ref):

@@ -13,7 +13,7 @@ rss-examples = { path = "../../crates/examples", features = ["timeseries-clickho
 rss-timeseries-clickhouse.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
 rss-timeseries.workspace = true
