@@ -194,13 +194,33 @@ def compiled_sources(message):
     return set()
 
 
+def explicit_targets(expression):
+    # These positive conjunctions have a provable Cargo upper bound before compiling.
+    # Leave every other nextest expression intact for discovery against the actual archives.
+    match = re.fullmatch(r'(package|binary)\(=([\w-]+)\)(?: (?:and|&) test\((?:=[\w:.-]+|/[^()/]+/)\))?', expression)
+    if not match:
+        return None
+    facts = json.loads(run(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], capture=True))
+    kind, value = match.groups()
+    return {(p['name'], t['name']) for p in facts['packages'] if p['id'] in facts['workspace_members']
+            for t in p['targets'] if (p['name'] if kind == 'package' else t['name']) == value}
+
+
+def provider_lane(package):
+    return next((g for g, packages in GROUPS.items() if package in packages), 'providers')
+
+
 def archive_specs(plan):
     """Workspace checks keep their own profile. Each T2 consumer resolves its own Cargo features."""
     groups = plan['risk_groups']
     integrations = {g['consumer'] for g in groups if g['consumer'].endswith('-integration')}
     regular = sorted(set(plan['packages']) - integrations)
-    if plan['full'] or regular:
-        args = (['--workspace'] + [v for p in sorted(integrations) for v in ('--exclude', p)] if plan['full']
+    scope = explicit_targets(plan['requested'])
+    if scope is not None:
+        declared = {(g['consumer'], g['binary']) for g in groups}
+        regular = sorted({p for p, _ in scope - declared if p not in integrations})
+    if regular or (plan['full'] and scope is None):
+        args = (['--workspace'] + [v for p in sorted(integrations) for v in ('--exclude', p)] if plan['full'] and scope is None
                 else [v for p in regular for v in ('-p', p)])
         yield 'workspace', ['--all-features', *args], []
     profiles = {}
@@ -208,9 +228,12 @@ def archive_specs(plan):
         profile = (group['consumer'], tuple(ci_risk.feature_args(group)))
         profiles.setdefault(profile, []).append(group)
     for i, ((package, flags), members) in enumerate(sorted(profiles.items())):
-        binaries = sorted({g['binary'] for g in members if g['selected']})
+        binaries = sorted({g['binary'] for g in members if g['selected'] and
+                           (scope is None or (package, g['binary']) in scope)})
         if binaries:
-            yield f'risk-{i}', ['-p', package, *flags, *[v for b in binaries for v in ('--test', b)]], members
+            built = [g for g in members if g['binary'] in binaries]
+            yield f'{provider_lane(package)}-risk-{i}', ['-p', package, *flags,
+                   *[v for b in binaries for v in ('--test', b)]], built
 
 
 def risk_ref(group):
@@ -311,7 +334,8 @@ def build(plan):
     archives, supplemental = {}, {}
     for key, flags, members in archive_specs(plan):
         archive = bundle / f'{key}.tar.zst'
-        output = run(['cargo', 'nextest', 'archive', '--locked', *flags, '--cargo-message-format', 'json',
+        archive_profile = ['-P', 'risk'] if members else []
+        output = run(['cargo', 'nextest', 'archive', '--locked', *flags, *archive_profile, '--cargo-message-format', 'json',
                       '--archive-file', str(archive)], env=env, capture=True)
         deps, features, built_owners = {}, {}, set()
         for line in output.splitlines():
@@ -354,7 +378,7 @@ def build(plan):
             for row in rows:
                 package = row['package']
                 if members:
-                    lane = next((g for g, packages in GROUPS.items() if package in packages), 'providers')
+                    lane = provider_lane(package)
                 else:
                     lane = 'consumer' if (package, row['binary'], row['name']) in consumer else 'unit'
                 partitions.setdefault((lane, row['ignored']), []).append(row)
@@ -400,7 +424,7 @@ def load_build(plan, snapshot, group=None):
             manifest['toolchain'] != run(['rustc', '-Vv'], capture=True)):
         raise ValueError('build identity mismatch')
     keys = manifest['archives'] if group is None else {b['archive'] for b in manifest['groups'][group]}
-    if any(not re.fullmatch(r'workspace|risk-\d+', k) for k in keys):
+    if any(not re.fullmatch(r'workspace|(?:amqp|kafka|providers)-risk-\d+', k) for k in keys):
         raise ValueError('invalid archive identity')
     files = {f'{k}.tar.zst': manifest['archives'][k]['digest'] for k in keys}
     if manifest['launcher'] and (group is None or any(b['launcher'] for b in manifest['groups'][group])):

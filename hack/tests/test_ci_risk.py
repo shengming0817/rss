@@ -20,6 +20,8 @@ class ConsumerProof(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             artifacts = root / 'artifacts'
+            (root / '.config').mkdir()
+            (root / '.config/nextest.toml').write_text('[profile.risk]\narchive.include = []\n')
             (root / 'hack').mkdir()
             for name in ('ci-impact.py', 'ci_risk.py'):
                 shutil.copyfile(HACK / name, root / 'hack' / name)
@@ -66,6 +68,11 @@ class ConsumerProof(unittest.TestCase):
                     self.assertEqual(test['risks'], [['engine','engine.socket']])
                     self.assertIn(['enabled'], manifest['archives'][batch['archive']]['features']['proof-integration/Cargo.toml'])
                     self.assertEqual(pipeline.execute(plan, 'providers'), 0)
+                    with patch.dict(os.environ, {'CI_FILTER':'binary(=socket) and test(/^on::/)' }):
+                        explicit = pipeline.selection()
+                        specs = list(pipeline.archive_specs(explicit))
+                        self.assertEqual(len(specs), 1)
+                        self.assertEqual(specs[0][2][0]['binary'], 'socket')
                     chosen['namespace'] = 'missing'
                     with self.assertRaisesRegex(ValueError, 'zero runnable|unowned'):
                         pipeline.build(plan)
