@@ -1,0 +1,67 @@
+/* rss-ci
+[[risk_group]]
+id = "pg.admission"
+owner_package = "rss-timeseries-postgres"
+namespace = "admission"
+inputs = ["src/write.rs", "src/write/", "src/definition.rs"]
+test_inputs = ["tests/admission/"]
+[[risk_group]]
+id = "pg.settlement"
+owner_package = "rss-timeseries-postgres"
+namespace = "settlement"
+inputs = ["src/prepare.rs", "src/prepare/"]
+test_inputs = ["tests/settlement/"]
+[[risk_group]]
+id = "pg.isolation"
+owner_package = "rss-timeseries-postgres"
+namespace = "isolation"
+inputs = ["src/probe.rs", "src/probe.sql", "src/catalog.sql"]
+test_inputs = ["tests/isolation/"]
+[[risk_group]]
+id = "pg.pages"
+owner_package = "rss-timeseries-postgres"
+namespace = "pages"
+inputs = ["src/read.rs", "src/read/query.rs"]
+test_inputs = ["tests/pages/"]
+[[risk_group]]
+id = "pg.rollup"
+owner_package = "rss-timeseries-postgres"
+namespace = "rollup"
+inputs = ["src/aggregate/", "src/maintain/recompute.rs", "src/read.rs", "src/read/query.rs"]
+test_inputs = ["tests/rollup/"]
+[[risk_group]]
+id = "pg.lifecycle"
+owner_package = "rss-timeseries-postgres"
+namespace = "lifecycle"
+inputs = ["src/maintain/prune.rs"]
+test_inputs = ["tests/lifecycle/"]
+*/
+#[path="../../fixtures/timeseries_store.rs"] mod fixture;
+use fixture::*;
+
+mod admission;
+mod settlement;
+mod isolation;
+mod pages;
+mod rollup;
+mod lifecycle;
+async fn database(a:testkit::NetworkAttachment<'_>)->anyhow::Result<testkit::PgTlsFixture>{
+    Ok(testkit::postgres_tls(a,testkit::PgTlsServerIdentity::MatchingHost).await?)
+}
+async fn install(admin:&PgPool,p:&StorageProfile,_base:&PgConnectOptions)->anyhow::Result<Option<PgPool>>{
+    schema(admin,p,"SELECT rss_timeseries.create_partition(0,100); GRANT USAGE ON SCHEMA rss_timeseries TO ts_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA rss_timeseries TO ts_runtime; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_timeseries TO ts_runtime; REVOKE EXECUTE ON FUNCTION rss_timeseries.create_partition(bigint,bigint) FROM ts_runtime").await?;
+    Ok(None)
+}
+fn connections(pool:&PgPool,_:Option<&PgPool>)->StoreConnections { StoreConnections::Runtime(pool.clone()) }
+async fn postgres(name:&str)->anyhow::Result<Fixture>{
+    Fixture::open(name,StorageProfile::PostgreSQL,limits()?).await
+}
+
+fn assert_same_receipt(a:&Receipt,b:&Receipt){
+    assert_eq!(a.identity().stream,b.identity().stream);
+    assert_eq!(a.identity().batch_id,b.identity().batch_id);
+    assert_eq!(a.identity().digest,b.identity().digest);
+    assert_eq!(a.received_at(),b.received_at());
+    assert_eq!(a.replay_until(),b.replay_until());
+    assert_eq!((a.new_samples(),a.replayed_samples()),(b.new_samples(),b.replayed_samples()));
+}
