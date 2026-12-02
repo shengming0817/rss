@@ -31,10 +31,11 @@ pub struct PersonnelFactPage {
 }
 
 impl PersonnelFactPage {
-    /// Earliest observed time or expiration strictly after this page's clock sample.
+    /// Next profile transition. Login group and department observations have no time transition.
     pub fn next_transition_at(&self) -> Option<i64> {
         self.items
             .iter()
+            .filter(|item| item.expires_at.is_some())
             .flat_map(|item| [item.observed_at, item.expires_at])
             .flatten()
             .filter(|time| *time > self.sampled_at)
@@ -53,7 +54,7 @@ pub struct PersonnelFact {
     pub observed_at: Option<i64>,
     pub expires_at: Option<i64>,
     /// Available observations contain one profile scalar, an array of group identifiers,
-    /// or the normalized department snapshot. Hosts enforce freshness until publication/use.
+    /// or the normalized department snapshot. Only profiles have an independent lifetime.
     pub value: Option<serde_json::Value>,
 }
 
