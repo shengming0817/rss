@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -172,7 +173,12 @@ class ConsumerProof(unittest.TestCase):
                 (root/d).mkdir(parents=True)
             for f in ('ci-impact.py','ci_risk.py'):
                 shutil.copyfile(HACK/f, root/'hack'/f)
-            shutil.copyfile(HACK.parent/'.config/nextest.toml', root/'.config/nextest.toml')
+            # Use the real coverage wrapper and profile. Production per-target overrides
+            # reference packages and binaries outside this miniature Cargo workspace.
+            config = (HACK.parent/'.config/nextest.toml').read_text()
+            sections = re.split(r'(?m)(?=^\[)', config)
+            (root/'.config/nextest.toml').write_text(''.join(
+                section for section in sections if not section.startswith('[[profile.default.overrides]]')))
             (root/'.gitignore').write_text('/target/\n__pycache__/\n')
             (root/'Cargo.toml').write_text('[workspace]\nmembers=["engine","postgres-integration"]\nresolver="2"\n')
             (root/'engine/Cargo.toml').write_text('[package]\nname="engine"\nversion="0.0.1"\nedition="2024"\n')
