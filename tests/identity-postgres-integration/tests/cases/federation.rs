@@ -369,7 +369,132 @@ async fn first_oidc_session(
     Ok(oidc)
 }
 
+#[allow(clippy::unwrap_used, reason = "isolated login observations")]
+async fn login_observations(f: &Fixture) -> anyhow::Result<()> {
+    use rss_identity_core::{
+        department::{DepartmentSnapshot, DepartmentSnapshotClaim, UpstreamDepartmentSnapshot},
+        groups::UpstreamGroups,
+    };
+    let scope = binding(f.key.tenant);
+    let service = service(f);
+    let mut settings = settings().input();
+    settings.claims.department_snapshot =
+        Some(DepartmentSnapshotClaim::new("organization".into())?);
+    let provider = enabled_settings(f, &service, settings.try_into()?).await?;
+    let tree: DepartmentSnapshot = serde_json::from_value(
+        serde_json::json!({"version":1,"sourceRevision":"one","nodes":[{"id":"engineering","displayName":"Engineering","parentId":null}],"memberships":["engineering"]}),
+    )?;
+    *f.oidc.department.lock().unwrap() = UpstreamDepartmentSnapshot::Present(tree.clone());
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&f.owner)
+            .await?;
+    *f.oidc.issued_at.lock().unwrap() = Some(now - 900);
+    let first = issued(
+        finish(
+            &service,
+            begin(f, &service, &provider).await?,
+            "observations",
+        )
+        .await?,
+    );
+    let current = f
+        .store
+        .inspect_session(scope, secret(&first), deadline())
+        .await?;
+    let reference = current.reference()?;
+    assert_login_observations(&current, false)?;
+    let restored = f
+        .store
+        .recheck_session_reference(scope, &reference, deadline())
+        .await?;
+    let VerifiedGroups::Available(groups) = restored.groups()? else {
+        anyhow::bail!("available groups")
+    };
+    assert_eq!(groups.values()?, ["staff"]);
+    let empty = DepartmentSnapshot::new("two".into(), tree.nodes().to_vec(), vec![])?;
+    *f.oidc.groups.lock().unwrap() = UpstreamGroups::Present(vec![]);
+    *f.oidc.department.lock().unwrap() = UpstreamDepartmentSnapshot::Present(empty);
+    let exchanges = f.oidc.calls.load(Ordering::SeqCst);
+    let renewed = f
+        .store
+        .refresh_session(scope, secret(&first), deadline())
+        .await?;
+    assert_eq!(f.oidc.calls.load(Ordering::SeqCst), exchanges);
+    assert_eq!(
+        renewed.view().absolute_expires_at,
+        first.view().absolute_expires_at
+    );
+    assert_login_observations(
+        &f.store
+            .inspect_session(scope, secret(&renewed), deadline())
+            .await?,
+        false,
+    )?;
+    let next = issued(
+        finish(
+            &service,
+            begin(f, &service, &provider).await?,
+            "observations",
+        )
+        .await?,
+    );
+    assert_login_observations(
+        &f.store
+            .inspect_session(scope, secret(&next), deadline())
+            .await?,
+        true,
+    )?;
+    assert_login_observations(
+        &f.store
+            .inspect_session(scope, secret(&renewed), deadline())
+            .await?,
+        false,
+    )?;
+    f.oidc.exchange_error.store(true, Ordering::SeqCst);
+    assert!(
+        finish(
+            &service,
+            begin(f, &service, &provider).await?,
+            "observations"
+        )
+        .await
+        .is_err()
+    );
+    f.oidc.exchange_error.store(false, Ordering::SeqCst);
+    assert_login_observations(
+        &f.store
+            .inspect_session(scope, secret(&renewed), deadline())
+            .await?,
+        false,
+    )?;
+    *f.oidc.groups.lock().unwrap() = UpstreamGroups::Present(vec!["staff".into()]);
+    *f.oidc.department.lock().unwrap() = UpstreamDepartmentSnapshot::NotConfigured;
+    *f.oidc.issued_at.lock().unwrap() = None;
+    Ok(())
+}
+
+fn assert_login_observations(session: &AuthenticatedSession, empty: bool) -> anyhow::Result<()> {
+    let VerifiedGroups::Available(groups) = session.groups()? else {
+        anyhow::bail!("available groups")
+    };
+    assert_eq!(groups.values()?.is_empty(), empty);
+    if !empty {
+        assert_eq!(groups.values()?, ["staff"]);
+    }
+    let VerifiedDepartmentSnapshot::Available(department) = session.department_snapshot()? else {
+        anyhow::bail!("available department")
+    };
+    assert_eq!(department.snapshot()?.memberships().is_empty(), empty);
+    assert_eq!(
+        department.snapshot()?.source_revision(),
+        if empty { "two" } else { "one" }
+    );
+    Ok(())
+}
+
 pub async fn session_summary(f: &Fixture) -> anyhow::Result<()> {
+    login_observations(f).await?;
     let scope = binding(f.key.tenant);
     let s = service(f);
     let p = enabled(f, &s).await?;

@@ -134,14 +134,6 @@ CREATE TABLE identity_authority.sessions (
  -- Directory reads classify the accepted observation without fetching its snapshot.
  department_raw_status text GENERATED ALWAYS AS (auth_facts #>> '{department_snapshot,status}') STORED,
  department_reason text GENERATED ALWAYS AS (auth_facts #>> '{department_snapshot,reason}') STORED,
- department_observed_at bigint GENERATED ALWAYS AS (
-   CASE WHEN auth_facts #>> '{department_snapshot,status}'='available'
-     THEN (auth_facts #>> '{department_snapshot,observed_at}')::bigint END
- ) STORED,
- department_expires_at bigint GENERATED ALWAYS AS (
-   CASE WHEN auth_facts #>> '{department_snapshot,status}'='available'
-     THEN (auth_facts #>> '{department_snapshot,expires_at}')::bigint END
- ) STORED,
  provider_config_version bigint GENERATED ALWAYS AS (
    CASE WHEN jsonb_typeof(auth_facts->'provider_config_version')='number'
      THEN (auth_facts->>'provider_config_version')::bigint END
@@ -497,10 +489,6 @@ CREATE INDEX directory_profile_start ON identity_authority.profile_observations(
 CREATE INDEX directory_profile_end ON identity_authority.profile_observations(tenant_id,source,expires_at);
 CREATE INDEX personnel_profile_start ON identity_authority.profile_observations(tenant_id,observed_at);
 CREATE INDEX personnel_profile_end ON identity_authority.profile_observations(tenant_id,expires_at);
-CREATE INDEX directory_department_start ON identity_authority.sessions(tenant_id,source_provider_id,department_observed_at)
- WHERE department_observed_at IS NOT NULL;
-CREATE INDEX directory_department_end ON identity_authority.sessions(tenant_id,source_provider_id,department_expires_at)
- WHERE department_expires_at IS NOT NULL;
 CREATE INDEX directory_link_source ON identity_authority.external_identities(tenant_id,provider_id,principal_id);
 
 CREATE INDEX personnel_session_idle ON identity_authority.sessions(tenant_id,idle_expires_at) WHERE revoked_at IS NULL;
@@ -579,7 +567,7 @@ CREATE FUNCTION identity_authority.personnel_facts(
   SELECT f.*,
    CASE WHEN family='profile' THEN profile_snapshot WHEN jsonb_typeof(observation->'snapshot_id')='string' AND pg_input_is_valid(observation->>'snapshot_id','uuid') THEN (observation->>'snapshot_id')::uuid END AS snap,
    CASE WHEN family='profile' THEN profile_time WHEN jsonb_typeof(observation->'observed_at')='number' AND pg_input_is_valid(observation->>'observed_at','bigint') THEN (observation->>'observed_at')::bigint END AS start_at,
-   CASE WHEN family='profile' THEN profile_end WHEN jsonb_typeof(observation->'expires_at')='number' AND pg_input_is_valid(observation->>'expires_at','bigint') THEN (observation->>'expires_at')::bigint END AS end_at,
+   CASE WHEN family='profile' THEN profile_end END AS end_at,
    CASE WHEN family='groups' THEN observation->'values'
     WHEN family='department_snapshot' THEN observation->'snapshot'
     ELSE identity_authority.profile_path_scalar(profile->field_path[1]->'value',field_path[2:]) END AS selected_value
@@ -591,10 +579,11 @@ CREATE FUNCTION identity_authority.personnel_facts(
    WHEN family='profile' AND source_key<>'local' AND (profile_version<>config_version OR source_epoch<>revocation_epoch)
      OR family<>'profile' AND current_origin IS NOT TRUE THEN 'unavailable'
    WHEN family<>'profile' AND observation->>'status'='available' AND
-     (snap IS NULL OR snap='00000000-0000-0000-0000-000000000000' OR start_at IS NULL OR end_at IS NULL
-      OR start_at<=0 OR end_at<=start_at OR (family='groups' AND jsonb_typeof(selected_value) IS DISTINCT FROM 'array')
+     (snap IS NULL OR snap='00000000-0000-0000-0000-000000000000' OR start_at IS NULL
+      OR start_at<=0 OR (family='groups' AND jsonb_typeof(selected_value) IS DISTINCT FROM 'array')
       OR (family='department_snapshot' AND jsonb_typeof(selected_value) IS DISTINCT FROM 'object')) THEN 'unavailable'
-   WHEN start_at>now_at THEN 'unavailable' WHEN end_at<=now_at THEN 'expired'
+   WHEN family='profile' AND start_at>now_at THEN 'unavailable'
+   WHEN family='profile' AND end_at<=now_at THEN 'expired'
    WHEN family<>'profile' AND observation->>'reason'='claim_missing' THEN 'missing'
    WHEN family<>'profile' AND observation->>'status' IS DISTINCT FROM 'available' THEN 'unavailable'
    WHEN family='profile' AND profile->field_path[1]->>'status' IN ('invalid','not_configured') THEN 'unavailable'

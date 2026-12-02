@@ -1,14 +1,14 @@
 //! The only persisted authentication-facts codec. Provider authority stays in Origin.
-use crate::transaction::{corrupt, reject};
+use crate::transaction::corrupt;
 use rss_identity_core::{
     assurance::Assurance,
     department::{
         DepartmentSnapshot, DepartmentSnapshotClaim, DepartmentUnavailableReason,
         UpstreamDepartmentSnapshot,
     },
-    facts::{FactSource, FactUnavailableReason, valid_snapshot_window},
+    facts::{FactSource, FactUnavailableReason},
     federation::{FederationError, UpstreamClaims},
-    groups::{GroupFactsMaxAge, Groups, UpstreamGroups, VERSION},
+    groups::{Groups, UpstreamGroups, VERSION},
 };
 use rss_transactional_messaging_postgres::PgError;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,6 @@ enum Snapshot {
     Available {
         snapshot_id: Uuid,
         observed_at: i64,
-        expires_at: i64,
         values: Vec<String>,
     },
 }
@@ -46,7 +45,6 @@ pub(crate) enum DepartmentObservation {
     Available {
         snapshot_id: Uuid,
         observed_at: i64,
-        expires_at: i64,
         snapshot: DepartmentSnapshot,
     },
 }
@@ -54,12 +52,9 @@ impl DepartmentObservation {
     fn collect(
         upstream: UpstreamDepartmentSnapshot,
         issued_at: i64,
-        token_expiry: i64,
         mapping: Option<&DepartmentSnapshotClaim>,
-        now: i64,
-        future_skew_seconds: u32,
     ) -> Result<Self, FederationError> {
-        let (mapping, snapshot) = match (upstream, mapping) {
+        let snapshot = match (upstream, mapping) {
             (UpstreamDepartmentSnapshot::NotConfigured, None) => {
                 return Ok(Self::Unavailable {
                     reason: DepartmentUnavailableReason::NotConfigured,
@@ -75,13 +70,12 @@ impl DepartmentObservation {
                     reason: DepartmentUnavailableReason::InvalidClaim,
                 });
             }
-            (UpstreamDepartmentSnapshot::Present(snapshot), Some(mapping)) => (mapping, snapshot),
+            (UpstreamDepartmentSnapshot::Present(snapshot), Some(_)) => snapshot,
             _ => return Err(FederationError::Claims),
         };
         Ok(Self::Available {
             snapshot_id: Uuid::new_v4(),
             observed_at: issued_at,
-            expires_at: mapping.expires_at(issued_at, token_expiry, now, future_skew_seconds)?,
             snapshot,
         })
     }
@@ -96,11 +90,8 @@ impl DepartmentObservation {
             Self::Available {
                 snapshot_id,
                 observed_at,
-                expires_at,
                 ..
-            } if !snapshot_id.is_nil() && valid_snapshot_window(*observed_at, *expires_at) => {
-                Ok(())
-            }
+            } if !snapshot_id.is_nil() && *observed_at > 0 => Ok(()),
             _ => Err(corrupt()),
         }
     }
@@ -110,18 +101,9 @@ impl AuthenticationFacts {
     pub fn collect(
         claims: UpstreamClaims,
         version: i64,
-        policy: GroupFactsMaxAge,
         department_snapshot: Option<&DepartmentSnapshotClaim>,
-        now: i64,
-        future_skew_seconds: u32,
     ) -> Result<Self, FederationError> {
         claims.validate()?;
-        let expires_at = policy.expires_at(
-            claims.issued_at,
-            claims.expires_at,
-            now,
-            future_skew_seconds,
-        )?;
         if version < 1 {
             return Err(FederationError::Claims);
         }
@@ -135,7 +117,6 @@ impl AuthenticationFacts {
             UpstreamGroups::Present(values) => Snapshot::Available {
                 snapshot_id: Uuid::new_v4(),
                 observed_at: claims.issued_at,
-                expires_at,
                 values,
             },
         };
@@ -144,10 +125,7 @@ impl AuthenticationFacts {
             department_snapshot: Box::new(DepartmentObservation::collect(
                 claims.department_snapshot,
                 claims.issued_at,
-                claims.expires_at,
                 department_snapshot,
-                now,
-                future_skew_seconds,
             )?),
             provider_config_version: version,
             assurance: claims.assurance,
@@ -167,16 +145,15 @@ impl AuthenticationFacts {
         self.department_snapshot.validate()?;
         match &self.groups {
             Snapshot::Unavailable {
-                reason: FactUnavailableReason::LocalIdentity | FactUnavailableReason::NotYetValid,
+                reason: FactUnavailableReason::LocalIdentity,
             } => return Err(corrupt()),
             Snapshot::Available {
                 snapshot_id,
                 observed_at,
-                expires_at,
                 values,
             } => {
                 if snapshot_id.is_nil()
-                    || !valid_snapshot_window(*observed_at, *expires_at)
+                    || *observed_at <= 0
                     || !rss_identity_core::groups::canonical_values(values)
                 {
                     return Err(corrupt());
@@ -189,50 +166,33 @@ impl AuthenticationFacts {
     pub fn into_views(
         self,
         source: FactSource,
-        sample: &crate::session_storage::TimeSample,
-    ) -> Result<(Assurance, Groups, crate::department::DepartmentFacts), PgError> {
+    ) -> (Assurance, Groups, crate::department::DepartmentFacts) {
         let department = crate::department::DepartmentFacts::new(
             *self.department_snapshot,
             source.clone(),
             self.provider_config_version,
-            sample,
-        )?;
-        let groups = self
-            .groups
-            .project(source, self.provider_config_version, sample.seconds())?;
-        Ok((self.assurance, groups, department))
+        );
+        let groups = self.groups.project(source, self.provider_config_version);
+        (self.assurance, groups, department)
     }
 }
 
 impl Snapshot {
-    fn project(self, source: FactSource, version: i64, now: i64) -> Result<Groups, PgError> {
+    fn project(self, source: FactSource, version: i64) -> Groups {
         match self {
-            Snapshot::Unavailable { reason } => Ok(Groups::unavailable(reason)),
+            Snapshot::Unavailable { reason } => Groups::unavailable(reason),
             Snapshot::Available {
                 snapshot_id,
                 observed_at,
-                expires_at,
                 values,
-            } => {
-                if observed_at <= 0 || now <= 0 {
-                    return Err(reject());
-                }
-                if now < observed_at {
-                    return Ok(Groups::unavailable(FactUnavailableReason::NotYetValid));
-                }
-                if now >= expires_at {
-                    return Ok(Groups::Expired { version: VERSION });
-                }
-                Ok(Groups::Available {
-                    version: VERSION,
-                    source,
-                    snapshot_id,
-                    provider_config_version: version,
-                    observed_at,
-                    expires_at,
-                    values,
-                })
-            }
+            } => Groups::Available {
+                version: VERSION,
+                source,
+                snapshot_id,
+                provider_config_version: version,
+                observed_at,
+                values,
+            },
         }
     }
 }
@@ -261,12 +221,11 @@ mod tests {
             .checked()
     }
     #[allow(clippy::unwrap_used, reason = "test fixture")]
-    fn projected(value: &serde_json::Value, now: i64) -> Groups {
+    fn projected(value: &serde_json::Value) -> Groups {
         let facts = decode(value.clone()).unwrap();
         facts
             .groups
-            .project(source(), facts.provider_config_version, now)
-            .unwrap()
+            .project(source(), facts.provider_config_version)
     }
     #[allow(clippy::unwrap_used, reason = "test fixture")]
     fn source() -> FactSource {
@@ -275,15 +234,8 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, reason = "test fixture")]
     fn department_snapshot_is_required_in_stored_facts() {
-        let facts = AuthenticationFacts::collect(
-            claims(UpstreamGroups::NotConfigured),
-            1,
-            GroupFactsMaxAge::new(300).unwrap(),
-            None,
-            1000,
-            30,
-        )
-        .unwrap();
+        let facts =
+            AuthenticationFacts::collect(claims(UpstreamGroups::NotConfigured), 1, None).unwrap();
         let value = serde_json::to_value(facts).unwrap();
         assert_eq!(value["format_version"], 1);
         assert_eq!(
@@ -301,7 +253,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, reason = "test fixture")]
     fn department_snapshot_is_closed_fixed_and_independent_of_groups() {
-        let mapping = DepartmentSnapshotClaim::new("organization_snapshot".into(), 60).unwrap();
+        let mapping = DepartmentSnapshotClaim::new("organization_snapshot".into()).unwrap();
         let snapshot: DepartmentSnapshot = serde_json::from_value(serde_json::json!({"version":1,"sourceRevision":"r1","nodes":[{"id":"dept","displayName":"Department","parentId":null}],"memberships":["dept"]})).unwrap();
         for department in [
             UpstreamDepartmentSnapshot::Present(snapshot),
@@ -310,17 +262,9 @@ mod tests {
         ] {
             let mut claims = claims(UpstreamGroups::present(vec!["staff".into()]).unwrap());
             claims.department_snapshot = department;
-            let facts = AuthenticationFacts::collect(
-                claims.clone(),
-                1,
-                GroupFactsMaxAge::new(300).unwrap(),
-                Some(&mapping),
-                1000,
-                30,
-            )
-            .unwrap();
+            let facts = AuthenticationFacts::collect(claims.clone(), 1, Some(&mapping)).unwrap();
             let value = serde_json::to_value(&facts).unwrap();
-            assert_eq!(value["groups"]["expires_at"], 1300);
+            assert_eq!(value["groups"]["observed_at"], 1000);
             if !matches!(
                 claims.department_snapshot,
                 UpstreamDepartmentSnapshot::Present(_)
@@ -330,7 +274,6 @@ mod tests {
                     serde_json::json!({"status":"unavailable","reason":if matches!(claims.department_snapshot, UpstreamDepartmentSnapshot::Missing) {"claim_missing"} else {"invalid_claim"}})
                 );
             } else {
-                assert_eq!(value["department_snapshot"]["expires_at"], 1060);
                 assert_eq!(value["department_snapshot"]["observed_at"], 1000);
                 for (key, bad) in [
                     ("snapshot", serde_json::json!(null)),
@@ -339,7 +282,7 @@ mod tests {
                         serde_json::json!({"version":1,"sourceRevision":"r1","nodes":[],"memberships":[]}),
                     ),
                     ("assignment", serde_json::json!({"status":"no_department"})),
-                    ("expires_at", serde_json::json!(1000)),
+                    ("observed_at", serde_json::json!(0)),
                     ("snapshot_id", serde_json::json!(Uuid::nil())),
                 ] {
                     let mut corrupted = value.clone();
@@ -349,65 +292,25 @@ mod tests {
             }
             let restored = decode(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(restored).unwrap(), value);
-            assert!(
-                AuthenticationFacts::collect(
-                    claims,
-                    1,
-                    GroupFactsMaxAge::new(300).unwrap(),
-                    None,
-                    1000,
-                    30
-                )
-                .is_err()
-            );
+            assert!(AuthenticationFacts::collect(claims, 1, None).is_err());
         }
         let claims = claims(UpstreamGroups::NotConfigured);
-        assert!(
-            AuthenticationFacts::collect(
-                claims,
-                1,
-                GroupFactsMaxAge::new(300).unwrap(),
-                Some(&mapping),
-                1000,
-                30
-            )
-            .is_err()
-        );
+        assert!(AuthenticationFacts::collect(claims, 1, Some(&mapping)).is_err());
     }
 
     #[test]
     #[allow(clippy::unwrap_used, reason = "test fixture")]
     fn snapshot_is_fixed_and_only_available_contains_values() {
-        let facts = AuthenticationFacts::collect(
-            claims(UpstreamGroups::present(vec![]).unwrap()),
-            2,
-            GroupFactsMaxAge::new(300).unwrap(),
-            None,
-            1200,
-            30,
-        )
-        .unwrap();
+        let facts =
+            AuthenticationFacts::collect(claims(UpstreamGroups::present(vec![]).unwrap()), 2, None)
+                .unwrap();
         let value = serde_json::to_value(&facts).unwrap();
         let restored = decode(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(&restored).unwrap(), value);
         assert!(matches!(
-            projected(&value, 1299),
+            projected(&value),
             Groups::Available {
-                expires_at: 1300,
                 observed_at: 1000,
-                ..
-            }
-        ));
-        for now in [1300, 1500] {
-            assert_eq!(
-                serde_json::to_value(projected(&value, now)).unwrap(),
-                serde_json::json!({"version":1,"status":"expired"})
-            );
-        }
-        assert!(matches!(
-            projected(&value, 969),
-            Groups::Unavailable {
-                reason: FactUnavailableReason::NotYetValid,
                 ..
             }
         ));
@@ -418,20 +321,11 @@ mod tests {
             ),
             (UpstreamGroups::Missing, FactUnavailableReason::ClaimMissing),
         ] {
-            let facts = AuthenticationFacts::collect(
-                claims(groups),
-                2,
-                GroupFactsMaxAge::new(1).unwrap(),
-                None,
-                1200,
-                30,
-            )
-            .unwrap();
+            let facts = AuthenticationFacts::collect(claims(groups), 2, None).unwrap();
             assert_eq!(
                 facts
                     .groups
-                    .project(source(), facts.provider_config_version, 1600)
-                    .unwrap(),
+                    .project(source(), facts.provider_config_version),
                 Groups::unavailable(reason)
             );
         }
@@ -439,15 +333,9 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, reason = "test fixture")]
     fn storage_rejects_invalid_fields_and_versions() {
-        let facts = AuthenticationFacts::collect(
-            claims(UpstreamGroups::present(vec![]).unwrap()),
-            2,
-            GroupFactsMaxAge::new(300).unwrap(),
-            None,
-            1000,
-            30,
-        )
-        .unwrap();
+        let facts =
+            AuthenticationFacts::collect(claims(UpstreamGroups::present(vec![]).unwrap()), 2, None)
+                .unwrap();
         let base = serde_json::to_value(facts).unwrap();
         for (key, value) in [
             ("format_version", serde_json::json!(2)),
@@ -459,71 +347,20 @@ mod tests {
             assert!(decode(input).is_err());
         }
         for (key, value) in [
-            ("status", serde_json::json!("expired")),
+            ("status", serde_json::json!("invalid")),
             ("snapshot_id", serde_json::json!(Uuid::nil())),
-            ("expires_at", serde_json::json!(1000)),
+            ("observed_at", serde_json::json!(0)),
             ("values", serde_json::json!(["b", "a"])),
         ] {
             let mut input = base.clone();
             input["groups"][key] = value;
             assert!(decode(input).is_err());
         }
-        for reason in ["local_identity", "not_yet_valid"] {
+        for reason in ["local_identity"] {
             let mut input = base.clone();
             input["groups"] = serde_json::json!({"status":"unavailable","reason":reason});
             assert!(decode(input).is_err());
         }
         assert!(decode(serde_json::json!({"groups":[],"mapping_version":2})).is_err());
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used, reason = "test fixture")]
-    fn future_observation_preserves_identity_and_withholds_groups_until_observed() {
-        for groups in [
-            UpstreamGroups::NotConfigured,
-            UpstreamGroups::Missing,
-            UpstreamGroups::present(vec![]).unwrap(),
-        ] {
-            let mut claims = claims(groups);
-            claims.issued_at = 1030;
-            claims.assurance = Assurance::password(1030).unwrap();
-            let facts = AuthenticationFacts::collect(
-                claims.clone(),
-                1,
-                GroupFactsMaxAge::new(1).unwrap(),
-                None,
-                1000,
-                30,
-            )
-            .unwrap();
-            let encoded = serde_json::to_value(&facts).unwrap();
-            let restored = decode(encoded.clone()).unwrap();
-            let before = serde_json::to_value(projected(&encoded, 1029)).unwrap();
-            assert_eq!(before["status"], "unavailable");
-            assert!(before.get("values").is_none());
-            if claims.groups.values().is_some() {
-                assert_eq!(before["reason"], "not_yet_valid");
-                assert!(matches!(
-                    projected(&encoded, 1030),
-                    Groups::Available {
-                        expires_at: 1031,
-                        ..
-                    }
-                ));
-                assert!(matches!(projected(&encoded, 1031), Groups::Expired { .. }));
-            }
-            assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
-            assert!(
-                AuthenticationFacts::collect(
-                    claims,
-                    1,
-                    GroupFactsMaxAge::new(1).unwrap(),
-                    None,
-                    999,
-                    30
-                )
-                .is_err()
-            );
-        }
     }
 }

@@ -1,5 +1,5 @@
 //! A bounded complete organization assertion. Parsed values alone are not trusted facts.
-use crate::{facts::valid_max_age, federation::FederationError};
+use crate::federation::FederationError;
 use serde::{Deserialize, Serialize};
 
 /// An exact controlled code, not a display name or globally unique identifier.
@@ -38,27 +38,25 @@ impl From<DepartmentId> for String {
     }
 }
 
-/// Enabling a department mapping always includes its explicit bounded lifetime.
+/// The provider claim containing the complete department observation at login.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "DepartmentSnapshotClaimInput")]
 pub struct DepartmentSnapshotClaim {
     claim: String,
-    max_age_seconds: i64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DepartmentSnapshotClaimInput {
     claim: String,
-    max_age_seconds: i64,
 }
 impl TryFrom<DepartmentSnapshotClaimInput> for DepartmentSnapshotClaim {
     type Error = FederationError;
     fn try_from(value: DepartmentSnapshotClaimInput) -> Result<Self, Self::Error> {
-        Self::new(value.claim, value.max_age_seconds)
+        Self::new(value.claim)
     }
 }
 impl DepartmentSnapshotClaim {
-    pub fn new(claim: String, max_age_seconds: i64) -> Result<Self, FederationError> {
+    pub fn new(claim: String) -> Result<Self, FederationError> {
         // Standard ID token/user-info claims are never a department identity.
         const RESERVED: &[&str] = &[
             "iss",
@@ -103,36 +101,13 @@ impl DepartmentSnapshotClaim {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || RESERVED.contains(&claim.as_str())
-            || !valid_max_age(max_age_seconds)
         {
             return Err(FederationError::Configuration);
         }
-        Ok(Self {
-            claim,
-            max_age_seconds,
-        })
+        Ok(Self { claim })
     }
     pub fn claim(&self) -> &str {
         &self.claim
-    }
-    pub fn max_age_seconds(&self) -> i64 {
-        self.max_age_seconds
-    }
-    /// The signed observation fixes the deadline; an already stale fact is not renewed.
-    pub fn expires_at(
-        &self,
-        issued_at: i64,
-        expires_at: i64,
-        now: i64,
-        future_skew_seconds: u32,
-    ) -> Result<i64, FederationError> {
-        crate::facts::expires_at(
-            self.max_age_seconds,
-            issued_at,
-            expires_at,
-            now,
-            future_skew_seconds,
-        )
     }
 }
 
@@ -320,5 +295,4 @@ pub enum DepartmentUnavailableReason {
     NotConfigured,
     ClaimMissing,
     InvalidClaim,
-    NotYetValid,
 }

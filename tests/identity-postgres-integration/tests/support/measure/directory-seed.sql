@@ -23,7 +23,7 @@ CREATE TEMP TABLE trees ON COMMIT DROP AS
  FROM dims,unnest(ARRAY[true,false]) rare;
 INSERT INTO sessions(tenant_id,principal_id,facts_sequence,session_id,authentication_source,credential_kind,token_hash,auth_epoch,membership_epoch,issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,auth_facts)
  SELECT tenant,id,h,md5(ext::text||':'||h)::uuid,'oidc','cookie',sha256(convert_to(ext::text||':'||h,'UTF8')),1,1,1700000000,3600,3600,1700003600,1700003600,ext,provider,1,
- jsonb_build_object('format_version',1,'provider_config_version',1,'department_snapshot',jsonb_build_object('status','available','observed_at',1700000000,'expires_at',4102444800,'snapshot',tree))
+ jsonb_build_object('format_version',1,'provider_config_version',1,'department_snapshot',jsonb_build_object('status','available','observed_at',1700000000,'snapshot',tree))
  FROM links,dims,LATERAL generate_series(1,history) h JOIN trees ON true WHERE trees.rare=(n%100=0);
 
 COMMIT; ANALYZE;

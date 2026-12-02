@@ -21,6 +21,8 @@ pub struct ScriptedOidc {
     pub exchange_error: AtomicBool,
     pub checks: AtomicUsize,
     pub department: Mutex<UpstreamDepartmentSnapshot>,
+    pub groups: Mutex<rss_identity_core::groups::UpstreamGroups>,
+    pub issued_at: Mutex<Option<i64>>,
     pub probe_error: Mutex<Option<FederationError>>,
     trusted: bool,
 }
@@ -33,6 +35,10 @@ impl ScriptedOidc {
             exchange_error: AtomicBool::new(false),
             checks: AtomicUsize::new(0),
             department: Mutex::new(UpstreamDepartmentSnapshot::NotConfigured),
+            groups: Mutex::new(rss_identity_core::groups::UpstreamGroups::Present(vec![
+                "staff".into(),
+            ])),
+            issued_at: Mutex::new(None),
             probe_error: Mutex::new(None),
             trusted,
         })
@@ -98,8 +104,8 @@ impl UpstreamOidc for ScriptedOidc {
                 issuer: c.issuer().as_str().into(),
                 subject: rss_identity_core::entra::ExternalSubject::Oidc(code.to_string()),
                 profile: rss_identity_core::profile::Profile::missing(),
-                groups: rss_identity_core::groups::UpstreamGroups::present(vec!["staff".into()])?,
-                issued_at: now,
+                groups: self.groups.lock().unwrap().clone(),
+                issued_at: self.issued_at.lock().unwrap().unwrap_or(now),
                 expires_at: now + 600,
                 assurance: self.assurance.lock().unwrap().clone().unwrap_or(
                     rss_identity_core::assurance::Assurance::new(
@@ -144,7 +150,6 @@ pub fn service_at(f: &Fixture, callback: &str) -> Federation {
 #[allow(clippy::unwrap_used, reason = "test fixture")]
 pub fn service_on(authority: Authority, callback: &str) -> Federation {
     Federation::new(
-        rss_identity_core::groups::GroupFactsMaxAge::new(300).unwrap(),
         authority,
         StateSigner::new([7; 32], "https://identity.example.test").unwrap(),
         FederationConfig {

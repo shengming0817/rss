@@ -71,7 +71,7 @@ pub async fn run(f: &Fixture) -> Result<()> {
         UpstreamDepartmentSnapshot::Present(tree.clone());
     let federation = oidc::service(f);
     let mut settings = oidc::settings().input();
-    settings.claims.department_snapshot = Some(DepartmentSnapshotClaim::new("org".into(), 300)?);
+    settings.claims.department_snapshot = Some(DepartmentSnapshotClaim::new("org".into())?);
     let selected = oidc::enabled_settings(f, &federation, settings.try_into()?).await?;
     let other = oidc::enabled(f, &federation).await?;
     let source = selected.id.to_string();
@@ -88,15 +88,8 @@ pub async fn run(f: &Fixture) -> Result<()> {
         &tree,
     )
     .await?;
-    off_page_window(f, &source, alice.view().id.as_uuid()).await?;
     replay_writes(f, reader, &federation, &selected, &other).await?;
-    deadline_during_page(
-        f,
-        reader.principal.as_uuid(),
-        &source,
-        bob.view().id.as_uuid(),
-    )
-    .await
+    deadline_during_page(f, reader.principal.as_uuid(), &source).await
 }
 
 async fn department_pages(
@@ -430,52 +423,7 @@ async fn actor_binding(
     Ok(())
 }
 
-async fn off_page_window(f: &Fixture, source: &str, session: uuid::Uuid) -> Result<()> {
-    let q = AccountQuery::parse(
-        Some("login=isnotnull=true"),
-        Some("login"),
-        Some("departmentStatus"),
-        Some(source),
-        1,
-    )?;
-    let original: serde_json::Value = sqlx::query_scalar(
-        "SELECT auth_facts FROM identity_authority.sessions WHERE session_id=$1",
-    )
-    .bind(session)
-    .fetch_one(&f.owner)
-    .await?;
-    for future in [true, false] {
-        let now: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-                .fetch_one(&f.owner)
-                .await?;
-        let (start, end) = if future {
-            (now + 25, now + 80)
-        } else {
-            (now - 25, now + 30)
-        };
-        sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(jsonb_set(auth_facts,'{department_snapshot,observed_at}',to_jsonb($2::bigint)),'{department_snapshot,expires_at}',to_jsonb($3::bigint)) WHERE session_id=$1")
-            .bind(session).bind(start).bind(end).execute(&f.owner).await?;
-        let page = read(f, &q, None).await?;
-        assert_eq!(page.accounts[0].login.as_deref(), Some("admin"));
-        let bytes = URL_SAFE_NO_PAD.decode(page.next_cursor.context("expected next account")?)?;
-        let payload: serde_json::Value = serde_json::from_slice(&bytes[32..])?;
-        assert_eq!(payload["expires"], if future { start } else { end });
-    }
-    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=$2 WHERE session_id=$1")
-        .bind(session)
-        .bind(original)
-        .execute(&f.owner)
-        .await?;
-    Ok(())
-}
-
-async fn deadline_during_page(
-    f: &Fixture,
-    target: uuid::Uuid,
-    source: &str,
-    off_page: uuid::Uuid,
-) -> Result<()> {
+async fn deadline_during_page(f: &Fixture, target: uuid::Uuid, source: &str) -> Result<()> {
     let session = f.login().await?;
     let end:i64=sqlx::query_scalar("UPDATE identity_authority.sessions SET idle_expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+5 WHERE session_id=$1 RETURNING idle_expires_at")
         .bind(session.view().id.as_uuid()).fetch_one(&f.owner).await?;
@@ -504,38 +452,7 @@ async fn deadline_during_page(
     ensure!(renewed.view().idle_expires_at > end);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION public.wait_page() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(3374); RETURN true; END $$;
         CREATE POLICY wait_page ON identity_authority.local_credentials AS RESTRICTIVE FOR SELECT USING (CASE WHEN principal_id='{target}'::uuid THEN public.wait_page() ELSE true END)"))).execute(&f.owner).await?;
-    cross_page_boundary(f, renewed, q.clone(), Some(cursor), end).await?;
-
-    fresh_page_deadlines(f, source, off_page, q).await
-}
-
-async fn off_page_expiry(f: &Fixture, session: Uuid) -> Result<i64> {
-    Ok(sqlx::query_scalar("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint+5)) WHERE session_id=$1 RETURNING (auth_facts #>> '{department_snapshot,expires_at}')::bigint")
-        .bind(session).fetch_one(&f.owner).await?)
-}
-
-async fn fresh_page_deadlines(
-    f: &Fixture,
-    source: &str,
-    off_page: Uuid,
-    q: AccountQuery,
-) -> Result<()> {
-    // Filtered-out Bob is the sole transition. Cross it on both a populated and an empty page.
-    let end = off_page_expiry(f, off_page).await?;
-    let cursor = first(f, &q).await?;
-    cross_page_boundary(f, f.actor().await?, q.clone(), None, end).await?;
-    rejects(f, f.actor().await?, &q, &cursor).await?;
-    let end = off_page_expiry(f, off_page).await?;
-    let empty = AccountQuery::parse(
-        Some("login=icontains=no-such-login"),
-        Some("login"),
-        Some("departmentStatus"),
-        Some(source),
-        1,
-    )?;
-    cross_page_boundary(f, f.actor().await?, empty.clone(), None, end).await?;
-    ensure!(read(f, &empty, None).await?.accounts.is_empty());
-    Ok(())
+    cross_page_boundary(f, renewed, q, Some(cursor), end).await
 }
 
 async fn cross_page_boundary(

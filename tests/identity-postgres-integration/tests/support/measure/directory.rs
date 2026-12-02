@@ -132,75 +132,6 @@ async fn sparse(f: &Fixture, store: &Authority, source: &str, trace: bool) -> an
     Ok(())
 }
 
-async fn isolation(f: &Fixture, store: &Authority, source: &str) -> anyhow::Result<()> {
-    let now = clock_us(f).await? / 1_000_000;
-    let end = now + 35;
-    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(CASE WHEN tenant_id=$1::uuid THEN $2::bigint ELSE $3::bigint END)) WHERE principal_id=md5('account8')::uuid")
-        .bind(A).bind(end).bind(now+8).execute(&f.owner).await?;
-    sqlx::raw_sql("SET search_path=identity_authority,public;
-        INSERT INTO providers SELECT tenant_id,md5('provider2')::uuid,config_version,revocation_epoch,enabled,settings,assurance_profile,credential_version FROM providers WHERE provider_id=md5('provider1')::uuid;
-        INSERT INTO external_identities SELECT tenant_id,md5(identity_id::text)::uuid,principal_id,md5('provider2')::uuid,issuer,subject FROM external_identities WHERE principal_id=md5('account8')::uuid;
-        INSERT INTO sessions(tenant_id,principal_id,session_id,authentication_source,credential_kind,token_hash,auth_epoch,membership_epoch,
-          issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,facts_sequence,auth_facts)
-          SELECT tenant_id,principal_id,gen_random_uuid(),authentication_source,credential_kind,sha256(token_hash),auth_epoch,membership_epoch,
-          issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,md5(external_identity_id::text)::uuid,md5('provider2')::uuid,provider_epoch,1,
-          jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint+11))
-          FROM sessions WHERE principal_id=md5('account8')::uuid; RESET search_path").execute(&f.owner).await?;
-    for filter in [None, Some("departmentStatus==available")] {
-        let q = AccountQuery::parse(filter, None, Some("departmentStatus"), Some(source), 1)?;
-        let token = page(f, store, &q, None)
-            .await?
-            .next_cursor
-            .context("scope cursor")?;
-        let body: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token)?[32..])?;
-        ensure!(
-            body["expires"] == end,
-            "foreign transition narrowed the local window"
-        );
-    }
-    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(4102444800::bigint)) WHERE principal_id=md5('account8')::uuid").execute(&f.owner).await?;
-    Ok(())
-}
-
-async fn history(f: &Fixture, store: &Authority, source: &str, trace: bool) -> anyhow::Result<()> {
-    // Every owner has a superseded observation. Move one old boundary into the
-    // window on three requests out of four; include the entire request in cost.
-    sqlx::raw_sql("INSERT INTO identity_authority.sessions
-      (tenant_id,principal_id,session_id,authentication_source,credential_kind,token_hash,auth_epoch,membership_epoch,
-       issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,facts_sequence,auth_facts)
-      SELECT tenant_id,principal_id,md5(session_id::text)::uuid,authentication_source,credential_kind,sha256(token_hash||'history'::bytea),auth_epoch,membership_epoch,
-       issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,2,auth_facts
-       FROM identity_authority.sessions WHERE source_provider_id IS NOT NULL; ANALYZE identity_authority.sessions").execute(&f.owner).await?;
-    let q = AccountQuery::parse(
-        Some("departmentStatus==available"),
-        None,
-        Some("departmentStatus"),
-        Some(source),
-        1,
-    )?;
-    for i in 0..12 {
-        let row=sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',
-           to_jsonb(CASE WHEN $2 THEN floor(extract(epoch FROM clock_timestamp()))::bigint+20 ELSE 4102444800 END))
-           WHERE tenant_id=$1::uuid AND principal_id=md5('account4')::uuid AND facts_sequence=1")
-            .bind(A).bind(i%4!=0).execute(&f.owner).await?;
-        ensure!(row.rows_affected() == 1);
-        sample(
-            f,
-            store,
-            &q,
-            None,
-            if i % 4 == 0 {
-                "history/clear"
-            } else {
-                "history/stale"
-            },
-            trace,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 async fn contention(f: &Fixture, store: &Authority, source: &str) -> anyhow::Result<(i64, i64)> {
     let s = f.login().await?;
     // Inspect and activity share lock_session SQL. Prepare all listing proofs outside
@@ -333,8 +264,6 @@ async fn department_pages() -> anyhow::Result<()> {
     } else {
         ordinary(&f, &store, &source, trace).await?;
         sparse(&f, &store, &source, trace).await?;
-        isolation(&f, &store, &source).await?;
-        history(&f, &store, &source, trace).await?;
     }
     drop(store);
     runtime.close().await;

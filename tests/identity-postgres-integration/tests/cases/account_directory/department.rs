@@ -13,7 +13,6 @@ async fn pages(
     source: &str,
     available: bool,
     sort: &str,
-    expires: i64,
     tree: &DepartmentSnapshot,
 ) -> Result<Vec<(String, String)>> {
     let filters = if available {
@@ -61,8 +60,6 @@ async fn pages(
         };
         let (l, r) = (payload(l)?, payload(r)?);
         assert_eq!(l["position"], r["position"]);
-        assert_eq!(l["expires"], expires);
-        assert_eq!(r["expires"], expires);
         ensure!(seen.len() < 5, "cursor failed to advance");
     }
     Ok(seen)
@@ -85,27 +82,11 @@ pub(super) async fn replay(
     .bind(&[aid, bid][..])
     .fetch_all(&f.owner)
     .await?;
-    let now: i64 =
-        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-            .fetch_one(&f.owner)
-            .await?;
-    let end = now + 25;
-    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($2::bigint)) WHERE session_id=ANY($1)")
-        .bind(&[aid,bid][..]).bind(end).execute(&f.owner).await?;
     let other = bob.identity().principal_id.as_uuid();
-    duplicate_link(f, source, [subject, other], missing, end, tree).await?;
-    let copy = losing_history(f, source, aid, now + 17, end, tree).await?;
-    eligibility(f, source, subject, end, tree).await?;
-    let mut rollback = f.owner.begin().await?;
-    sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($2::bigint)) WHERE session_id=$1")
-        .bind(bid).bind(now+9).execute(&mut *rollback).await?;
-    rollback.rollback().await?;
-    ensure!(
-        pages(f, source, true, "principalId", end, tree)
-            .await?
-            .len()
-            == 2
-    );
+    duplicate_link(f, source, [subject, other], missing, tree).await?;
+    let copy = losing_history(f, source, aid, tree).await?;
+    eligibility(f, source, subject, tree).await?;
+    ensure!(pages(f, source, true, "principalId", tree).await?.len() == 2);
     sqlx::query("DELETE FROM identity_authority.sessions WHERE session_id=$1")
         .bind(copy)
         .execute(&f.owner)
@@ -125,7 +106,6 @@ async fn duplicate_link(
     source: &str,
     present: [Uuid; 2],
     missing: [Uuid; 2],
-    end: i64,
     tree: &DepartmentSnapshot,
 ) -> Result<()> {
     // A second link for Alice must never produce a duplicate candidate.
@@ -144,9 +124,9 @@ async fn duplicate_link(
         .collect();
     display.sort();
     for sort in ["principalId", "-principalId"] {
-        assert_eq!(pages(f, source, false, sort, end, tree).await?, display);
+        assert_eq!(pages(f, source, false, sort, tree).await?, display);
         display.reverse();
-        let rows = pages(f, source, true, sort, end, tree).await?;
+        let rows = pages(f, source, true, sort, tree).await?;
         assert_eq!(rows.into_iter().map(|r| r.0).collect::<Vec<_>>(), expected);
         expected.reverse();
     }
@@ -157,8 +137,6 @@ async fn losing_history(
     f: &Fixture,
     source: &str,
     aid: Uuid,
-    stale: i64,
-    end: i64,
     tree: &DepartmentSnapshot,
 ) -> Result<Uuid> {
     // This copy has the same sequence and epochs, but loses the session UUID tie-break.
@@ -168,18 +146,16 @@ async fn losing_history(
          issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,facts_sequence,auth_facts)
         SELECT tenant_id,principal_id,$2,authentication_source,credential_kind,sha256(uuid_send($2)),auth_epoch,membership_epoch,
          issued_at,idle_timeout,absolute_timeout,idle_expires_at,absolute_expires_at,external_identity_id,source_provider_id,provider_epoch,facts_sequence,
-         jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb($3::bigint))
+         jsonb_set(auth_facts,'{department_snapshot,snapshot,sourceRevision}',to_jsonb('superseded'::text))
          FROM identity_authority.sessions WHERE session_id=$1")
-        .bind(aid).bind(copy).bind(stale).execute(&f.owner).await?;
+        .bind(aid).bind(copy).execute(&f.owner).await?;
     // A credential can be revoked while its accepted department fact remains current.
-    sqlx::query("UPDATE identity_authority.sessions SET revoked_at=issued_at, auth_facts=jsonb_set(auth_facts,'{department_snapshot,expires_at}',to_jsonb(4102444800::bigint)) WHERE session_id=$1").bind(aid).execute(&f.owner).await?;
-    assert_eq!(
-        pages(f, source, true, "principalId", end, tree)
-            .await?
-            .len(),
-        2
-    );
-    let rows = pages(f, source, false, "-enabled,login", end, tree).await?;
+    sqlx::query("UPDATE identity_authority.sessions SET revoked_at=issued_at WHERE session_id=$1")
+        .bind(aid)
+        .execute(&f.owner)
+        .await?;
+    assert_eq!(pages(f, source, true, "principalId", tree).await?.len(), 2);
+    let rows = pages(f, source, false, "-enabled,login", tree).await?;
     assert_eq!(rows.iter().filter(|(_, s)| s == "missing").count(), 2);
     Ok(copy)
 }
@@ -188,7 +164,6 @@ async fn eligibility(
     f: &Fixture,
     source: &str,
     subject: Uuid,
-    end: i64,
     tree: &DepartmentSnapshot,
 ) -> Result<()> {
     for change in ["active=false", "active=true,epoch=epoch+1"] {
@@ -198,14 +173,9 @@ async fn eligibility(
         .bind(subject)
         .execute(&f.owner)
         .await?;
-        let rows = pages(f, source, false, "principalId", end, tree).await?;
+        let rows = pages(f, source, false, "principalId", tree).await?;
         ensure!(rows.contains(&(subject.to_string(), "unavailable".into())));
-        assert_eq!(
-            pages(f, source, true, "principalId", end, tree)
-                .await?
-                .len(),
-            1
-        );
+        assert_eq!(pages(f, source, true, "principalId", tree).await?.len(), 1);
     }
     sqlx::query("UPDATE identity_authority.memberships SET epoch=epoch-1 WHERE principal_id=$1")
         .bind(subject)
@@ -213,7 +183,7 @@ async fn eligibility(
         .await?;
     sqlx::query("UPDATE identity_authority.providers SET revocation_epoch=revocation_epoch+1 WHERE provider_id=$1::uuid").bind(source).execute(&f.owner).await?;
     assert!(
-        pages(f, source, true, "principalId", end, tree)
+        pages(f, source, true, "principalId", tree)
             .await?
             .is_empty()
     );
