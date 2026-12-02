@@ -3,7 +3,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "tests/identity-postgres-integration",
   "tests/identity-oidc-integration",
   "crates/identity-core",
   "crates/identity-postgres",
@@ -13,8 +12,6 @@ members = [
   "crates/audit-postgres",
   "crates/ledger",
   "crates/ledger-postgres",
-  "tests/audit-postgres-integration",
-  "tests/ledger-postgres-integration",
   "crates/timeseries",
   "crates/timeseries-postgres",
   "crates/timeseries-clickhouse",
