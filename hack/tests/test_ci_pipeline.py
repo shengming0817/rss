@@ -558,9 +558,10 @@ except KeyboardInterrupt as exc:
         self.results()
         old = pipeline.sha(self.bundle / 'manifest.json')
 
-        def replace(command, *, capture=False, env=None):
+        def replace(command, *, capture=False, env=None, batch=False):
             if capture:
                 return 'rustc'
+            self.assertTrue(batch)
             archive = self.bundle / 'workspace.tar.zst'
             archive.write_bytes(b'new archive')
             pipeline.write(self.bundle / 'manifest.json', self.manifest | {'archives': {'workspace': {'digest': pipeline.sha(archive)}}})
