@@ -21,13 +21,13 @@ class PipelineTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.addCleanup(patch.stopall)
         patch.object(pipeline, 'ARTIFACTS', self.root).start()
-        self.plan = {'format': 'risk-inventory-1', 'requested': 'all()', 'risk_groups': [], 'full': True, 'packages': [], 'reasons': ['explicit-full'], 'deep': True, 'coverage': True, 'sha': 'sha', 'base': 'base'}
+        self.plan = {'format': 'risk-inventory-2', 'requested': 'all()', 'risk_groups': [], 'full': True, 'packages': [], 'reasons': ['explicit-full'], 'deep': True, 'coverage': True, 'sha': 'sha', 'base': 'base'}
         self.bundle = self.root / 'build'
         self.bundle.mkdir()
         (self.bundle / 'workspace.tar.zst').write_bytes(b'archive')
         self.manifest = {'plan': self.plan, 'toolchain': 'rustc', 'cargo_home': str(self.root / 'build-cargo'),
                          'archives': {'workspace': {'digest': pipeline.sha(self.bundle / 'workspace.tar.zst')}},
-                         'launcher': None, 'supplemental': {}, 'groups': {g: [dict(expression='all()', tests=['test'], archive='workspace', ignored=False, launcher=False, brokers=[])] for g in pipeline.GROUPS}}
+                         'launcher': None, 'supplemental': {}, 'groups': {g: [dict(expression='all()', tests=['test'], archive='workspace', role='regular', ignored=False, launcher=False, brokers=[])] for g in pipeline.GROUPS}}
         pipeline.write(self.bundle / 'manifest.json', self.manifest)
 
     def test_build_records_the_cargo_home_used_by_compilation(self):

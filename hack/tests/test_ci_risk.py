@@ -214,7 +214,7 @@ class ConsumerProof(unittest.TestCase):
 
     def test_actual_binary_identity_and_role_conflicts(self):
         group = dict(id='one', consumer='sample', binary='first', namespace='', selected=True, role='regular',
-                     brokers=[], reason='regular-full', triggers=[], owner_package='sample')
+                     brokers=[], owns_containers=False, reason='regular-full', triggers=[], owner_package='sample')
         members = [group, group | {'id':'two'}, group | {'id':'three','binary':'second'}]
         available = {('sample', f'sample::{b}', 'same'):False for b in ('first','second')}
         plan = dict(requested='all()', risk_groups=members)
