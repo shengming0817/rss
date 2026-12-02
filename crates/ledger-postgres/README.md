@@ -163,14 +163,6 @@ SQLx 接收/解码及 canonical 认证暂存受单条上限约束，行/窗口�
 
 `close(control)` 同步关闭 pool 新借用，再有界等待已借用连接归还；取消等待后 pool 仍保持关闭。
 传入 pool 及其所有 clone 共享这一生命周期。消息借用连接始终由消息 runtime 拥有。
-`integration` feature 仅启用 fixture 结算故障注入，不改变默认一致性或权限规则。
-
-## 验证与交付
-
-T1：协议向量、篡改、边界、窗口和 SQL 转换；T2：`ledger-postgres-integration` 使用真实 TLS PostgreSQL，
-验证最大 payload、精确预算边界、前驱计费、拒绝响应无 payload、并发读取快照、幂等、RLS、权限/结构篡改、连接终止、结算未知、取消及 inbox 原子性。
-两个 PG 集成套件复用 RSS testkit launcher。
-
 `MIGRATION_SQL` 在事务中直接安装当前结构和返回锁定 head 的追加函数。
 已存在 schema 时拒绝安装，不自动修补或清理数据；没有历史函数替换和授权迁移入口。
 

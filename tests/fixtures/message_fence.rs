@@ -32,7 +32,7 @@ pub fn storage() -> StorageIdentity {
 }
 #[allow(dead_code)] // reason: compile-only consumers do not install a schema.
 pub async fn provision(owner: &sqlx::PgPool) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO rss_transactional_messaging.storage_lineage VALUES(true,$1,$2) ON CONFLICT DO NOTHING").bind([1u8;16].as_slice()).bind([2u8;16].as_slice()).execute(owner).await?;
+    sqlx::query("INSERT INTO rss_transactional_messaging.storage_lineage VALUES(true,$1,$2) ON CONFLICT DO NOTHING").bind(storage().target().as_slice()).bind(storage().lineage().as_slice()).execute(owner).await?;
     for tenant in TENANTS {
         sqlx::query("INSERT INTO rss_transactional_messaging.tenant_epoch VALUES($1::uuid,1) ON CONFLICT DO NOTHING").bind(tenant).execute(owner).await?;
     }

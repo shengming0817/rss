@@ -1,6 +1,5 @@
 mod encoding;
-#[cfg(feature = "integration")]
-mod measurement;
+
 use crate::{
     PgStore,
     definition::flatten,
@@ -47,8 +46,6 @@ fn receipt(row: &PgRow, q: &ReceiptQuery) -> Result<Receipt, Error> {
     })
 }
 struct PreparedBatch {
-    #[cfg(feature = "integration")]
-    _buffers: measurement::Buffers,
     identity: ReceiptQuery,
     count: usize,
     query: SqlQuery<'static, Postgres, PgArguments>,
@@ -58,11 +55,7 @@ struct PreparedBatch {
 impl PreparedBatch {
     async fn admit(self, c: &mut PgConnection) -> Result<Outcome<Receipt>, Error> {
         // The connection now owns transport and driver buffers.
-        #[cfg(feature = "integration")]
-        self._buffers.submit();
         let row = self.query.fetch_one(c).await;
-        #[cfg(feature = "integration")]
-        self._buffers.set(0);
         let row = row.map_err(sql_error)?;
         if let Some(raw) = row
             .try_get::<Option<&[u8]>, _>("suspect_raw")
@@ -102,17 +95,10 @@ impl<C: Clock> Writer for PgStore<C> {
                     if matches!(admission, Err(Error::Overloaded)) {
                         // A synchronous refusal can win the outer timeout's last poll.
                         budget.remaining(&self.clock)?;
-                        #[cfg(feature = "integration")]
-                        rss_timeseries::measurement::Session::current()
-                            .update(|report| report.preparation_rejections += 1);
                     }
                     let permit = admission?;
-                    #[cfg(feature = "integration")]
-                    let start = rss_timeseries::measurement::timer();
                     let prepared =
                         encoding::prepare(request.request(), self, budget, permit).await?;
-                    #[cfg(feature = "integration")]
-                    rss_timeseries::measurement::record("prepare", start, 0, 0);
                     Ok(prepared)
                 },
                 |c, _, batch| Box::pin(batch.admit(c)),

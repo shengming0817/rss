@@ -47,7 +47,7 @@ postgres_image=sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ff
 
 ## 复现
 
-上述历史结果绑定所列 revision。复现当前历史资源测量时，在仓库工作目录先编译 `saga-postgres-integration` 的 suite 和已有 fixture launcher。
+上述历史结果绑定所列 revision。复现时，在所列历史 revision 的独立工作目录先编译 `saga-postgres-integration` 的 suite 和已有 fixture launcher。
 使用 `cargo test --locked -p saga-postgres-integration --test suite --no-run --message-format=json`
 返回的 executable 路径替换下面的 `SUITE_BINARY`；无需创建新的 CI gate。
 

@@ -29,7 +29,7 @@ impl PgStore {
         })
     }
     /// Read this store's authoritative command time in Unix microseconds.
-    /// The transaction must belong to the admitted runtime, even with an integration clock.
+    /// The transaction must belong to the admitted runtime.
     pub async fn now(&self, tx: &mut PgTransaction<'_>) -> Result<i64, PgError> {
         self.outbox.validate_transaction(tx)?;
         self.clock.now(tx).await

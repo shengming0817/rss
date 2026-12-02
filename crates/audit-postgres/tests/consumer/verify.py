@@ -14,7 +14,6 @@ from package_proof import cargo_environment, require_candidate_revision, validat
 
 REPOSITORY = "https://dev.azure.com/shengming0923/rss/_git/rss"
 LIBRARIES = {"rss-audit-core", "rss-audit-postgres", "rss-ledger", "rss-ledger-postgres"}
-SUITES = {"audit-postgres-integration", "ledger-postgres-integration"}
 PG = "rss-transactional-messaging-postgres"
 
 
@@ -115,7 +114,7 @@ def main():
                                           "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_INCREMENTAL": "0"}
     validate_cargo_config(ROOT, env)
     doc = metadata(ROOT, env, "--locked", "--all-features")
-    for pkg, _ in graph(doc, LIBRARIES | SUITES):
+    for pkg, _ in graph(doc, LIBRARIES):
         require(pkg["name"] != "rss-audit-http-axum" and "rss-audit" not in (pkg["source"] or ""),
                 f"unexpected HTTP adapter or old Audit source: {pkg['id']}")
         if pkg["name"] in LIBRARIES:
@@ -124,7 +123,7 @@ def main():
     parent = ROOT / "rss-external-check"
     parent.mkdir(exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(dir=parent, prefix="audit-consumer-"))
-    print(f"Verified six-package closure. Testing {REPOSITORY} @ {rev} in {run_dir}", flush=True)
+    print(f"Verified library closure. Testing {REPOSITORY} @ {rev} in {run_dir}", flush=True)
     for mode, features in [("plain", []), ("ledger", ["ledger"]), ("messaging", ["messaging"]),
                            ("combined", ["ledger", "messaging"])]:
         scenarios = [(False, features)]

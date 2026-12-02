@@ -25,8 +25,7 @@ mod verified;
 pub use control::Control;
 pub use error::{AdmissionViolation, Error, StorageFailure, TransactionError};
 pub use model::{Cursor, Page, ReadLimit, Record, StagedAppend};
-#[cfg(feature = "integration")]
-pub use runtime::PgFault;
+
 pub use runtime::{Committed, Integrity, PgAudit};
 pub use transaction::{ReadAuditTransaction, WriteAuditTransaction};
 

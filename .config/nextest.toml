@@ -16,6 +16,12 @@ filter = 'package(=postgres-integration) & binary(=local_projection) & test(/^ou
 slow-timeout = { period = "60s", terminate-after = 21 }
 
 [[profile.default.overrides]]
+filter = 'package(=postgres-integration) & (binary(=consumers) | (binary(=local_projection) & test(=projection_consumer)))'
+# Cold PG and RabbitMQ preparation have separate 300s budgets. Allow the
+# consumer (180s) and teardown (15–20s) to report their own results first.
+slow-timeout = { period = "60s", terminate-after = 14 }
+
+[[profile.default.overrides]]
 filter = 'package(/-integration$/)'
 # Live-provider assertions normally complete well within one minute, but container and broker
 # startup can cross that boundary under coverage load. Keep the fixture bounded without retrying.

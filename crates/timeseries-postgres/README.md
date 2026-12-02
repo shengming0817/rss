@@ -119,7 +119,7 @@ The injected monotonic Clock shares the caller Deadline domain. One absolute bud
 covers acquire, lock, statements, decoding and settlement, with server statement/lock
 watchdogs. PostgreSQL provides persisted UTC receipt timestamps. `close(deadline)`
 closes the adopted pool (including its clones) and waits for borrowers within budget;
-the host owns worker/task shutdown. The `integration` feature exposes provider conformance probes and opt-in fixed-load measurements.
+the host owns worker/task shutdown. The `integration` feature can simulate loss of a successful commit acknowledgement.
 
 ## Query and cursor contract
 
@@ -149,9 +149,7 @@ provider still owns the truth of durable admission.
 
 ## Proof and examples
 
-`timeseries-postgres-integration` uses real PostgreSQL 17 TLS, separate owner/runtime
-roles, concurrent writers, cross-partition conflicts, retirement, real process kills,
-commit acknowledgment loss, connection quarantine, permission drift and bounded queries.
+The public consumers exercise plain PostgreSQL and the shared and native TimescaleDB profiles.
 `crates/examples` provides `timeseries-install` and `timeseries-pg`; fixture input arrives
 on stdin and includes the host's cursor secret. `hack/timeseries-package-proof.py`
 runs isolated core/PG consumers with explicit `--source` or exact `--artifacts DIR

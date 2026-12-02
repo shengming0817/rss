@@ -113,8 +113,6 @@ async fn blocked_sample(
     batch: &Batch,
     existing: &HashMap<String, Vec<u8>>,
 ) -> Result<Option<usize>, Error> {
-    #[cfg(feature = "integration")]
-    let started = crate::measurement::cpu_start();
     let stream = batch.stream();
     let scope = stream.scope();
     let tenant = scope.tenant().to_string();
@@ -146,17 +144,6 @@ async fn blocked_sample(
         positions.push(i32::try_from(pos).map_err(|_| Error::Invariant)?);
         times.push(input.observed_at.micros());
     }
-    #[cfg(feature = "integration")]
-    crate::measurement::record(|m| {
-        // Binary bind field payloads: 20-byte array header, 4-byte element length.
-        m.fence_input_bytes += tenant.len()
-            + namespace.len()
-            + stream.len()
-            + 80
-            + series.iter().map(|s| 4 + s.len()).sum::<usize>()
-            + 28 * positions.len();
-        m.build_cpu += crate::measurement::elapsed(started);
-    });
     let witness: Option<(i32, String, i64, i64)> =
         sqlx::query_as(include_str!("blocked_sample.sql"))
             .bind(tenant)
@@ -172,8 +159,6 @@ async fn blocked_sample(
     let Some((pos, doc, lo, hi)) = witness else {
         return Ok(None);
     };
-    #[cfg(feature = "integration")]
-    let started = crate::measurement::cpu_start();
     let position = usize::try_from(pos).map_err(|_| Error::Invariant)?;
     let sample = batch.samples().get(position).ok_or(Error::Invariant)?;
     let selection: Selection = crate::transaction::decode(doc.as_bytes())?;
@@ -181,12 +166,6 @@ async fn blocked_sample(
     if !selection.matches(sample) || !(lo..hi).contains(&at) {
         return Err(Error::Invariant);
     }
-    #[cfg(feature = "integration")]
-    crate::measurement::record(|m| {
-        m.fence_bytes += 20 + doc.len();
-        m.fence_rows += 1;
-        m.match_cpu += crate::measurement::elapsed(started);
-    });
     Ok(Some(position))
 }
 

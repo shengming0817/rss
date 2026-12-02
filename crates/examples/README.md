@@ -31,16 +31,15 @@ cargo run --locked -p rss-examples --features managed-worker
 持久化与 ACK 的组合由真实 PG/AMQP 场景证明。生产授权、业务表迁移、broker topology、配置装配、
 进程入口与部署仍由消费方负责。示例不持有产品 readiness 或常驻产品 consumer。
 
-真实后端沿用 `tests/postgres-integration/tests/suite.rs` 的受限 PG 角色、迁移和 fencing authority，
+真实后端沿用 `tests/postgres-integration/tests/consumers.rs` 的受限 PG 角色、迁移和 fencing authority，
 以及 testkit 的私有 CA / 分离 AMQP 角色 fixture。以下命令需要 Docker：
 
 ```sh
 RSS_TEST_RUN_ID=extract-example cargo run --locked -p testkit --features containers --bin rss-test-launcher -- \
-  -- cargo test --locked -p postgres-integration --test suite postgres_transactional_messaging_suite -- --exact --nocapture
+  -- cargo test --locked -p postgres-integration --test consumers -- --nocapture
 ```
 
-加 `--features rss-runtime` 运行仓内托管桥。完整故障矩阵继续归原 PG/AMQP integration、runtime 和
-testkit 测试；不在示例复制 commit-unknown、fencing、租户、ACK-after-commit 等所有组合。
+托管桥由独立 consumer 运行：`python3 hack/extract-package-proof.py --source --scenario managed`。
 
 ## 独立源码和 artifact
 
@@ -70,7 +69,7 @@ RSS 依赖只允许指向该次解包的候选闭包，不能回到主仓源码�
 
 候选由 `.github/workflows/candidate-bundle.yml` 的既有 Release Surface 打包步骤生成。
 该 workflow 依次执行源码及 artifact consumer，并保留 `commands.log`、`resolved.json`、独立 lock 和
-`provider-integration.log`；精确 archive inventory/digest 随原 candidate artifact 保存。
+`provider_consumer.log、writer_consumer.log`；精确 archive inventory/digest 随原 candidate artifact 保存。
 PR/issue 的验收记录需指向实际 revision、环境和这些运行结果。此处使用说明本身不是通过证据。
 
 组件证明与产品验收的分工遵循[验证范围](../../docs/rules/verification-scope.md#示例与隔离消费目录)；
@@ -106,8 +105,7 @@ RSS_TEST_RUN_ID=execution-examples cargo run --locked -p testkit --features cont
 | Saga | exact definition、补偿失败持久化、销毁并重建 store/executor 后 resume；逆序补偿，journal/receipt 完整 |
 
 Device Command 的 publisher 是显式模拟确认，只证明 PG 命令状态与 outbox 组合；不声称真实 broker 或设备执行。
-Saga 使用短命独立 AEAD/HMAC 密钥和进程内 effect fixture，重建执行器时 effect 服务保持存活；
-进程崩溃、Unknown/probe、完整租户/fencing/commit-unknown 矩阵仍由原 T1/T2 负责。
+Saga 使用短命独立 AEAD/HMAC 密钥和进程内 effect fixture，重建执行器时 effect 服务保持存活。
 原 adapter 中的 compose/counter/setup 已迁移退出，此处是唯一场景来源。
 
 ```sh
@@ -179,7 +177,7 @@ window, and one PG + Object Lock S3 archive with exact-version readback and HOT 
 Compile-only combinations print `GRAPH PASS`: Observation adapter/projection,
 Recovery S3-only/managed, and Axum both/all. These prove independent API/feature resolution.
 Core and provider execution print `BEHAVIOR PASS` (MQTT explicitly reports real broker behavior;
-Axum platform reports its asserted result). Complete fault matrices remain with the component owners.
+Axum platform reports its asserted result).
 
 MQTT also requires the fixture broker `username` and `password` in its stdin input.
 Provider credentials and temporary key bytes arrive through bounded stdin, not logs. The existing

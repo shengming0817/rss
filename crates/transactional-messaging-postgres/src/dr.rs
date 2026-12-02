@@ -30,11 +30,6 @@ impl PgDrStore {
     pub async fn close(&self) {
         self.runtime.close().await;
     }
-    /// Integration-only fault at the real transaction boundary.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_transaction_fault(&self, fault: crate::PgTransactionFault) {
-        self.runtime.inject_next_transaction_fault(fault);
-    }
     fn validate(&self, plan: &Plan) -> Result<(), Error> {
         if self.runtime.storage != plan.storage() {
             return Err(Error::Unauthorized);

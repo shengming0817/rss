@@ -28,7 +28,6 @@ rss-transactional-messaging-postgres = { workspace = true, optional = true }
 
 [features]
 default = []
-integration = []
 transactional-messaging = ["dep:rss-transactional-messaging", "dep:rss-transactional-messaging-postgres"]
 
 [dev-dependencies]

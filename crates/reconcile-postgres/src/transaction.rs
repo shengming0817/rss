@@ -31,8 +31,6 @@ pub struct PgStore {
     database_oid: sqlx::postgres::types::Oid,
     installation: String,
     operations: Arc<Mutex<TaskTracker>>,
-    #[cfg(feature = "integration")]
-    pub(crate) fault: Arc<std::sync::atomic::AtomicU8>,
 }
 impl PgStore {
     /// Adopt a runtime pool after checking schema structure and tenant RLS.
@@ -44,9 +42,6 @@ impl PgStore {
             database_oid,
             installation,
             operations: Arc::new(Mutex::new(TaskTracker::new())),
-
-            #[cfg(feature = "integration")]
-            fault: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
     }
     /// Hand off an already acquired permit. The host owns scheduling policy.
@@ -117,12 +112,6 @@ impl PgStore {
             + Send,
     {
         self.operation().local_tx(scope, control, operation).await
-    }
-    /// Inject one settlement fault into the next transaction on this handle and its clones.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_fault(&self, fault: PgFault) {
-        self.fault
-            .store(fault as u8, std::sync::atomic::Ordering::SeqCst);
     }
 }
 impl<P: Send + 'static> PgOperation<'_, P> {
@@ -208,11 +197,6 @@ impl<P: Send + 'static> PgOperation<'_, P> {
             .as_mut()
             .ok_or(Error::new(ErrorKind::Invariant))?;
         let mut tx = connection.begin().await.map_err(map_sql)?;
-        #[cfg(feature = "integration")]
-        let fault = self
-            .store
-            .fault
-            .swap(0, std::sync::atomic::Ordering::SeqCst);
         let result = async {
             setup(
                 &mut tx,
@@ -235,17 +219,9 @@ impl<P: Send + 'static> PgOperation<'_, P> {
         .await;
         match result {
             Ok(value) => {
-                #[cfg(feature = "integration")]
-                if fault == PgFault::CommitPending as u8 {
-                    std::future::pending::<()>().await;
-                }
                 tx.commit()
                     .await
                     .map_err(|e| Error::provider(ErrorKind::CommitUnknown, e))?;
-                #[cfg(feature = "integration")]
-                if fault == PgFault::CommitUnknownAfterAck as u8 {
-                    return Err(Error::new(ErrorKind::CommitUnknown));
-                }
                 lease.recycle();
                 Ok(value)
             }
@@ -253,10 +229,6 @@ impl<P: Send + 'static> PgOperation<'_, P> {
                 tx.rollback()
                     .await
                     .map_err(|e| Error::provider(ErrorKind::RollbackFailed, e))?;
-                #[cfg(feature = "integration")]
-                if fault == PgFault::RollbackFailedAfterAck as u8 {
-                    return Err(Error::new(ErrorKind::RollbackFailed));
-                }
                 if error.kind() != ErrorKind::StorageContract {
                     lease.recycle();
                 }
@@ -266,18 +238,6 @@ impl<P: Send + 'static> PgOperation<'_, P> {
     }
 }
 
-/// Integration-only settlement faults; never enabled by default.
-#[cfg(feature = "integration")]
-#[derive(Debug, Clone, Copy)]
-#[repr(u8)]
-pub enum PgFault {
-    /// Commit completes but its acknowledgment is hidden from the caller.
-    CommitUnknownAfterAck = 1,
-    /// Commit remains pending until interrupted, exercising connection quarantine.
-    CommitPending = 2,
-    /// Rollback completes but its acknowledgment is hidden.
-    RollbackFailedAfterAck = 3,
-}
 // ref: sqlx-core 0.9.0 pool/connection.rs. return_to_pool eagerly takes
 // the live connection; dropping its future releases that exact pool slot.
 struct Lease<P> {

@@ -124,8 +124,6 @@ async fn read_replays(
         }
         let request = batch.unique[slot];
         let bytes: &[u8] = row.try_get("canonical")?;
-        #[cfg(feature = "integration")]
-        tracing::trace!(target: "batch_cost::audit_body", bytes = bytes.len() as u64);
         let longer: bool = row.try_get("oversized")?;
         oversized |= longer;
         let same = !longer && bytes == request.canonical_bytes();

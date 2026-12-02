@@ -3,7 +3,7 @@
 PostgreSQL 16+ Audit persistence. The host supplies a pool, monotonic timer,
 absolute total and operation deadlines, cancellation and explicit `Integrity::Plain` or `Integrity::Ledger(auth)`.
 No migration execution, pool shutdown, global reads, memory provider or automatic downgrade.
-The `ledger` and `messaging` features are independently additive; `integration` is test-only.
+The `ledger` and `messaging` features are independently additive.
 
 ## Ownership and retry
 

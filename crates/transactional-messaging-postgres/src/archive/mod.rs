@@ -41,11 +41,6 @@ impl PgArchiveRepository {
     pub async fn close(&self) {
         self.runtime.close().await;
     }
-    /// Inject one transaction fault for real-provider recovery verification.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_transaction_fault(&self, fault: crate::PgTransactionFault) {
-        self.runtime.inject_next_transaction_fault(fault);
-    }
 }
 fn error(e: PgError) -> Error {
     match e {

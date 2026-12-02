@@ -43,8 +43,6 @@ pub struct PgAudit {
     pub(crate) pool: PgPool,
     budget: Option<crate::WriteBudget>,
     pub(crate) integrity: Integrity,
-    #[cfg(feature = "integration")]
-    fault: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 impl PgAudit {
     /// Validate the selected storage schema, restoring session settings before returning.
@@ -75,8 +73,6 @@ impl PgAudit {
             budget,
             pool,
             integrity,
-            #[cfg(feature = "integration")]
-            fault: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
     }
     pub(crate) fn budget(&self) -> Result<&crate::WriteBudget, Error> {
@@ -319,8 +315,6 @@ impl PgAudit {
                 .and_then(|result| result.map_err(TransactionError::Operation)),
             Err(e) => Err(TransactionError::Audit(e)),
         };
-        #[cfg(feature = "integration")]
-        let fault = self.fault.swap(0, std::sync::atomic::Ordering::SeqCst);
         let mut pending = Some(tx);
         let operation = match body {
             Ok(value) => {
@@ -331,15 +325,7 @@ impl PgAudit {
                         let millis = control.total_remaining().as_millis().clamp(1, i32::MAX as u128).to_string();
                         sqlx::query("SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$1,true)")
                             .bind(millis).execute(&mut **pending.as_mut().expect("transaction pending")).await?;
-                        #[cfg(feature = "integration")]
-                        if fault == PgFault::BeforeCommitPending as u8 {
-                            std::future::pending::<()>().await;
-                        }
                         pending.take().expect("transaction pending").commit().await?;
-                        #[cfg(feature = "integration")]
-                        if fault == PgFault::CommitUnknownAfterAck as u8 {
-                            return Err(Error::Deadline(Stage::Commit));
-                        }
                         Ok(())
                     })
                     .await;
@@ -361,10 +347,6 @@ impl PgAudit {
             .run(Stage::Rollback, async {
                 drain(&mut tx).await?;
                 tx.rollback().await?;
-                #[cfg(feature = "integration")]
-                if fault == PgFault::RollbackFailedAfterAck as u8 {
-                    return Err(Error::Deadline(Stage::Rollback));
-                }
                 Ok(())
             })
             .await;
@@ -378,12 +360,6 @@ impl PgAudit {
                 settlement,
             }),
         }
-    }
-    /// Inject one fixture-owned settlement fault. Not present in production feature sets.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_fault(&self, fault: PgFault) {
-        self.fault
-            .store(fault as u8, std::sync::atomic::Ordering::SeqCst);
     }
 }
 enum Access {
@@ -423,18 +399,6 @@ impl Drop for Lease {
             self.connection.close_on_drop();
         }
     }
-}
-/// Test-only faults after real protocol acknowledgements or before sending COMMIT.
-#[cfg(feature = "integration")]
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub enum PgFault {
-    /// Durable commit succeeded, but suppress its acknowledgement.
-    CommitUnknownAfterAck = 1,
-    /// Pause before sending COMMIT until interrupted by the host control.
-    BeforeCommitPending = 2,
-    /// Rollback succeeded, but suppress its acknowledgement.
-    RollbackFailedAfterAck = 3,
 }
 
 fn audit_only<R>(

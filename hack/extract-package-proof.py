@@ -164,18 +164,21 @@ def main():
             cargo(["run", "--locked", "--quiet"], directory)
             absent_apis(directory, name, features)
             print(f"PASS {name}: graph + cargo run + absent APIs", flush=True)
-    if providers or writers:
-        env = dict(cargo_environment(os.environ), RSS_TEST_RUN_ID=f"extract-{run.name}")
-        if providers:
-            env["RSS_EXAMPLE_CONSUMERS"] = json.dumps(providers)
-        if writers:
-            env["RSS_OUTBOX_WRITER_CONSUMERS"] = json.dumps(writers)
-        command = ["cargo", "test", "--locked", "-p", "postgres-integration", "--test", "suite", "postgres_transactional_messaging_suite", "--", "--exact", "--nocapture"]
-        command = ["cargo", "run", "--locked", "-p", "testkit", "--features", "containers", "--bin", "rss-test-launcher", "--", "--", *command]
-        with (run / "provider-integration.log").open("w") as log:
+    for test_name, variable, binaries in [
+        ("provider_consumer", "RSS_EXAMPLE_CONSUMERS", providers),
+        ("writer_consumer", "RSS_OUTBOX_WRITER_CONSUMERS", writers),
+    ]:
+        if not binaries:
+            continue
+        env = dict(cargo_environment(os.environ), RSS_TEST_RUN_ID=f"extract-{test_name}-{run.name}")
+        env[variable] = json.dumps(binaries)
+        command = ["cargo", "run", "--locked", "-p", "testkit", "--features", "containers", "--bin", "rss-test-launcher", "--", "--",
+                   "cargo", "test", "--locked", "-p", "postgres-integration", "--test", "consumers", test_name, "--", "--exact", "--nocapture"]
+        output = run / f"{test_name}.log"
+        with output.open("w") as log:
             run_command(command, ROOT, env, log, timeout=900).check_returncode()
-        validate_execution((run / "provider-integration.log").read_text(), "postgres_transactional_messaging_suite", providers + writers)
-        print(f"PASS {len(providers)} provider and {len(writers)} writer consumers: real provider behavior", flush=True)
+        validate_execution(output.read_text(), test_name, binaries)
+        print(f"PASS {len(binaries)} independent binaries: {test_name}", flush=True)
     for name in selected:
         shutil.rmtree(run / name / "target")
     print(f"PASS {'source' if args.source else args.revision}: {len(selected)} independent scenarios", flush=True)

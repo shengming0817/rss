@@ -19,42 +19,7 @@ pub enum ProjectionProgress {
     Published,
     Expired,
 }
-/// One-shot interruptions at real provider boundaries; production has no injection surface.
-#[cfg(feature = "integration")]
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub enum Fault {
-    AfterPrepare = 1,
-    AfterInsert = 2,
-    AfterPublish = 3,
-}
-impl<C: Clock> ChStore<C> {
-    #[cfg(feature = "integration")]
-    pub fn inject_next_fault(&self, fault: Fault) {
-        self.fault
-            .store(fault as u8, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl<C: Clock> Operation<'_, C> {
-    pub(crate) fn fault(&self, stage: u8) -> bool {
-        #[cfg(feature = "integration")]
-        {
-            self.fault
-                .compare_exchange(
-                    stage,
-                    0,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                )
-                .is_ok()
-        }
-        #[cfg(not(feature = "integration"))]
-        {
-            let _ = stage;
-            false
-        } // reason: fault injection is absent in production.
-    }
-}
+
 enum Admission {
     Published(Receipt),
     Verified,
@@ -132,13 +97,8 @@ impl<C: Clock> Operation<'_, C> {
     async fn prepare(&self, b: &Batch, deadline: Deadline) -> Result<Outcome<Admission>, Error> {
         let scope = b.stream().scope();
         let mut tx = self.begin(scope, true, deadline).await?;
-        #[cfg(feature = "integration")]
-        let locked = self.clock.now();
         let result = self.prepare_in(tx.connection(), b).await;
-        let settled = tx.finish(result, true).await;
-        #[cfg(feature = "integration")]
-        crate::measurement::record(|m| m.locked += self.clock.now() - locked);
-        settled
+        tx.finish(result, true).await
     }
     async fn prepare_in(&self, c: &mut PgConnection, b: &Batch) -> Result<Admission, Error> {
         let q = identity(b)?;
@@ -195,12 +155,6 @@ impl<C: Clock> Operation<'_, C> {
             return Err(Error::HistoryExpired);
         }
         let has_fences = control::has_fences(count, max)?;
-        #[cfg(feature = "integration")]
-        crate::measurement::record(|m| {
-            // tenant and namespace are already bound for the stream-state read.
-            m.fence_input_bytes += 8;
-            m.fence_bytes += 8;
-        });
         let received = now(c).await?;
         let rows = admission::admit(
             c,
@@ -253,7 +207,7 @@ impl<C: Clock> Operation<'_, C> {
             .bind(p.rows.len() as u64 + 1)
             .fetch_all::<ProjectionProof>()
             .await
-            .map_err(|e| projection::provider_error("projection-verification", e))?;
+            .map_err(|_| Error::Unavailable)?;
         let mut expected = p
             .rows
             .iter()
@@ -291,9 +245,6 @@ impl<C: Clock> Operation<'_, C> {
             }
             Outcome::Unknown => return Ok(Outcome::Unknown),
         };
-        if self.fault(1) {
-            return Ok(Outcome::Unknown);
-        }
         let projected: Result<Outcome<Receipt>, Error> = async {
             p.validate(b)?;
             let a = match self.raw_attempt(b.stream().scope(), &p, deadline).await? {
@@ -301,26 +252,14 @@ impl<C: Clock> Operation<'_, C> {
                 Outcome::Unknown => return Ok(Outcome::Unknown),
             };
             self.insert(&a, &p.rows, deadline).await?;
-            if self.fault(2) {
-                return Ok(Outcome::Unknown);
-            }
             self.verify_projection(b, &p, deadline).await?;
             let outcome = self.confirm(b.stream().scope(), p, &a, deadline).await?;
-            if self.fault(3) {
-                return Ok(Outcome::Unknown);
-            }
             Ok(outcome)
         }
         .await;
         match projected {
             Ok(v) => Ok(v),
-            Err(error) => {
-                #[cfg(feature = "integration")]
-                eprintln!("projection stage failed: {error}");
-                #[cfg(not(feature = "integration"))]
-                let _ = error;
-                Ok(Outcome::Unknown)
-            }
+            Err(_) => Ok(Outcome::Unknown),
         }
     }
 }

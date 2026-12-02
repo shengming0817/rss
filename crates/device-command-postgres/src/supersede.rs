@@ -48,8 +48,6 @@ async fn save_page(
     for row in rows {
         let now = match clock {
             CommandClock::Postgres => row.try_get("command_time")?,
-            #[cfg(feature = "integration")]
-            CommandClock::Controlled(frozen) => frozen.now(),
         };
         let mut command = decode(row)?;
         let previous = command.version();

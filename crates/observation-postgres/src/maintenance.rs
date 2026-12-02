@@ -20,11 +20,6 @@ impl<C: Clock> PgMaintenance<C> {
     pub async fn close(&self, deadline: Deadline) -> Result<(), Error> {
         self.0.close(deadline).await
     }
-    #[cfg(feature = "integration")]
-    /// Apply a one-shot fixture fault to the next operation.
-    pub fn inject_next_fault(&self, fault: crate::Fault) {
-        self.0.inject_next_fault(fault);
-    }
 }
 impl<C: Clock> ObservationMaintenance for PgMaintenance<C> {
     async fn reclaim(
@@ -37,7 +32,7 @@ impl<C: Clock> ObservationMaintenance for PgMaintenance<C> {
         let cutoff = grant.cutoff();
         let through = grant.release_through();
         self.0.transact(
-            grant.scope().tenant(), deadline, self.0.take_fault(), move |connection, progress| Box::pin(async move {
+            grant.scope().tenant(), deadline, move |connection, progress| Box::pin(async move {
                 progress.set(Stage::Effects);
                 let row = sqlx::query("SELECT last_examined::text, scanned, reclaimed, released_bytes FROM rss_observation.reclaim($1,$2,$3,$4::numeric,$5)")
                     .bind(scope)

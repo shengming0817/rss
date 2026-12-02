@@ -90,25 +90,9 @@ remote effect. Interrupted transactions quarantine their connection; recover und
 claim and locked snapshot. Pending effects use their original idempotency key. Acknowledged
 state, original definition and authenticated receipts remain authoritative.
 
-The real TLS PostgreSQL/Redis tests cover lease takeover, process crashes, acknowledgement loss,
-compensation pause/resume, tenant isolation, capacity boundaries, schema drift and recovery of
-pending, paused, terminal and long-history instances on a fresh installation. Explicit ignored measurement profiles
-record 100/1,000/10,000 events and 50/95/100 percent byte occupancy; ordinary CI has no invented
-performance SLO. Measurement commands and results are recorded with the #2425 delivery artifact.
-
 Independent consumption runs through `python3 hack/saga-package-proof.py --source`; fixed candidate
 archives use `--artifacts DIR --revision SHA`. Core-only, PostgreSQL and runtime selections resolve
 independently. These prove library consumption, not product production acceptance or publication.
 
 ref: restatedev/restate crates/worker-api/src/invoker/invocation_reader.rs@7fcc614c75fac74d051b68b118e87421e90467cc
 ref: launchbadge/sqlx sqlx-postgres/src/connection/stream.rs@v0.9.0
-
-The registration profile compares this checkout with the fixed pre-registry revision in one
-disposable PostgreSQL TLS fixture. Put `python3` and PostgreSQL's `psql` and `pgbench` on PATH and run:
-
-```sh
-RSS_TEST_RUN_ID=saga-registration-profile cargo run --locked -p testkit --features containers --bin rss-test-launcher -- -- cargo test --locked -p saga-postgres-integration --test suite registration_measurements -- --exact --ignored --nocapture
-```
-
-It prints nested database plans and buffer counts for a sample registration, a two-transaction
-lock witness, and per-registration client latency under the same eight-client workload.
