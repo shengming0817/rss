@@ -1,5 +1,5 @@
 use crate::{
-    lock::wait_for_lock,
+    lock::waiting_backend,
     providers::{ids, seed},
     support::*,
     upstream::{ScriptedOidc, service},
@@ -78,7 +78,7 @@ async fn edit_during_scan(f: &Fixture) -> Result<()> {
     let scope = binding(f.key.tenant);
     let task =
         tokio::spawn(async move { worker.reconcile_assurance_profiles(scope, deadline()).await });
-    wait_for_lock(f, pid, 1).await?;
+    waiting_backend(f, pid).await?;
     sqlx::query("UPDATE identity_authority.providers SET config_version=3,revocation_epoch=3,assurance_profile=$2 WHERE provider_id=$1").bind(candidates[0]).bind([1u8;32].as_slice()).execute(&mut *editor).await?;
     sqlx::query("INSERT INTO identity_authority.providers SELECT tenant_id,$2,1,1,true,settings,$3,1 FROM identity_authority.providers WHERE provider_id=$1").bind(candidates[0]).bind(Uuid::from_u128(1)).bind([0u8;32].as_slice()).execute(&mut *editor).await?;
     editor.commit().await?;
@@ -90,10 +90,13 @@ async fn edit_during_scan(f: &Fixture) -> Result<()> {
             && events(f).await? == before + 1
     );
     s.reconcile_assurance_profiles(scope, deadline()).await?;
-    s.reconcile_assurance_profiles(scope, deadline()).await?;
+
     ensure!(
         coordinates(f).await? == vec![synced.clone(), edited, synced]
             && events(f).await? == before + 2
     );
+    let after = coordinates(f).await?;
+    s.reconcile_assurance_profiles(scope, deadline()).await?;
+    ensure!(coordinates(f).await? == after && events(f).await? == before + 2);
     Ok(())
 }

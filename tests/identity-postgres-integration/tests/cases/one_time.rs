@@ -6,19 +6,31 @@ use rss_identity_postgres::{FederatedOutcome, LoginRequest};
 use sqlx::Connection;
 #[tokio::test]
 async fn one_callback_wins_and_host_rollback_preserves_the_bound_grant() -> Result<()> {
-    run(Integrity::Plain, Some(ScriptedOidc::new(true)), exercise).await
+    let gate = std::sync::Arc::new(ExchangeGate::default());
+    run(
+        Integrity::Plain,
+        Some(ScriptedOidc::with_gate(true, Some(gate.clone()))),
+        async |f| exercise(f, &gate).await,
+    )
+    .await
 }
 
-async fn exercise(f: &Fixture) -> Result<()> {
+async fn exercise(f: &Fixture, gate: &ExchangeGate) -> Result<()> {
     let s = service(f);
     let p = enabled(f, &s).await?;
     let state_token = begin(f, &s, &p).await?;
-    let (a, b) = tokio::join!(
-        finish(&s, state_token.clone(), "alice"),
-        finish(&s, state_token, "alice")
-    );
-    ensure!(a.is_ok() != b.is_ok());
-    let session = issued(a.or(b)?);
+    let duplicate = state_token.clone();
+    let (first, ()) = tokio::join!(finish(&s, state_token, "alice"), async {
+        gate.entered.notified().await;
+        let second = finish(&s, duplicate, "alice").await;
+        gate.release.notify_one();
+        assert!(matches!(
+            second,
+            Err(rss_identity_postgres::AuthorityError::Rejected)
+        ));
+        assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    });
+    let session = issued(first?);
     let scope = binding(f.key.tenant);
     let proof = f
         .store

@@ -9,7 +9,7 @@ test_inputs = ["tests/cases/roles.rs", "tests/support/service_login.rs"]
 id = "identity.sessions"
 owner_package = "rss-identity-postgres"
 namespace = "sessions"
-test_inputs = ["tests/cases/sessions.rs", "tests/support/lock.rs"]
+test_inputs = ["tests/cases/sessions.rs", "tests/cases/borrowed.rs", "tests/support/lock.rs", "tests/support/service_login.rs"]
 
 [[risk_group]]
 id = "identity.trust"

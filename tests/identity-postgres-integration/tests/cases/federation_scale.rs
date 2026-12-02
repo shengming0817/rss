@@ -71,15 +71,16 @@ impl<S: Subscriber> Layer<S> for Observer {
 
 #[tokio::test]
 async fn candidate_pages_and_write_transactions_follow_fixed_work() -> Result<()> {
+    let oidc = ScriptedOidc::new(true);
     run(
         rss_audit_postgres::Integrity::Plain,
-        Some(ScriptedOidc::new(true)),
-        exercise,
+        Some(oidc.clone()),
+        async |f| exercise(f, &oidc).await,
     )
     .await
 }
 
-async fn exercise(f: &Fixture) -> Result<()> {
+async fn exercise(f: &Fixture, oidc: &ScriptedOidc) -> Result<()> {
     let s = service(f);
     // Contiguous populations exercise both boundaries; split changes must pay one write per page.
     for (n, changed) in [
@@ -99,9 +100,14 @@ async fn exercise(f: &Fixture) -> Result<()> {
         let stale: Vec<_> = changed.iter().map(|i| rows[*i]).collect();
         sqlx::query("UPDATE identity_authority.providers SET assurance_profile=$1 WHERE provider_id=ANY($2)").bind([0u8;32].as_slice()).bind(&stale).execute(&f.owner).await?;
         let sql = Arc::new(Sql::default());
+        let before = oidc.fingerprints.load(Ordering::Relaxed);
         s.reconcile_assurance_profiles(binding(f.key.tenant), deadline())
             .with_subscriber(tracing_subscriber::registry().with(Observer(sql.clone())))
             .await?;
+        ensure!(
+            oidc.fingerprints.load(Ordering::Relaxed) - before == rows.len() + stale.len(),
+            "fingerprints N={n} changed={changed:?}"
+        );
         let pages = rows.len().div_ceil(64);
         let writes: usize = rows
             .chunks(64)

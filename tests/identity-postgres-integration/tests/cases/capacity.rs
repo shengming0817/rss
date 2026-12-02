@@ -18,7 +18,7 @@ async fn exercise(f: &Fixture) -> Result<()> {
         f.kdf.clone(),
         f.config.clone().with_authentication_policy(policy),
         binding(f.key.tenant),
-        f.policy.clone(),
+        Manager::for_account(f.key),
         deadline(),
     )
     .await?;

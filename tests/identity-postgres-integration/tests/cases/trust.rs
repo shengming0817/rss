@@ -40,7 +40,7 @@ async fn exercise(f: &Fixture) -> Result<()> {
         f.kdf.clone(),
         f.config.clone().with_oidc(ScriptedOidc::new(false)),
         scope,
-        f.policy.clone(),
+        Manager::for_account(f.key),
         deadline(),
     )
     .await?;
@@ -51,11 +51,11 @@ async fn exercise(f: &Fixture) -> Result<()> {
         page.sessions.iter().any(|row| row.id == local)
             && page.sessions.iter().all(|row| row.id != id)
     );
-    ensure!(
+    ensure!(matches!(
         withdrawn
             .inspect_session(scope, secret(&oidc), deadline())
-            .await
-            .is_err()
-    );
+            .await,
+        Err(rss_identity_postgres::AuthorityError::Rejected)
+    ));
     Ok(())
 }

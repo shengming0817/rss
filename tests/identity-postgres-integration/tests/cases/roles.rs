@@ -14,18 +14,30 @@ async fn dedicated_reader_and_combined_login_observe_tenant_grants() -> Result<(
 }
 
 async fn exercise(f: &Fixture) -> Result<()> {
-    let mut owner = f.owner.acquire().await?;
-    sqlx::raw_sql("CREATE ROLE personnel LOGIN PASSWORD 'fixture-only'; CREATE ROLE combined LOGIN PASSWORD 'fixture-only'").execute(&mut *owner).await?;
-    grant_personnel_fact_read(&mut owner, "personnel").await?;
-    grant_personnel_fact_read(&mut owner, "combined").await?;
-    grant_profile(&mut owner, "combined", AuthorityProfile::Runtime).await?;
-    drop(owner);
+    seed_second_tenant(f).await?;
+    configure_logins(f).await?;
     for role in ["personnel", "combined"] {
         personnel_reads(f, role).await?;
     }
     read_only_grant(f).await?;
     combined_runtime(f).await?;
-    tenant_visibility(f).await
+    tenant_visibility(f).await?;
+    access_admission(f).await
+}
+async fn configure_logins(f: &Fixture) -> Result<()> {
+    let mut owner = f.owner.acquire().await?;
+    sqlx::raw_sql("CREATE ROLE personnel LOGIN PASSWORD 'fixture-only'; CREATE ROLE combined LOGIN PASSWORD 'fixture-only'; CREATE ROLE access_login LOGIN PASSWORD 'fixture-only'").execute(&mut *owner).await?;
+    grant_platform_subject_admission(&mut owner, "access_login").await?;
+    grant_personnel_fact_read(&mut owner, "personnel").await?;
+    grant_personnel_fact_read(&mut owner, "combined").await?;
+    grant_profile(&mut owner, "combined", AuthorityProfile::Runtime).await?;
+    ensure!(matches!(
+        verify_storage_on(&mut owner, f.store.instance()).await,
+        Err(AuthorityError::StorageIncompatible(
+            StorageMismatch::UnsafeRole
+        ))
+    ));
+    Ok(())
 }
 
 async fn personnel_reads(f: &Fixture, role: &str) -> Result<()> {
@@ -80,7 +92,7 @@ async fn combined_runtime(f: &Fixture) -> Result<()> {
         f.kdf.clone(),
         f.config.clone(),
         binding(f.key.tenant),
-        f.policy.clone(),
+        Manager::for_account(f.key),
         deadline(),
     )
     .await?;
@@ -107,17 +119,90 @@ async fn combined_runtime(f: &Fixture) -> Result<()> {
 
 async fn tenant_visibility(f: &Fixture) -> Result<()> {
     let mut c = service_login::connect(f, "combined").await?;
-    for (tenant, n) in [(A, 1_i64), (B, 0)] {
+    for tenant in [A, B] {
         let mut tx = c.begin().await?;
         service_login::fence(&mut tx, TenantId::parse(tenant)?).await?;
-        let rows: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM identity_authority.accounts WHERE tenant_id=$1::uuid",
+        let visible: Vec<String> = sqlx::query_scalar(
+            "SELECT tenant_id::text FROM identity_authority.accounts ORDER BY tenant_id",
         )
-        .bind(A)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        ensure!(rows == n, "RLS scope {tenant} saw {rows} accounts");
+        ensure!(visible == [tenant], "RLS scope {tenant} saw {visible:?}");
         tx.commit().await?;
     }
+    Ok(())
+}
+
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "positive and withdrawn subject admission on the same Access login"
+)]
+async fn access_admission(f: &Fixture) -> Result<()> {
+    use rss_identity_postgres::platform::{
+        PlatformBinding, PlatformSubjectAdmissionError, admit_platform_subject_on,
+    };
+    let key = f
+        .store
+        .create_local_account(
+            f.actor().await?,
+            login("native-subject"),
+            password(),
+            deadline(),
+        )
+        .await?
+        .key();
+    let subject = PlatformBinding {
+        instance: f.store.instance(),
+        account: key,
+        binding_id: uuid::Uuid::new_v4(),
+        binding_epoch: 1,
+        source_id: uuid::Uuid::new_v4(),
+        source_version: 1,
+        external_identity: None,
+    };
+    let mut c = service_login::connect(f, "access_login").await?;
+    let mut tx = c.begin().await?;
+    service_login::fence(&mut tx, key.tenant).await?;
+    verify_storage_on(&mut tx, subject.instance).await?;
+    let version = admit_platform_subject_on(&mut tx, subject.instance, &subject, None).await?;
+    tx.commit().await?;
+    f.store
+        .set_account_enabled(f.actor().await?, key, false, deadline())
+        .await?;
+    let mut tx = c.begin().await?;
+    service_login::fence(&mut tx, key.tenant).await?;
+    ensure!(matches!(
+        admit_platform_subject_on(&mut tx, subject.instance, &subject, Some(version)).await,
+        Err(PlatformSubjectAdmissionError::Rejected)
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn seed_second_tenant(f: &Fixture) -> Result<()> {
+    let tenant = TenantId::parse(B)?;
+    let second = rss_identity_core::account::AccountKey {
+        tenant,
+        principal: rss_identity_core::PrincipalId::generate(),
+    };
+    let rt = f.runtime_as("identity_maintenance").await?;
+    let maintenance = Authority::connect_maintenance(
+        rt.clone(),
+        f.kdf.clone(),
+        f.config.clone(),
+        binding(tenant),
+        deadline(),
+    )
+    .await?;
+    maintenance
+        .initialize(
+            binding(tenant),
+            second,
+            login("tenant-b"),
+            password(),
+            deadline(),
+        )
+        .await?;
+    rt.close().await;
     Ok(())
 }

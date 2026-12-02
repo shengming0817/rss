@@ -55,6 +55,11 @@ pub fn secret(issued: &IssuedSession) -> SessionSecret {
 }
 
 pub struct Manager(AccountKey);
+impl Manager {
+    pub fn for_account(key: AccountKey) -> Arc<Self> {
+        Arc::new(Self(key))
+    }
+}
 impl ManagementPolicy for Manager {
     fn authorize<'a>(
         &'a self,
@@ -77,7 +82,6 @@ pub struct Fixture {
     pub runtime: Arc<PgRuntime>,
     pub store: Authority,
     pub kdf: Arc<PasswordKdf>,
-    pub policy: Arc<Manager>,
     actor_secret: SessionSecret,
     pg: testkit::PgTlsFixture,
     _network: testkit::BridgeNetwork,
@@ -129,8 +133,8 @@ impl Fixture {
             4usize.try_into()?,
             (128u64 * 1024 * 1024).try_into()?,
         )?);
-        let policy = Arc::new(Manager(key));
-        let maintenance_runtime = runtime_as(&pg, "identity_maintenance").await?;
+        let policy = Manager::for_account(key);
+        let maintenance_runtime = runtime_as(&pg, "identity_maintenance", TestClock).await?;
         let maintenance = Authority::connect_maintenance(
             maintenance_runtime.clone(),
             kdf.clone(),
@@ -149,13 +153,13 @@ impl Fixture {
             )
             .await?;
         maintenance_runtime.close().await;
-        let runtime = runtime_as(&pg, RUNTIME).await?;
+        let runtime = runtime_as(&pg, RUNTIME, TestClock).await?;
         let store = Authority::connect_runtime(
             runtime.clone(),
             kdf.clone(),
             config.clone(),
             binding(key.tenant),
-            policy.clone(),
+            policy,
             deadline(),
         )
         .await?;
@@ -174,7 +178,6 @@ impl Fixture {
             key,
             kdf,
             config,
-            policy,
             runtime,
             store,
             actor_secret: secret(&issued),
@@ -193,7 +196,14 @@ impl Fixture {
             .await?)
     }
     pub async fn runtime_as(&self, role: &str) -> Result<Arc<PgRuntime>> {
-        runtime_as(&self.pg, role).await
+        self.runtime_with_timer(role, TestClock).await
+    }
+    pub async fn runtime_with_timer(
+        &self,
+        role: &str,
+        timer: impl rss_request_context::ExecutionTimer + 'static,
+    ) -> Result<Arc<PgRuntime>> {
+        runtime_as(&self.pg, role, timer).await
     }
 }
 #[allow(
@@ -254,7 +264,11 @@ pub async fn grant_ledger(c: &mut sqlx::PgConnection, trusted_roles: &'static st
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT USAGE ON SCHEMA rss_ledger TO {trusted_roles}; GRANT SELECT ON ALL TABLES IN SCHEMA rss_ledger TO {trusted_roles}; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA rss_ledger TO {trusted_roles}"))).execute(c).await?;
     Ok(())
 }
-async fn runtime_as(pg: &testkit::PgTlsFixture, role: &str) -> Result<Arc<PgRuntime>> {
+async fn runtime_as(
+    pg: &testkit::PgTlsFixture,
+    role: &str,
+    timer: impl rss_request_context::ExecutionTimer + 'static,
+) -> Result<Arc<PgRuntime>> {
     let p = pg.params();
     Ok(Arc::new(
         PgRuntime::connect(
@@ -266,7 +280,7 @@ async fn runtime_as(pg: &testkit::PgTlsFixture, role: &str) -> Result<Arc<PgRunt
                 PgPassword::new("fixture-only"),
                 PgPrivateCa::from_pem(pg.ca_pem().as_bytes().to_vec())?,
             ),
-            TestClock,
+            timer,
             storage(),
         )
         .await?,
@@ -278,10 +292,17 @@ pub async fn run(
     oidc: Option<Arc<dyn UpstreamOidc>>,
     case: impl AsyncFnOnce(&Fixture) -> Result<()>,
 ) -> Result<()> {
-    let f = Box::pin(Fixture::start(integrity, oidc))
+    // Leave room for explicit teardown before the integration nextest watchdog (120s).
+    let end = tokio::time::Instant::from_std(rss_request_context::Clock::now(&TestClock))
+        + Duration::from_secs(100);
+    let f = tokio::time::timeout_at(end, Box::pin(Fixture::start(integrity, oidc)))
         .await
+        .context("Identity PG fixture preparation timed out")?
         .context("Identity PG fixture preparation")?;
-    let result = Box::pin(case(&f)).await.context("Identity PG behavior");
+    let result = tokio::time::timeout_at(end, Box::pin(case(&f)))
+        .await
+        .context("Identity PG behavior timed out")
+        .and_then(|r| r.context("Identity PG behavior"));
     let cleanup = tokio::time::timeout(Duration::from_secs(15), async {
         f.runtime.close().await;
         f.owner.close().await;

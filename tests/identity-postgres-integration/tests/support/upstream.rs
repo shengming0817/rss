@@ -14,17 +14,32 @@ pub const RETURN: &str = "https://identity.example.test/done";
 pub struct ScriptedOidc {
     revisions: ProviderRevisions,
     trusted: bool,
+    pub fingerprints: std::sync::atomic::AtomicUsize,
+    gate: Option<Arc<ExchangeGate>>,
+}
+#[derive(Default)]
+pub struct ExchangeGate {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub calls: std::sync::atomic::AtomicUsize,
 }
 impl ScriptedOidc {
     pub fn new(trusted: bool) -> Arc<Self> {
+        Self::with_gate(trusted, None)
+    }
+    pub fn with_gate(trusted: bool, gate: Option<Arc<ExchangeGate>>) -> Arc<Self> {
         Arc::new(Self {
             revisions: ProviderRevisions::new(16),
+            fingerprints: Default::default(),
+            gate,
             trusted,
         })
     }
 }
 impl UpstreamOidc for ScriptedOidc {
     fn assurance_profile(&self, _tenant: TenantId, _c: &ProviderSettings) -> AssuranceProfile {
+        self.fingerprints
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         AssuranceProfile {
             fingerprint: [u8::from(self.trusted); 32],
             supports_step_up: self.trusted,
@@ -68,6 +83,12 @@ impl UpstreamOidc for ScriptedOidc {
         _deadline: rss_request_context::Deadline,
     ) -> UpstreamFuture<'a, UpstreamClaims> {
         Box::pin(async move {
+            if let Some(gate) = &self.gate
+                && gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             let c = provider.settings();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
