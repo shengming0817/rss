@@ -165,8 +165,12 @@ class TimeseriesScenarios(unittest.TestCase):
                     self.assertEqual(graph.call_args.kwargs["required_features"]["serde_json"], {"default", "std", "float_roundtrip", "raw_value"})
                     native = scenario.startswith("timescale-")
                     self.assertEqual(graph.call_args.kwargs["required_features"]["rss-timeseries-postgres"], {"default", "timescaledb"} if native else {"default"})
-                    target = {"pg": "example_consumer", "timescale-shared": "timescale_shared_consumer", "timescale-native": "timescale_native_consumer"}[scenario]
-                    self.assertEqual(provider.call_args.args[1:4], ("timeseries-postgres-integration", "suite", f"examples::{target}"))
+                    entry = {
+                        "pg": ("timeseries-postgres-integration", "suite", "examples::example_consumer"),
+                        "timescale-shared": ("timeseries-timescaledb-integration", "timescale_consumer", "shared::example"),
+                        "timescale-native": ("timeseries-timescaledb-integration", "timescale_consumer", "native::example"),
+                    }[scenario]
+                    self.assertEqual(provider.call_args.args[1:4], entry)
                     self.assertEqual(set(provider.call_args.args[4].values()), {"timeseries-timescale-install", "timeseries-timescale"} if native else {"timeseries-install", "timeseries-pg"})
 
 

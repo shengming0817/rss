@@ -16,6 +16,7 @@ members = [
   "crates/timeseries-postgres",
   "crates/timeseries-clickhouse",
   "tests/timeseries-postgres-integration",
+  "tests/timeseries-timescaledb-integration",
   "tests/timeseries-clickhouse-integration",
   "tests/webhook-integration",
   "crates/transactional-messaging-webhook",
