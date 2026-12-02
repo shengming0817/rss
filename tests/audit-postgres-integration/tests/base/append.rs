@@ -1,5 +1,8 @@
-use crate::{pg::{self,TENANT},support::*};
-use rss_audit_postgres::{Error,Integrity,PgAudit};
+use crate::{
+    pg::{self, TENANT},
+    support::*,
+};
+use rss_audit_postgres::{Error, Integrity, PgAudit};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]

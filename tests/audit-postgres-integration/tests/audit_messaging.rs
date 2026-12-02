@@ -13,21 +13,26 @@ no_default_features = true
 features = ["ledger","messaging"]
 inputs = ["src/messaging.rs"]
 */
+#[path = "../../fixtures/pg_message_owner.rs"]
+pub mod message_owner;
 #[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
 pub mod support;
-#[path = "../../fixtures/pg_message_owner.rs"]
-pub mod message_owner;
 
-use message_owner::{deadline,execution};
+use message_owner::{deadline, execution};
 use rss_audit_core::PreparedAuditV1;
-use rss_audit_postgres::{Integrity,PgAudit};
-use rss_contract::{Timepoint,ContractId,ContractVersion,SchemaDigest};
+use rss_audit_postgres::{Integrity, PgAudit};
+use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
 use rss_request_context::TenantId;
-use rss_transactional_messaging::{inbox::{ConsumerGroup,IdempotencyDisposition,InboxStore},message::*,
-    policy::{LeaseRenewalPolicy,OperationDeadline},transaction::*,observability::TransactionalMessagingTransactionStatus as Status};
+use rss_transactional_messaging::{
+    inbox::{ConsumerGroup, IdempotencyDisposition, InboxStore},
+    message::*,
+    observability::TransactionalMessagingTransactionStatus as Status,
+    policy::{LeaseRenewalPolicy, OperationDeadline},
+    transaction::*,
+};
 use rss_transactional_messaging_postgres::*;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -104,7 +109,6 @@ fn message(id: &str, payload: Vec<u8>) -> anyhow::Result<MessageEnvelope<Vec<u8>
     ))
 }
 
-
 async fn claim_inbox(
     inbox: &PgInboxStore,
     binding: &VerifiedConsumerBinding,
@@ -116,13 +120,16 @@ async fn claim_inbox(
     Ok(inbox.claim(permit).await?)
 }
 
-
 #[tokio::test]
-async fn original_receipt_and_audit_share_commit_rollback_and_unknown_recovery() -> anyhow::Result<()> {
-    #[cfg(feature="ledger")]
-    let (schemas,integrity)=(&[support::AUDIT,support::LEDGER][..],support::integrity()?);
-    #[cfg(not(feature="ledger"))]
-    let (schemas,integrity)=(&[support::AUDIT][..],Integrity::Plain);
+async fn original_receipt_and_audit_share_commit_rollback_and_unknown_recovery()
+-> anyhow::Result<()> {
+    #[cfg(feature = "ledger")]
+    let (schemas, integrity) = (
+        &[support::AUDIT, support::LEDGER][..],
+        support::integrity()?,
+    );
+    #[cfg(not(feature = "ledger"))]
+    let (schemas, integrity) = (&[support::AUDIT][..], Integrity::Plain);
     pg::prove_with(schemas,message_owner::install,async |db| {
         let cancel=CancellationToken::new();
         let c=support::control(&cancel)?;

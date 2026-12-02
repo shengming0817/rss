@@ -1,25 +1,32 @@
 use crate::pg_clock::TestClock;
 use rss_audit_core::*;
 use rss_audit_postgres::{Committed, Control, Error, WriteBudget};
-use rss_contract::{ContractId,ContractVersion,SchemaDigest,Timepoint};
-use rss_request_context::{Deadline,TenantId};
+use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+use rss_request_context::{Deadline, TenantId};
 use rss_transactional_messaging::transaction::LocalTxAttempt;
-use tokio_util::sync::CancellationToken;
 use std::time::Duration;
-pub const AUDIT: (&str,&str) = ("rss_audit",rss_audit_postgres::MIGRATION_SQL);
-#[cfg(feature="ledger")]
-pub const LEDGER: (&str,&str) = ("rss_ledger",rss_ledger_postgres::MIGRATION_SQL);
-pub fn budget() -> Result<WriteBudget,Error> { WriteBudget::new(1024,8<<20,32<<20) }
-pub fn control(cancel: &CancellationToken) -> anyhow::Result<Control<'_,TestClock>> {
-    let cutoff=Deadline::from_timeout(&TestClock,Duration::from_secs(20))?;
-    Ok(Control::new(&TestClock,cutoff,cutoff,cancel))
+use tokio_util::sync::CancellationToken;
+pub const AUDIT: (&str, &str) = ("rss_audit", rss_audit_postgres::MIGRATION_SQL);
+#[cfg(feature = "ledger")]
+pub const LEDGER: (&str, &str) = ("rss_ledger", rss_ledger_postgres::MIGRATION_SQL);
+pub fn budget() -> Result<WriteBudget, Error> {
+    WriteBudget::new(1024, 8 << 20, 32 << 20)
 }
-#[cfg(feature="ledger")]
+pub fn control(cancel: &CancellationToken) -> anyhow::Result<Control<'_, TestClock>> {
+    let cutoff = Deadline::from_timeout(&TestClock, Duration::from_secs(20))?;
+    Ok(Control::new(&TestClock, cutoff, cutoff, cancel))
+}
+#[cfg(feature = "ledger")]
 pub fn integrity() -> anyhow::Result<rss_audit_postgres::Integrity> {
-    Ok(rss_audit_postgres::Integrity::Ledger(std::sync::Arc::new(rss_ledger::Authenticator::new(rss_ledger::KeyId::parse("test-key")?,vec![42;32])?)))
+    Ok(rss_audit_postgres::Integrity::Ledger(std::sync::Arc::new(
+        rss_ledger::Authenticator::new(rss_ledger::KeyId::parse("test-key")?, vec![42; 32])?,
+    )))
 }
-pub fn record(tenant:&str,id:&str,bytes:&[u8]) -> anyhow::Result<PreparedAuditV1> {
-    Ok(prepare(event(TenantId::parse(tenant)?,"message",id,bytes.to_vec())?,Timepoint::try_from(456_i64)?)?)
+pub fn record(tenant: &str, id: &str, bytes: &[u8]) -> anyhow::Result<PreparedAuditV1> {
+    Ok(prepare(
+        event(TenantId::parse(tenant)?, "message", id, bytes.to_vec())?,
+        Timepoint::try_from(456_i64)?,
+    )?)
 }
 fn event(
     tenant: TenantId,
@@ -59,7 +66,6 @@ fn event(
     ))
 }
 
-pub fn committed<T,E>(attempt: LocalTxAttempt<Committed<T>, E>) -> Result<T,E> {
-    attempt.fold(|v|Ok(v.into_value()),Err,Err,Err,Err,Err)
+pub fn committed<T, E>(attempt: LocalTxAttempt<Committed<T>, E>) -> Result<T, E> {
+    attempt.fold(|v| Ok(v.into_value()), Err, Err, Err, Err, Err)
 }
-

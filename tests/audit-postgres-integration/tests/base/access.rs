@@ -1,10 +1,16 @@
-use crate::{pg::{self,TENANT,OTHER},support::*};
-use rss_audit_postgres::{Cursor,Error,Integrity,PgAudit,PgAuditReader,ReadLimit,StorageFailure};
+use crate::{
+    pg::{self, OTHER, TENANT},
+    support::*,
+};
+use rss_audit_postgres::{
+    Cursor, Error, Integrity, PgAudit, PgAuditReader, ReadLimit, StorageFailure,
+};
 use rss_request_context::TenantId;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
-async fn role_grants_tenant_policy_and_reader_transaction_are_enforced_by_postgres() -> anyhow::Result<()> {
+async fn role_grants_tenant_policy_and_reader_transaction_are_enforced_by_postgres()
+-> anyhow::Result<()> {
     pg::prove(&[AUDIT],async |db| {
         let cancel=CancellationToken::new();
         let c=control(&cancel)?;

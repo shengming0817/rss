@@ -29,19 +29,18 @@ namespace = "settlement"
 no_default_features = true
 test_inputs = ["tests/base/settlement.rs"]
 */
+#[path = "base/access.rs"]
+mod access;
+#[path = "base/append.rs"]
+mod append;
+#[path = "../../fixtures/pg_barrier.rs"]
+pub mod barrier;
 #[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
-pub mod support;
-#[path = "../../fixtures/pg_barrier.rs"]
-pub mod barrier;
-#[path = "base/append.rs"]
-mod append;
-#[path = "base/window.rs"]
-mod window;
-#[path = "base/access.rs"]
-mod access;
 #[path = "base/settlement.rs"]
 mod settlement;
-
+pub mod support;
+#[path = "base/window.rs"]
+mod window;

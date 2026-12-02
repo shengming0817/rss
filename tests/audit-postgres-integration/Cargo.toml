@@ -24,6 +24,7 @@ rss-audit-postgres.workspace = true
 rss-contract.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true
+tracing.workspace = true
 rss-request-context.workspace = true
 rss-transactional-messaging.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
