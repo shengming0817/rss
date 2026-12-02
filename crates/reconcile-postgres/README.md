@@ -72,7 +72,7 @@ run_reconcile_measurement() {
 }
 ```
 
-首次重建前的基线缺少测量入口。对具备当前库接口、共享 PG fixture 和风险组选测器的基线（例如 `b6eacbb98`），在独立 checkout 中叠加同一测试包并提交。以下命令从干净的候选 checkout 运行，结果目录中的 build manifest 记录实际执行的提交和归档摘要。
+首次重建前的基线缺少测量入口。对具备当前库接口、共享 PG fixture 和风险组选测器的基线（例如 `b6eacbb98`），在独立 checkout 中叠加同一测试包和解析其声明的选测器并提交。以下命令从干净的候选 checkout 运行，结果目录中的 build manifest 记录实际执行的提交和归档摘要。
 
 ```sh
 CANDIDATE=$(/usr/bin/git rev-parse HEAD)
@@ -80,9 +80,9 @@ BASELINE=$(/usr/bin/git rev-parse b6eacbb98^{commit})
 PAIR=$(mktemp -d)
 REPO=$(/usr/bin/git rev-parse --show-toplevel)
 /usr/bin/git worktree add --detach "$PAIR/base" "$BASELINE"
-/usr/bin/git -C "$PAIR/base" restore --source="$CANDIDATE" -- tests/reconcile-postgres-integration
+/usr/bin/git -C "$PAIR/base" restore --source="$CANDIDATE" -- tests/reconcile-postgres-integration hack/ci-impact.py hack/ci_risk.py
 (cd "$PAIR/base" && cargo tree -p reconcile-postgres-integration >/dev/null)
-/usr/bin/git -C "$PAIR/base" add Cargo.lock tests/reconcile-postgres-integration
+/usr/bin/git -C "$PAIR/base" add Cargo.lock tests/reconcile-postgres-integration hack/ci-impact.py hack/ci_risk.py
 /usr/bin/git -C "$PAIR/base" commit -m "test: overlay the candidate Reconcile measurement harness"
 /usr/bin/git -C "$PAIR/base" log -1 --format='harness=%H production-base=%P'
 run_reconcile_measurement "$PAIR/base" "$PAIR/base-build" "$PAIR/base-results"
