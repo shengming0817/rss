@@ -138,6 +138,11 @@ CREATE TABLE identity_authority.sessions (
    CASE WHEN jsonb_typeof(auth_facts->'provider_config_version')='number'
      THEN (auth_facts->>'provider_config_version')::bigint END
  ) STORED,
+ CONSTRAINT department_observation_time CHECK (CASE WHEN auth_facts #>> '{department_snapshot,status}'='available' THEN
+   CASE WHEN jsonb_typeof(auth_facts #> '{department_snapshot,observed_at}')='number'
+     AND pg_input_is_valid(auth_facts #>> '{department_snapshot,observed_at}','bigint')
+   THEN (auth_facts #>> '{department_snapshot,observed_at}')::bigint>0 ELSE false END
+   ELSE true END),
  CONSTRAINT session_presentation CHECK(credential_kind='cookie' OR authentication_source='local_password'),
  CONSTRAINT authentication_kind CHECK (((authentication_source='local_password' AND local_authenticated_at>0 AND local_authenticated_at<=issued_at AND platform_authentication IS NULL AND external_identity_id IS NULL)
  OR (authentication_source='oidc' AND local_authenticated_at IS NULL AND platform_authentication IS NULL AND external_identity_id IS NOT NULL)

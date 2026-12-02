@@ -74,6 +74,7 @@ pub(super) async fn replay(
     tree: &DepartmentSnapshot,
 ) -> Result<()> {
     let aid = alice.view().id.as_uuid();
+    rejects_invalid_observation_time(f, aid).await?;
     let bid = bob.view().id.as_uuid();
     let subject = alice.identity().principal_id.as_uuid();
     let original: Vec<(Uuid, Value)> = sqlx::query_as(
@@ -97,6 +98,33 @@ pub(super) async fn replay(
             .bind(facts)
             .execute(&f.owner)
             .await?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "invalid observation must fail in the real database"
+)]
+async fn rejects_invalid_observation_time(f: &Fixture, session: Uuid) -> Result<()> {
+    for value in [
+        serde_json::json!("invalid"),
+        serde_json::json!(1.5),
+        serde_json::json!(0),
+        serde_json::Value::Null,
+    ] {
+        let mut tx = f.owner.begin().await?;
+        fence(&mut tx, binding(f.key.tenant)).await?;
+        sqlx::query("SET LOCAL ROLE identity_runtime")
+            .execute(&mut *tx)
+            .await?;
+        let error = sqlx::query("UPDATE identity_authority.sessions SET auth_facts=jsonb_set(auth_facts,'{department_snapshot,observed_at}',$2::jsonb) WHERE session_id=$1")
+            .bind(session).bind(value).execute(&mut *tx).await.expect_err("invalid observation time must not persist");
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("23514")
+        );
+        tx.rollback().await?;
     }
     Ok(())
 }

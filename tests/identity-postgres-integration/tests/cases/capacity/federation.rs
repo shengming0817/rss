@@ -84,6 +84,7 @@ pub(super) async fn lifecycle(f: &Fixture, s: &Federation, p: &ProviderView) -> 
     assert_eq!(amount(f).await?, before - 1);
     s.begin_login(request(f, p.id, "test")?, deadline()).await?;
     let template:serde_json::Value=sqlx::query_scalar("SELECT to_jsonb(t) FROM identity_authority.oidc_transactions t WHERE link_intent IS NULL AND NOT claimed LIMIT 1").fetch_one(&f.owner).await?;
+    reauthentication_expiry(f, s, p, &external).await?;
     for n in [0, 5000, 9999, 10000] {
         inventory(f, n, &template).await?;
         if n < 10000 {
@@ -99,6 +100,74 @@ pub(super) async fn lifecycle(f: &Fixture, s: &Federation, p: &ProviderView) -> 
     replace_at_capacity(f, s, p, &external).await?;
     expiry(f, s, p, &local, &template).await?;
     failed(f, s, p).await
+}
+
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered rollback assertions through the existing link fixture"
+)]
+async fn reauthentication_expiry(
+    f: &Fixture,
+    service: &Federation,
+    provider: &ProviderView,
+    session: &IssuedSession,
+) -> anyhow::Result<()> {
+    let state = link(f, service, provider.id, session, false).await?;
+    let (intent, end): (uuid::Uuid, i64) = sqlx::query_as("UPDATE identity_authority.oidc_transactions SET expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+3 WHERE state_hash=$1 RETURNING link_intent,expires_at")
+        .bind(rss_identity_core::federation::digest(&state).as_slice()).fetch_one(&f.owner).await?;
+    let before: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(i) FROM identity_authority.link_intents i WHERE intent_id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&f.owner)
+    .await?;
+    sqlx::raw_sql("CREATE FUNCTION public.hold_link_facts() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(3450); RETURN NEW; END $$; CREATE TRIGGER hold_link_facts BEFORE UPDATE OF source_facts ON identity_authority.link_intents FOR EACH ROW EXECUTE FUNCTION public.hold_link_facts()")
+        .execute(&f.owner).await?;
+    let mut gate = f.owner.begin().await?;
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(3450)")
+            .fetch_one(&mut *gate)
+            .await?;
+    let service = service.clone();
+    let credential = oidc::secret(session);
+    let pending = tokio::spawn(async move {
+        service
+            .complete(
+                state,
+                oidc::BROWSER.into(),
+                Zeroizing::new("external".into()),
+                ISSUER.into(),
+                Some(credential),
+                deadline(),
+            )
+            .await
+    });
+    wait_for_blocked_backend(f, blocker).await?;
+    sqlx::query("SELECT pg_sleep(greatest(0,$1::bigint-extract(epoch FROM clock_timestamp()))::double precision)").bind(end).execute(&f.owner).await?;
+    gate.commit().await?;
+    assert!(matches!(
+        pending.await?,
+        Err(AuthorityError::Federation(FederationError::Claims))
+    ));
+    let after: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(i) FROM identity_authority.link_intents i WHERE intent_id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&f.owner)
+    .await?;
+    assert_eq!(after, before);
+    let attempts: (i64, i64) = sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE purpose=2) FROM identity_authority.oidc_transactions WHERE link_intent=$1").bind(intent).fetch_one(&f.owner).await?;
+    assert_eq!(attempts, (1, 0));
+    sqlx::raw_sql("DROP TRIGGER hold_link_facts ON identity_authority.link_intents; DROP FUNCTION public.hold_link_facts()").execute(&f.owner).await?;
+    sqlx::query("DELETE FROM identity_authority.oidc_transactions WHERE link_intent=$1")
+        .bind(intent)
+        .execute(&f.owner)
+        .await?;
+    sqlx::query("DELETE FROM identity_authority.link_intents WHERE intent_id=$1")
+        .bind(intent)
+        .execute(&f.owner)
+        .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
