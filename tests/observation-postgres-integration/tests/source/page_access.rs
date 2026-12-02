@@ -1,7 +1,7 @@
 use super::*;
-const PAGE:&str=include_str!("../../../../crates/observation-postgres/src/projection/page.sql");
+const PAGE: &str = include_str!("../../../../crates/observation-postgres/src/projection/page.sql");
 #[tokio::test]
-async fn short_and_empty_pages_seek_over_expired_history()->anyhow::Result<()>{
+async fn short_and_empty_pages_seek_over_expired_history() -> anyhow::Result<()> {
     pg::prove(&[SCHEMA],async |db|{
         let store=store(db).await?;
         for (tenant,history) in [(pg::TENANT,1024_i32),(pg::OTHER,65536)] {

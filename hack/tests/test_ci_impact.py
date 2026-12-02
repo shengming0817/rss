@@ -829,6 +829,47 @@ pub use cases::shared::Original;
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
 
+    def test_observation_profiles_and_provider_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {key: group for key, group in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if group["owner_package"] == "rss-observation-postgres"}
+        root = "crates/observation-postgres/"
+        page = root + "src/projection/page.sql"
+        local = root + "src/projection/local.rs"
+        maintenance = root + "src/maintenance.rs"
+        schema = root + "migrations/0001_create_observation.sql"
+        receipt = "tests/observation-postgres-integration/tests/base/receipt.rs"
+        bridge = "crates/projection-postgres/src/lib.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (page, local, maintenance, schema, receipt, bridge)],
+                            facts, groups, set(), events, old=False)
+
+        def matched(path, binary=None, role=None):
+            return {groups[k]["id"].removeprefix("observation-postgres.") for k, rows in events.items()
+                    if (binary is None or groups[k]["binary"] == binary)
+                    and (role is None or groups[k]["role"] == role)
+                    and any(r["changed_input"] == path for r in rows)}
+
+        self.assertEqual(matched(receipt, "base"), {"receipt"})
+        self.assertEqual(matched(bridge, "source"), set())
+        self.assertEqual(matched(bridge, "base"), set())
+        self.assertTrue({"handoff", "consumer"} <= matched(bridge, "projection"))
+        self.assertTrue({"source-page", "page-access"} <= matched(page))
+        self.assertTrue({"handoff", "body-access"} <= matched(local))
+        self.assertFalse(matched(local, "base", "scale"))
+        self.assertTrue({"retirement", "source-floor", "retention-access"} <= matched(maintenance))
+        self.assertEqual(matched(schema, role="scale"), {"retention-access", "page-access", "body-access"})
+
+        profiles = {g["binary"]: g for g in groups.values()}
+        for binary, expected in [("base", set()), ("source", {"projection"}),
+                                 ("projection", {"projection", "projection-postgres"})]:
+            tree = impact.consumer_tree(RSS_ROOT, profiles[binary])
+            self.assertEqual(tree["rss-observation-postgres"] & {"projection", "projection-postgres"}, expected)
+            self.assertEqual("rss-projection-postgres" in tree, binary == "projection")
+
     def test_timeseries_provider_inputs_cover_their_actual_risks(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)

@@ -1,12 +1,12 @@
 use super::*;
 use anyhow::Context;
 use serde_json::Value;
-use sqlx::{Connection,PgConnection};
-use std::io::{Read,Seek};
+use sqlx::{Connection, PgConnection};
+use std::io::{Read, Seek};
 use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::test]
-async fn candidate_window_and_current_epoch_seek_past_old_identities()->anyhow::Result<()>{
+async fn candidate_window_and_current_epoch_seek_past_old_identities() -> anyhow::Result<()> {
     pg::prove(&[SCHEMA],async |db|{
         let store=store(db).await?;
         let maint=maintenance(db).await?;
@@ -35,23 +35,54 @@ async fn candidate_window_and_current_epoch_seek_past_old_identities()->anyhow::
         Ok(())
     }).await
 }
-async fn measure(db:&pg::Database,scope:&Scope,mode:&str,after:i32)->anyhow::Result<Vec<Value>>{
-    let mut c=PgConnection::connect_with(&db.admin.connect_options()).await?;
+async fn measure(
+    db: &pg::Database,
+    scope: &Scope,
+    mode: &str,
+    after: i32,
+) -> anyhow::Result<Vec<Value>> {
+    let mut c = PgConnection::connect_with(&db.admin.connect_options()).await?;
     sqlx::raw_sql("LOAD 'auto_explain'; SET auto_explain.log_nested_statements=on; SET auto_explain.log_analyze=on;
         SET auto_explain.log_buffers=on; SET auto_explain.log_timing=off; SET auto_explain.log_format=json;
         SET auto_explain.log_level=notice; SET auto_explain.log_min_duration=0; SET SESSION AUTHORIZATION proof_reader").execute(&mut c).await?;
-    let mut tx=c.begin().await?;
-    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('plan_cache_mode',$2,true)").bind(scope.tenant().to_string()).bind(mode).execute(&mut *tx).await?;
-    let mut file=tempfile::tempfile()?;
-    let log=tracing_subscriber::fmt().without_time().with_level(false).with_target(false).with_ansi(false)
-        .with_env_filter("sqlx::postgres::notice=info").with_writer(file.try_clone()?).finish();
-    let guard=log.set_default();
-    let scanned:i32=sqlx::query_scalar("SELECT scanned FROM rss_observation.reclaim($1,100,0,$2::integer::numeric,4)").bind(scope.encode()?).bind(after).fetch_one(&mut *tx).await?;
+    let mut tx = c.begin().await?;
+    sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('plan_cache_mode',$2,true)")
+        .bind(scope.tenant().to_string())
+        .bind(mode)
+        .execute(&mut *tx)
+        .await?;
+    let mut file = tempfile::tempfile()?;
+    let log = tracing_subscriber::fmt()
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .with_env_filter("sqlx::postgres::notice=info")
+        .with_writer(file.try_clone()?)
+        .finish();
+    let guard = log.set_default();
+    let scanned: i32 = sqlx::query_scalar(
+        "SELECT scanned FROM rss_observation.reclaim($1,100,0,$2::integer::numeric,4)",
+    )
+    .bind(scope.encode()?)
+    .bind(after)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.rollback().await?;
     drop(guard);
-    assert_eq!(scanned,4);
+    assert_eq!(scanned, 4);
     file.rewind()?;
-    let mut notices=String::new();
+    let mut notices = String::new();
     file.read_to_string(&mut notices)?;
-    notices.split("plan:\n").skip(1).map(|s|serde_json::Deserializer::from_str(s).into_iter::<Value>().next().context("empty nested plan")?.context("invalid nested plan")).collect()
+    notices
+        .split("plan:\n")
+        .skip(1)
+        .map(|s| {
+            serde_json::Deserializer::from_str(s)
+                .into_iter::<Value>()
+                .next()
+                .context("empty nested plan")?
+                .context("invalid nested plan")
+        })
+        .collect()
 }

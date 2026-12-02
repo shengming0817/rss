@@ -1,40 +1,71 @@
 use super::*;
 #[tokio::test]
-async fn retirement_waits_for_last_receive_and_fences_the_epoch()->anyhow::Result<()>{
-    pg::prove(&[SCHEMA],async |db|{
-        let store=store(db).await?;
-        let s=scope(pg::TENANT,"retirement","old")?;
-        activate(&store,&s,None).await?;
-        store.receive(&snapshot(&s,"initial",0)?,deadline()).await?;
-        let last=snapshot(&s,"last",1)?;
-        let mut gate=db.admin.begin().await?;
-        sqlx::query("SELECT 1 FROM rss_observation.journals FOR UPDATE").execute(&mut *gate).await?;
-        let pid=barrier::pid(&mut gate).await?;
-        let queued=async {
-            let writer=barrier::waiting(&db.admin,pid,None).await?;
-            let release=async{
-                barrier::waiting(&db.admin,writer,None).await?;
+async fn retirement_waits_for_last_receive_and_fences_the_epoch() -> anyhow::Result<()> {
+    pg::prove(&[SCHEMA], async |db| {
+        let store = store(db).await?;
+        let s = scope(pg::TENANT, "retirement", "old")?;
+        activate(&store, &s, None).await?;
+        store
+            .receive(&snapshot(&s, "initial", 0)?, deadline())
+            .await?;
+        let last = snapshot(&s, "last", 1)?;
+        let mut gate = db.admin.begin().await?;
+        sqlx::query("SELECT 1 FROM rss_observation.journals FOR UPDATE")
+            .execute(&mut *gate)
+            .await?;
+        let pid = barrier::pid(&mut gate).await?;
+        let queued = async {
+            let writer = barrier::waiting(&db.admin, pid, None).await?;
+            let release = async {
+                barrier::waiting(&db.admin, writer, None).await?;
                 gate.rollback().await?;
                 anyhow::Ok(())
             };
-            tokio::try_join!(async{anyhow::Ok(retire(&store,&s,1).await?)},release)?;
+            tokio::try_join!(async { anyhow::Ok(retire(&store, &s, 1).await?) }, release)?;
             anyhow::Ok(())
         };
-        tokio::try_join!(async{anyhow::Ok(store.receive(&last,deadline()).await?)},queued)?;
-        assert_eq!(retire(&store,&s,2).await.unwrap_err().kind(),ErrorKind::LifecycleConflict);
-        assert_eq!(activate(&store,&s,None).await?,1);
-        assert_eq!(store.receive(&snapshot(&s,"late",2)?,deadline()).await.unwrap_err().kind(),ErrorKind::StaleEpoch);
-        assert!(matches!(store.receive(&last,deadline()).await?,ReceiveOutcome::Replay(_)));
-        let next=scope(pg::TENANT,"retirement","new")?;
-        assert_eq!(activate(&store,&next,Some(1)).await?,2);
-        retire(&store,&s,1).await?;
-        store.receive(&snapshot(&next,"new",0)?,deadline()).await?;
-        assert_eq!(pg::count(&db.admin,"SELECT last_position FROM rss_observation.journals").await?,3);
+        tokio::try_join!(
+            async { anyhow::Ok(store.receive(&last, deadline()).await?) },
+            queued
+        )?;
+        assert_eq!(
+            retire(&store, &s, 2).await.unwrap_err().kind(),
+            ErrorKind::LifecycleConflict
+        );
+        assert_eq!(activate(&store, &s, None).await?, 1);
+        assert_eq!(
+            store
+                .receive(&snapshot(&s, "late", 2)?, deadline())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleEpoch
+        );
+        assert!(matches!(
+            store.receive(&last, deadline()).await?,
+            ReceiveOutcome::Replay(_)
+        ));
+        let next = scope(pg::TENANT, "retirement", "new")?;
+        assert_eq!(activate(&store, &next, Some(1)).await?, 2);
+        retire(&store, &s, 1).await?;
+        store
+            .receive(&snapshot(&next, "new", 0)?, deadline())
+            .await?;
+        assert_eq!(
+            pg::count(
+                &db.admin,
+                "SELECT last_position FROM rss_observation.journals"
+            )
+            .await?,
+            3
+        );
         Ok(())
-    }).await
+    })
+    .await
 }
 #[tokio::test]
-async fn maintenance_counts_candidates_and_resumes_after_an_interrupted_page()->anyhow::Result<()>{
+async fn maintenance_counts_candidates_and_resumes_after_an_interrupted_page() -> anyhow::Result<()>
+{
     pg::prove(&[SCHEMA],async |db|{
         let store=store(db).await?;
         let s=scope(pg::TENANT,"windows","old")?;

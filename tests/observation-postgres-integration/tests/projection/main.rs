@@ -35,17 +35,17 @@ owns_containers = true
 role = "measurement"
 test_inputs = ["tests/projection/measurement.rs","tests/projection/transfer.rs"]
 */
-mod transfer;
-mod measurement;
 mod body_access;
+mod measurement;
 #[path = "../../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../support/mod.rs"]
 pub mod support;
-use support::*;
+mod transfer;
 use rss_observation::*;
 use rss_observation_postgres::PgStore;
 use std::time::Duration;
+use support::*;
 #[path = "../support/source.rs"]
 pub mod source_support;
 use source_support::*;
@@ -53,8 +53,8 @@ use std::sync::Arc;
 #[path = "../../../fixtures/pg_barrier.rs"]
 pub mod barrier;
 pub mod bridge;
+mod examples;
 mod handoff;
 mod handoff_worker;
-mod examples;
 #[path = "../../../../crates/examples/src/observation/install.rs"]
 mod installer;

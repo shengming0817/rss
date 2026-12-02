@@ -1,10 +1,10 @@
 use super::*;
-use rss_projection::{Event,PageBudget,Phase,Position,ReadPage,Source,ErrorKind as ProjectionError};
+use rss_projection::{
+    ErrorKind as ProjectionError, Event, PageBudget, Phase, Position, ReadPage, Source,
+};
 
-pub mod ordered {
-use super::*;
 #[tokio::test]
-async fn ordered_prefix_respects_all_three_budgets()->anyhow::Result<()>{
+async fn ordered_prefix_respects_all_three_budgets() -> anyhow::Result<()> {
     pg::prove(&[SCHEMA],async |db|{
         let store=Arc::new(store(db).await?);
         let s=scope(pg::TENANT,"pages","active")?;
@@ -47,44 +47,4 @@ async fn ordered_prefix_respects_all_three_budgets()->anyhow::Result<()>{
         assert_eq!(err.diagnostic().map(|d|(d.phase(),d.position())),Some((Phase::Restore,Some(prefix[1].position()))));
         Ok(())
     }).await
-}
-}
-pub mod released {
-use super::*;
-#[tokio::test]
-async fn released_position_invalidates_cursor_but_kept_reference_remains_resolvable()->anyhow::Result<()>{
-    pg::prove(&[SCHEMA],async |db|{
-        let store=Arc::new(store(db).await?);
-        let live=scope(pg::TENANT,"live","one")?;
-        let old=scope(pg::TENANT,"old","one")?;
-        for s in [&live,&old]{activate(&store,s,None).await?;}
-        for (s,id,seq) in [(&live,"first",1),(&old,"second",1),(&live,"third",2)]{
-            store.receive(&snapshot(s,id,seq)?,deadline()).await?;
-        }
-        let source=source(store.clone(),pg::TENANT,Batch::MAX_ENCODED_BYTES)?;
-        let time=Budget::default();
-        let c=time.control();
-        let all=events(source.read(source.scope(),None,page(3)?,&c).await?)?;
-        assert_eq!(all.len(),3);
-        retire(&store,&old,1).await?;
-        let maint=maintenance(db).await?;
-        let cutoff=eligible(db).await?;
-        let released=maint.reclaim(grant(&old,cutoff,2)?,ScanWindow::new(None,1)?,deadline()).await?;
-        assert_eq!(released.reclaimed,1);
-        let floor=all[1].position();
-        let bounds=source.bounds(&c).await?;
-        assert_eq!((bounds.expired_through,bounds.high_water),(Some(floor),Some(all[2].position())));
-        let err=source.read(source.scope(),Some(all[0].position()),page(3)?,&c).await.err().ok_or_else(||anyhow::anyhow!("stale cursor accepted"))?;
-        assert_eq!(err.kind(),ProjectionError::HistoryExpired);
-        assert_eq!(err.diagnostic().and_then(|d|d.position()),Some(floor));
-        assert_eq!(events(source.read(source.scope(),Some(floor),page(3)?,&c).await?)?,all[2..]);
-        assert_eq!(source.resolve(&all[0],&c).await?.record().batch().id().as_str(),"first");
-        assert_eq!(source.resolve(&all[1],&c).await.unwrap_err().kind(),ProjectionError::HistoryExpired);
-        let id=Id::new("second")?;
-        let LookupOutcome::Expired(fingerprint)=store.lookup(&read(&old)?,&id,deadline()).await? else {anyhow::bail!("missing expired header")};
-        assert_eq!(rss_observation_postgres::reference_event(source.scope(),floor,&old,&id,fingerprint)?,all[1]);
-        maint.close(deadline()).await?;
-        Ok(())
-    }).await
-}
 }

@@ -1,8 +1,8 @@
 use super::*;
-use anyhow::{Context,ensure};
+use anyhow::{Context, ensure};
 
 #[tokio::test]
-async fn concurrent_identity_and_commit_without_visible_evidence() -> anyhow::Result<()>{
+async fn concurrent_identity_and_commit_without_visible_evidence() -> anyhow::Result<()> {
     pg::prove(&[SCHEMA], async |db|{
         let store=store(db).await?;
         let s=scope(pg::TENANT,"receive","one")?;
@@ -52,11 +52,17 @@ async fn concurrent_identity_and_commit_without_visible_evidence() -> anyhow::Re
     }).await
 }
 
-async fn terminate(pool:&sqlx::PgPool,pid:i32)->anyhow::Result<()> {
-    ensure!(sqlx::query_scalar::<_,bool>("SELECT pg_terminate_backend($1,5000)").bind(pid).fetch_one(pool).await?,"target backend did not terminate");
+async fn terminate(pool: &sqlx::PgPool, pid: i32) -> anyhow::Result<()> {
+    ensure!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1,5000)")
+            .bind(pid)
+            .fetch_one(pool)
+            .await?,
+        "target backend did not terminate"
+    );
     Ok(())
 }
-async fn sync_wait(pool:&sqlx::PgPool, statement:&str, user:&str)->anyhow::Result<i32>{
+async fn sync_wait(pool: &sqlx::PgPool, statement: &str, user: &str) -> anyhow::Result<i32> {
     tokio::time::timeout(Duration::from_secs(8),async {
         loop {
             if let Some(pid)=sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename=$1 AND query=$2 AND wait_event='SyncRep'").bind(user).bind(statement).fetch_optional(pool).await?{return anyhow::Ok(pid);}
@@ -65,49 +71,82 @@ async fn sync_wait(pool:&sqlx::PgPool, statement:&str, user:&str)->anyhow::Resul
     }).await.context("missing synchronous replication wait")?
 }
 #[tokio::test]
-async fn lost_ack_reads_back_committed_batch_on_a_new_connection()->anyhow::Result<()>{
-    pg::prove(&[SCHEMA],async |db|{
-        let store=store(db).await?;
-        let s=scope(pg::TENANT,"lost-ack","one")?;
-        activate(&store,&s,None).await?;
-        let input=snapshot(&s,"persisted",1)?;
-        sqlx::query("CREATE TABLE public.ack_probe(n int)").execute(&db.admin).await?;
-        sqlx::query("ALTER SYSTEM SET synchronous_standby_names='missing_fixture_standby'").execute(&db.admin).await?;
-        sqlx::query("SELECT pg_reload_conf()").execute(&db.admin).await?;
-        let user:String=sqlx::query_scalar("SELECT current_user::text").fetch_one(&db.admin).await?;
-        let (done,mut stop)=tokio::sync::oneshot::channel();
-        let probe=async {
-            let mut c=db.admin.acquire().await?;
+async fn lost_ack_reads_back_committed_batch_on_a_new_connection() -> anyhow::Result<()> {
+    pg::prove(&[SCHEMA], async |db| {
+        let store = store(db).await?;
+        let s = scope(pg::TENANT, "lost-ack", "one")?;
+        activate(&store, &s, None).await?;
+        let input = snapshot(&s, "persisted", 1)?;
+        sqlx::query("CREATE TABLE public.ack_probe(n int)")
+            .execute(&db.admin)
+            .await?;
+        sqlx::query("ALTER SYSTEM SET synchronous_standby_names='missing_fixture_standby'")
+            .execute(&db.admin)
+            .await?;
+        sqlx::query("SELECT pg_reload_conf()")
+            .execute(&db.admin)
+            .await?;
+        let user: String = sqlx::query_scalar("SELECT current_user::text")
+            .fetch_one(&db.admin)
+            .await?;
+        let (done, mut stop) = tokio::sync::oneshot::channel();
+        let probe = async {
+            let mut c = db.admin.acquire().await?;
             while stop.try_recv().is_err() {
-                sqlx::query("INSERT INTO public.ack_probe VALUES (1)").execute(&mut *c).await?;
+                sqlx::query("INSERT INTO public.ack_probe VALUES (1)")
+                    .execute(&mut *c)
+                    .await?;
             }
             anyhow::Ok(())
         };
-        let fault=async {
-            sync_wait(&db.admin,"INSERT INTO public.ack_probe VALUES (1)",&user).await?;
-            let interrupt=async{
-                let pid=sync_wait(&db.admin,"COMMIT","proof_writer").await?;
-                terminate(&db.admin,pid).await?;
-                done.send(()).map_err(|_|anyhow::anyhow!("probe exited early"))?;
-                sqlx::query("ALTER SYSTEM RESET synchronous_standby_names").execute(&db.admin).await?;
-                sqlx::query("SELECT pg_reload_conf()").execute(&db.admin).await?;
+        let fault = async {
+            sync_wait(&db.admin, "INSERT INTO public.ack_probe VALUES (1)", &user).await?;
+            let interrupt = async {
+                let pid = sync_wait(&db.admin, "COMMIT", "proof_writer").await?;
+                terminate(&db.admin, pid).await?;
+                done.send(())
+                    .map_err(|_| anyhow::anyhow!("probe exited early"))?;
+                sqlx::query("ALTER SYSTEM RESET synchronous_standby_names")
+                    .execute(&db.admin)
+                    .await?;
+                sqlx::query("SELECT pg_reload_conf()")
+                    .execute(&db.admin)
+                    .await?;
                 anyhow::Ok(())
             };
-            let (record,())=tokio::try_join!(async{anyhow::Ok(store.receive(&input,deadline()).await?)},interrupt)?;
+            let (record, ()) = tokio::try_join!(
+                async { anyhow::Ok(store.receive(&input, deadline()).await?) },
+                interrupt
+            )?;
             anyhow::Ok(record)
         };
-        let ((),out)=tokio::try_join!(probe,fault)?;
-        assert!(matches!(out,ReceiveOutcome::Replay(_)));
-        let LookupOutcome::Found(receipt)=store.lookup(&read(&s)?,input.batch().id(),deadline()).await? else {anyhow::bail!("missing committed receipt")};
-        assert_eq!(receipt.fingerprint,input.fingerprint());
-        assert_eq!(receipt.received_at,out.record().received_at());
-        assert_eq!(&receipt.decision,out.record().decision());
-        assert_eq!(pg::count(&db.admin,"SELECT last_position FROM rss_observation.journals").await?,1);
-        store.receive(&snapshot(&s,"later",2)?,deadline()).await?;
-        let replay=store.receive(&input,deadline()).await?;
-        assert!(matches!(replay,ReceiveOutcome::Replay(_)));
-        assert_eq!(replay.record().decision(),&receipt.decision);
-        assert_eq!(store.state(&read(&s)?,deadline()).await?.cursor(),Some(2));
+        let ((), out) = tokio::try_join!(probe, fault)?;
+        assert!(matches!(out, ReceiveOutcome::Replay(_)));
+        let LookupOutcome::Found(receipt) = store
+            .lookup(&read(&s)?, input.batch().id(), deadline())
+            .await?
+        else {
+            anyhow::bail!("missing committed receipt")
+        };
+        assert_eq!(receipt.fingerprint, input.fingerprint());
+        assert_eq!(receipt.received_at, out.record().received_at());
+        assert_eq!(&receipt.decision, out.record().decision());
+        assert_eq!(
+            pg::count(
+                &db.admin,
+                "SELECT last_position FROM rss_observation.journals"
+            )
+            .await?,
+            1
+        );
+        store
+            .receive(&snapshot(&s, "later", 2)?, deadline())
+            .await?;
+        let replay = store.receive(&input, deadline()).await?;
+        assert!(matches!(replay, ReceiveOutcome::Replay(_)));
+        assert_eq!(replay.record().decision(), &receipt.decision);
+        assert_eq!(store.state(&read(&s)?, deadline()).await?.cursor(), Some(2));
         Ok(())
-    }).await
+    })
+    .await
 }

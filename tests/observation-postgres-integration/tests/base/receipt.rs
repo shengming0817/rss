@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn catalog_admission_and_sealed_receipt_with_column_grants() -> anyhow::Result<()>{
+async fn catalog_admission_and_sealed_receipt_with_column_grants() -> anyhow::Result<()> {
     pg::prove(&[SCHEMA],async |db|{
         let writer=store(db).await?;
         let mut inputs=Vec::new();
