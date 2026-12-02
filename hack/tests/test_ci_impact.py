@@ -867,6 +867,45 @@ pub use cases::shared::Original;
                                 ("timeseries-timescaledb-integration", "timescale_storage")]:
             self.assertIn((package, f"tests/{package}/tests/{target}.rs"), direct_readers)
 
+    def test_device_command_groups_follow_real_consumers_and_shared_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {k: g for k, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["consumer"] == "device-command-postgres-integration"}
+        regular = {"access", "authority", "consumer", "direct", "inbox", "outbox", "recovery"}
+        owner = "crates/device-command-postgres/"
+        tests = "tests/device-command-postgres-integration/tests/"
+        shared = regular | {"recovery-scale"}
+        cases = {
+            owner + "src/supersede.rs": {"authority", "consumer"},
+            owner + "src/store.rs": shared,
+            owner + "src/persistence.rs": shared,
+            owner + "migrations/0001_create_device_command.sql": shared,
+            "crates/transactional-messaging-postgres/src/transaction.rs": shared,
+            tests + "suite.rs": shared,
+            tests + "direct/mod.rs": {"direct"},
+            tests + "examples/mod.rs": {"consumer"},
+            tests + "support/publish.rs": {"inbox", "recovery", "recovery-scale"},
+            tests + "support/volume.rs": {"recovery-scale"},
+            tests + "recovery_scale/mod.rs": {"recovery-scale"},
+            tests + "authority_cost/mod.rs": set(),
+            "crates/timeseries/src/lib.rs": set(),
+        }
+        self.assertEqual({g["id"] for g in groups.values() if g["role"] == "measurement"},
+                         {"device-command-postgres.authority-cost"})
+        for status, old in [("M", False), ("D", True)]:
+            events = {}
+            impact.analyze_side(RSS_ROOT, "HEAD", [(status, p) for p in cases],
+                                facts, groups, set(), events, old=old)
+            for path, expected in cases.items():
+                with self.subTest(path=path, old=old):
+                    actual = {groups[k]["id"].removeprefix("device-command-postgres.")
+                              for k, rows in events.items() if groups[k]["role"] != "measurement"
+                              and any(e["changed_input"] == path for e in rows)}
+                    self.assertEqual(actual, expected)
+
     def test_identity_pg_receipt_batch_and_fixture_trigger_boundaries(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)

@@ -1,3 +1,5 @@
+mod volume;
+pub use volume::seed_rows;
 mod publish;
 use super::{fence_fixture, pg_clock::TestClock};
 use anyhow::{Context, Result};

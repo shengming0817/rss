@@ -41,17 +41,36 @@ id = "device-command-postgres.inbox"
 owner_package = "rss-device-command-postgres"
 owns_containers = true
 namespace = "inbox"
-test_inputs = ["tests/inbox/"]
+test_inputs = ["tests/inbox/", "tests/support/publish.rs"]
 
 [[risk_group]]
 id = "device-command-postgres.recovery"
 owner_package = "rss-device-command-postgres"
 owns_containers = true
 namespace = "recovery"
-test_inputs = ["tests/recovery/"]
+test_inputs = ["tests/recovery/", "tests/support/publish.rs"]
+
+[[risk_group]]
+id = "device-command-postgres.recovery-scale"
+owner_package = "rss-device-command-postgres"
+owns_containers = true
+namespace = "recovery_scale"
+test_inputs = ["tests/recovery_scale/", "tests/support/volume.rs", "tests/support/publish.rs"]
+role = "scale"
+scale_inputs = ["src/store.rs", "src/persistence.rs", "migrations/0001_create_device_command.sql"]
+
+[[risk_group]]
+id = "device-command-postgres.authority-cost"
+owner_package = "rss-device-command-postgres"
+owns_containers = true
+namespace = "authority_cost"
+test_inputs = ["tests/authority_cost/", "tests/support/volume.rs"]
+role = "measurement"
+inputs = ["src/supersede.rs"]
 */
 mod access;
 mod authority;
+mod authority_cost;
 #[path = "../../fixtures/pg_barrier.rs"]
 pub mod barrier;
 mod direct;
@@ -63,4 +82,5 @@ mod outbox;
 #[path = "../../fixtures/pg_clock.rs"]
 mod pg_clock;
 mod recovery;
+mod recovery_scale;
 mod support;
