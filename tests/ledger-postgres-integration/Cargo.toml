@@ -1,0 +1,32 @@
+[package]
+name = "ledger-postgres-integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+messaging = ["rss-ledger-postgres/messaging", "dep:rss-transactional-messaging-postgres"]
+
+[dependencies]
+rss-transactional-messaging-postgres = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+rss-ledger.workspace = true
+rss-ledger-postgres.workspace = true
+rss-request-context.workspace = true
+rss-transactional-messaging = { path = "../../crates/transactional-messaging", default-features = false }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+testkit = { path = "../../crates/testkit", features = ["containers"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+
+[[test]]
+name = "ledger_messaging"
+required-features = ["messaging"]
+

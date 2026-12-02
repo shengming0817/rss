@@ -46,28 +46,10 @@ impl Input<'_> {
         c: &mut PgConnection,
         query: &AccountQuery,
         seek: Option<&Cursor>,
-        until: i64,
-    ) -> Result<(Vec<PgRow>, Option<i64>), MutationError> {
-        let mut plan = Plan::select(self.department, query);
-        let mut next = None;
-        if let Some(source) = self.department
-            && plan != Plan::Full
-        {
-            match department::boundary(c, &self.tenant, source, self.now, until).await? {
-                department::Boundary::Exact(at) => next = Some(at),
-                department::Boundary::Scan => plan = Plan::Full,
-            }
-        }
+    ) -> Result<Vec<PgRow>, MutationError> {
+        let plan = Plan::select(self.department, query);
         let mut sql = self.page(plan, query, seek)?;
-        let rows = sql.build().fetch_all(c).await?;
-        if plan == Plan::Full {
-            next = rows
-                .first()
-                .map(|r| r.try_get("next_change"))
-                .transpose()?
-                .flatten();
-        }
-        Ok((rows, next))
+        Ok(sql.build().fetch_all(c).await?)
     }
 
     fn page(
@@ -139,12 +121,7 @@ impl Input<'_> {
             sql.push(",NULL::jsonb");
         }
         sql.push(" AS snapshot");
-        if plan == Plan::Full {
-            // Retain the exact off-page transition even for an empty result.
-            sql.push(",w.next_change FROM (SELECT min(next_change) AS next_change FROM department_facts) w LEFT JOIN page p ON true");
-        } else {
-            sql.push(" FROM page p");
-        }
+        sql.push(" FROM page p");
         sql.push(" ORDER BY ");
         ordering(&mut sql, query);
         Ok(sql)

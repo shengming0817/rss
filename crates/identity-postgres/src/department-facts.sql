@@ -1,16 +1,11 @@
--- One linked owner at the bound tenant, source and sampled time ($1, $2, $3).
+-- One linked owner at the bound tenant, source ($1, $2).
 -- A copied sequence can tie. Qualify the winner only after the complete ordering.
 SELECT latest.session_id,
  CASE WHEN NOT eligible THEN 'unavailable'
       WHEN latest.department_raw_status <> 'available' THEN coalesce(latest.department_reason,'unavailable')
-      WHEN latest.department_observed_at > $3 THEN 'not_yet_valid'
-      WHEN latest.department_expires_at <= $3 THEN 'expired'
-      ELSE 'available' END AS status,
- CASE WHEN eligible AND latest.department_raw_status='available' THEN least(
-   CASE WHEN latest.department_observed_at > $3 THEN latest.department_observed_at END,
-   CASE WHEN latest.department_expires_at > $3 THEN latest.department_expires_at END) END AS next_change
+      ELSE 'available' END AS status
 FROM LATERAL (
- SELECT s.session_id,s.department_raw_status,s.department_reason,s.department_observed_at,s.department_expires_at,
+ SELECT s.session_id,s.department_raw_status,s.department_reason,
         s.provider_config_version,s.auth_epoch,s.membership_epoch,s.provider_epoch
  FROM identity_authority.sessions s
  WHERE s.tenant_id=$1::uuid AND s.source_provider_id=$2 AND s.principal_id=owner.principal_id

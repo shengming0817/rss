@@ -1,8 +1,5 @@
 use rss_identity_core::{
-    facts::{
-        FactSource, FactUnavailableReason, acceptable_observation, valid_max_age,
-        valid_snapshot_window,
-    },
+    facts::{FactSource, FactUnavailableReason, acceptable_observation},
     groups::{Groups, VERSION},
 };
 use serde_json::json;
@@ -46,27 +43,17 @@ fn source_construction_and_restore_share_the_same_closed_validation() {
 
 #[test]
 #[allow(clippy::unwrap_used, reason = "test fixture")]
-fn shared_observation_contract_keeps_existing_wire_and_time_semantics() {
+fn observation_reasons_and_protocol_clock_skew_are_explicit() {
     for (reason, wire) in [
         (FactUnavailableReason::LocalIdentity, "local_identity"),
         (FactUnavailableReason::NotConfigured, "not_configured"),
         (FactUnavailableReason::ClaimMissing, "claim_missing"),
-        (FactUnavailableReason::NotYetValid, "not_yet_valid"),
     ] {
         assert_eq!(
             serde_json::to_value(Groups::unavailable(reason)).unwrap(),
             json!({"version":VERSION,"status":"unavailable","reason":wire})
         );
     }
-    for seconds in [1, 3600] {
-        assert!(valid_max_age(seconds));
-        assert!(valid_snapshot_window(1000, 1000 + seconds));
-    }
-    for seconds in [0, -1] {
-        assert!(!valid_max_age(seconds));
-    }
     assert!(acceptable_observation(1030, 1000, 30));
     assert!(!acceptable_observation(1031, 1000, 30));
-    assert!(!valid_snapshot_window(0, 1));
-    assert!(!valid_snapshot_window(i64::MAX, 1));
 }

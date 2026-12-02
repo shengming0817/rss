@@ -64,9 +64,6 @@ impl TimeSample {
     pub(crate) fn seconds(&self) -> i64 {
         self.micros / 1_000_000
     }
-    pub(crate) fn started(&self) -> Instant {
-        self.started
-    }
     pub(crate) fn deadline(&self, seconds: i64) -> Result<Instant, PgError> {
         if seconds <= 0 {
             return Err(corrupt());
@@ -274,7 +271,7 @@ async fn restore(
     let source_identity = origin.as_ref().map(|(origin, _)| origin.identity);
     let mut verified_platform = None;
     let (assurance, groups, department) = match (source_kind.as_str(), origin, source) {
-        ("oidc", Some((_, facts)), Some(source)) => facts.into_views(source.source, &sample)?,
+        ("oidc", Some((_, facts)), Some(source)) => facts.into_views(source.source),
         ("local_password", None, None) => (
             Assurance::password(row.try_get("local_authenticated_at")?).map_err(|_| corrupt())?,
             rss_identity_core::groups::Groups::unavailable(
@@ -310,8 +307,7 @@ async fn restore(
         "platform" => rss_identity_core::session::AuthenticationSource::Platform,
         _ => return Err(corrupt()),
     };
-    // Signed-time skew was checked at issuance. Restoration retains frozen expiry
-    // instead of applying a new deployment policy to an already accepted fact.
+    // Token time was checked at issuance; restoration keeps this login's observations.
     Ok(Loaded {
         timer: session_checks.timer.clone(),
         source_identity,
@@ -319,7 +315,7 @@ async fn restore(
         verified_platform,
         source,
         assurance,
-        groups: GroupFacts::new(groups, &sample)?,
+        groups: GroupFacts::new(groups)?,
         department_snapshot: Box::new(department),
         expires: sample.deadline(lifetime.idle_expires_at())?,
         sample,
@@ -566,7 +562,7 @@ mod fact_ownership_tests {
         department::{DepartmentSnapshotClaim, UpstreamDepartmentSnapshot},
         facts::FactSource,
         federation::UpstreamClaims,
-        groups::{GroupFactsMaxAge, Groups, UpstreamGroups},
+        groups::{Groups, UpstreamGroups},
     };
     #[test]
     #[allow(
@@ -607,22 +603,15 @@ mod fact_ownership_tests {
         let facts = crate::auth_facts::AuthenticationFacts::collect(
             claims,
             1,
-            GroupFactsMaxAge::new(300).unwrap(),
-            Some(&DepartmentSnapshotClaim::new("department".into(), 60).unwrap()),
-            1000,
-            0,
+            Some(&DepartmentSnapshotClaim::new("department".into()).unwrap()),
         )
         .unwrap();
         let source = FactSource::new(uuid::Uuid::new_v4(), "https://idp.test".into()).unwrap();
-        let sample = TimeSample {
-            started: Instant::now(),
-            micros: 1_000_000_000,
-        };
         let (
             _,
             Groups::Available { values, .. },
             crate::department::DepartmentFacts::Available { snapshot, .. },
-        ) = facts.into_views(source, &sample).unwrap()
+        ) = facts.into_views(source)
         else {
             panic!("expected live facts")
         };

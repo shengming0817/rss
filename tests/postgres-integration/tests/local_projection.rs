@@ -4,6 +4,7 @@ id = "pg.projection.consumer"
 owner_package = "rss-transactional-messaging-postgres"
 owns_containers = true
 namespace = "consumer"
+inputs = ["src/grants-consumer.sql"]
 
 [[risk_group]]
 id = "pg.outbox.partition-head"
@@ -11,19 +12,24 @@ owner_package = "rss-transactional-messaging-postgres"
 owns_containers = true
 namespace = "partition_head"
 role = "scale"
+inputs = ["src/grants-consumer.sql"]
+test_inputs = ["tests/local_projection/scale.rs", "tests/local_projection/claim_progress.rs", "tests/messaging/plan_rows.rs"]
 scale_inputs = ["src/outbox.rs", "src/outbox/", "src/outbox_admission.rs", "src/outbox_storage_probe.sql", "src/projection.rs", "src/transaction.rs", "migrations/install.sql"]
 scale_excludes = ["src/archive/", "src/dr.rs", "src/recovery/"]
-workspace_inputs = ["crates/testkit/src/containers/postgres.rs", "crates/transactional-messaging/src/outbox.rs", "crates/transactional-messaging-runtime/src/relay.rs", "crates/transactional-messaging-runtime/src/relay/", "tests/fixtures/message_fence.rs", "tests/fixtures/message_recovery.rs", "tests/postgres-integration/tests/local_projection/scale.rs", "tests/postgres-integration/tests/local_projection/claim_progress.rs"]
+workspace_inputs = ["crates/testkit/src/containers/postgres.rs", "crates/transactional-messaging/src/outbox.rs", "crates/transactional-messaging-runtime/src/relay.rs", "crates/transactional-messaging-runtime/src/relay/", "tests/fixtures/message_fence.rs", "tests/fixtures/message_recovery.rs"]
 */
 use anyhow::Context;
 #[path = "local_projection/claim_progress.rs"]
 mod claim_progress;
 #[path = "../../fixtures/message_fence.rs"]
 mod fence_fixture;
+#[path = "messaging/plan_rows.rs"]
+mod plan_rows;
 #[path = "../../../crates/examples/probes/local-projection.rs"]
 mod probe;
 #[path = "local_projection/scale.rs"]
 mod scale;
+use plan_rows::examined;
 #[path = "../../fixtures/message_recovery.rs"]
 mod support;
 use rss_transactional_messaging::{

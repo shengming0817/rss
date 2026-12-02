@@ -1,0 +1,45 @@
+[package]
+name = "audit-postgres-integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ledger = ["rss-audit-postgres/ledger", "dep:rss-ledger", "dep:rss-ledger-postgres"]
+messaging = ["rss-audit-postgres/messaging", "dep:rss-transactional-messaging-postgres"]
+
+[dependencies]
+rss-transactional-messaging-postgres = { workspace = true, optional = true, features = ["integration"] }
+rss-ledger = { workspace = true, optional = true }
+rss-ledger-postgres = { workspace = true, optional = true }
+[dev-dependencies]
+anyhow.workspace = true
+rss-audit-core.workspace = true
+rss-audit-postgres.workspace = true
+rss-contract.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+tracing.workspace = true
+rss-request-context.workspace = true
+rss-transactional-messaging = { path = "../../crates/transactional-messaging", default-features = false }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+testkit = { path = "../../crates/testkit", features = ["containers"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+
+[[test]]
+name = "audit_messaging"
+required-features = ["messaging"]
+
+[[test]]
+name = "audit_ledger"
+required-features = ["ledger"]
+
+[[test]]
+name = "audit_measurement"
+required-features = ["ledger"]

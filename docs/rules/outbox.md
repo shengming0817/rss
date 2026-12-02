@@ -90,5 +90,6 @@ resolved 不表示 published，发布事实查询必须区分两者。所有操�
 `message-wire-v1` byte contract. The database strictly decodes all authored facts and hashes the
 exact bytes with SHA-256; callers cannot supply a fingerprint or a private durable projection.
 The core encoder is shared with `MessageFingerprint::of`. Transport fields are separate and cannot
-change authored identity. PostgreSQL verification of independent encoding, malformed input rejection, digest parity,
-authored conflicts and transport-only idempotency is pending the [R5 rebuild](https://dev.azure.com/shengming0923/rss/_workitems/edit/3461).
+change authored identity. The [SQL wire test](../../tests/postgres-integration/tests/messaging/wire.rs) independently encodes
+the published vector, checks its stored digest and claimed envelope, and exercises malformed input,
+authored conflicts and transport-only replay on PostgreSQL.

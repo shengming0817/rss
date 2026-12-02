@@ -382,7 +382,7 @@ impl Authority {
                 }
                 let actor_deadline =
                     crate::sessions::checked_expiry(&loaded, budget.cutoff.instant())?;
-                let mut window = deps
+                let window = deps
                     .window(
                         c,
                         actor.key.tenant,
@@ -449,13 +449,7 @@ impl Authority {
                     max_age,
                     now: window.clock.seconds(),
                 };
-                let (rows, next) = input
-                    .fetch(c, &query, seek.as_ref(), window.valid_until)
-                    .await?;
-                if let Some(next) = next {
-                    window.valid_until = window.valid_until.min(next);
-                    page_deadline = page_deadline.min(window.clock.deadline(window.valid_until)?);
-                }
+                let rows = input.fetch(c, &query, seek.as_ref()).await?;
                 let limit = usize::from(query.limit());
                 let next_cursor = if rows.len() > limit {
                     Some(encode(
@@ -471,9 +465,7 @@ impl Authority {
                 };
                 let mut accounts = Vec::with_capacity(rows.len().min(limit));
                 for row in rows.iter().take(limit) {
-                    if let Some(id) = row.try_get("principalId")? {
-                        accounts.push(page::decode(row, id)?);
-                    }
+                    accounts.push(page::decode(row, row.try_get("principalId")?)?);
                 }
                 let finished = loaded.timer.now();
                 if finished >= actor_deadline {
