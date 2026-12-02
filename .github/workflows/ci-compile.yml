@@ -63,7 +63,7 @@ jobs:
       - name: Install pinned Cargo tools
         uses: taiki-e/install-action@7b8d4719ee4aaa279bdf55df38dacb9ebfe12a6c # v2.87.6
         with:
-          tool: ${{ inputs.part == 'checks' && 'cargo-deny@0.19.9,sccache@0.15.0' || 'cargo-nextest@0.9.137,cargo-llvm-cov@0.8.7,sccache@0.15.0' }}
+          tool: ${{ inputs.part == 'checks' && 'cargo-deny@0.19.9,cargo-nextest@0.9.137,sccache@0.15.0' || 'cargo-nextest@0.9.137,cargo-llvm-cov@0.8.7,sccache@0.15.0' }}
           fallback: none
       - name: Derive immutable cache keys
         id: keys

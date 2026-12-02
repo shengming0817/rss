@@ -1,0 +1,86 @@
+"""Exercise test-owned selection through real Git revisions, Cargo archives and nextest."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HACK = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('risk_pipeline', HACK / 'ci-pipeline.py')
+pipeline = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pipeline)
+
+
+class ConsumerProof(unittest.TestCase):
+    def test_target_declaration_selects_and_executes_its_own_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            artifacts = root / 'artifacts'
+            (root / 'hack').mkdir()
+            for name in ('ci-impact.py', 'ci_risk.py'):
+                shutil.copyfile(HACK / name, root / 'hack' / name)
+            (root / '.gitignore').write_text('/artifacts/\n/target/\n__pycache__/\n')
+            (root / 'Cargo.toml').write_text('[workspace]\nmembers=["engine","proof-integration"]\nresolver="2"\n')
+            for name in ('engine', 'proof-integration'):
+                pkg = root / name
+                (pkg / 'src').mkdir(parents=True)
+                (pkg / 'Cargo.toml').write_text(f'[package]\nname="{name}"\nversion="0.0.1"\nedition="2024"\n')
+                (pkg / 'src/lib.rs').touch()
+            pkg = root / 'proof-integration'
+            with (pkg / 'Cargo.toml').open('a') as f:
+                f.write('[features]\nenabled=[]\n[dev-dependencies]\nengine={path="../engine"}\n')
+            (pkg / 'tests').mkdir()
+            header = '/* rss-ci\n[[risk_group]]\nid="engine.socket"\nowner_package="engine"\n'
+            source = pkg / 'tests/socket.rs'
+            source.write_text(header + '*/\nmod off { #[test] fn same() { assert!(!cfg!(feature="enabled")); } }\n')
+            def command(*args):
+                return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            def commit(msg):
+                command('/usr/bin/git', 'add', '.')
+                command('/usr/bin/git','-c','user.name=CI','-c','user.email=ci@example.com','commit','-qm',msg)
+                return command('/usr/bin/git', 'rev-parse', 'HEAD')
+            command('cargo', 'generate-lockfile', '--offline')
+            command('/usr/bin/git','init','-q')
+            base = commit('base')
+            source.write_text(header + 'namespace="on"\nfeatures=["enabled"]\n*/\n' +
+                              'mod on { #[test] fn same() { assert!(cfg!(feature="enabled")); } }\n')
+            head = commit('change test-owned group')
+            env = dict(CI_BASE=base, CI_HEAD=head, CI_FULL='0', CI_FILTER='all()', CARGO_TARGET_DIR=str(root/'target'))
+            with patch.dict(os.environ, env), patch.object(pipeline, 'ROOT', root), patch.object(pipeline, 'ARTIFACTS', artifacts):
+                from contextlib import chdir
+                with chdir(root):
+                    plan = pipeline.selection()
+                    chosen, = plan['risk_groups']
+                    self.assertTrue(chosen['selected'])
+                    self.assertEqual({t['side'] for t in chosen['triggers']}, {'base','head'})
+                    self.assertEqual(pipeline.build(plan), 0)
+                    manifest = json.loads((artifacts/'build/manifest.json').read_text())
+                    batch, = manifest['groups']['providers']
+                    test, = batch['tests']
+                    self.assertEqual((test['package'], test['name']), ('proof-integration','on::same'))
+                    self.assertEqual(test['risks'], ['engine.socket'])
+                    self.assertIn(['enabled'], manifest['archives'][batch['archive']]['features']['proof-integration/Cargo.toml'])
+                    self.assertEqual(pipeline.execute(plan, 'providers'), 0)
+                    chosen['namespace'] = 'missing'
+                    with self.assertRaisesRegex(ValueError, 'zero runnable|unowned'):
+                        pipeline.build(plan)
+
+    def test_actual_binary_identity_and_role_conflicts(self):
+        group = dict(id='one', consumer='sample', binary='first', namespace='', selected=True, role='regular',
+                     brokers=[], reason='regular-full', triggers=[])
+        members = [group, group | {'id':'two'}, group | {'id':'three','binary':'second'}]
+        available = {('sample', f'sample::{b}', 'same'):False for b in ('first','second')}
+        plan = dict(requested='all()', risk_groups=members)
+        rows = pipeline.archived_tests(plan, members, [], {}, available)
+        self.assertEqual([(r['binary'], r['risks']) for r in rows],
+                         [('sample::first',['one','two']), ('sample::second',['three'])])
+        with self.assertRaisesRegex(ValueError, 'conflicting roles'):
+            pipeline.archived_tests(plan, members + [group | {'role':'child'}], [], {}, available)
+
+if __name__ == '__main__':
+    unittest.main()

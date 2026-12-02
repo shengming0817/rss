@@ -207,7 +207,7 @@ members = [
         if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
             raise AssertionError(f"selector stdout is not one JSON line: {raw!r}")
         decision = json.loads(raw)
-        if set(decision) != {"full", "packages", "reasons", "filter", "pg_inputs"}:
+        if set(decision) != {"full", "packages", "reasons", "risk_groups"}:
             raise AssertionError(f"unexpected schema/order: {decision!r}")
         if type(decision["full"]) is not bool:
             raise AssertionError(f"full is not bool: {decision!r}")
@@ -220,7 +220,7 @@ members = [
             if values != sorted(set(values)):
                 raise AssertionError(f"{key} is not sorted and unique: {decision!r}")
         if decision["full"]:
-            if decision["packages"] or not decision["reasons"] or decision["filter"] != "all()":
+            if decision["packages"] or not decision["reasons"]:
                 raise AssertionError(f"invalid full decision: {decision!r}")
         return raw, decision
 
@@ -777,43 +777,30 @@ pub use cases::shared::Original;
         _, decision = self.repo.select(head=head)
         self.assert_decision(decision, full=True, packages=[], reason="unknown-fixture-owner")
 
-    def test_actual_provider_inputs_select_their_consumers(self):
-        path = "tests/fixtures/message_recovery.rs"
+    def test_actual_consumer_profiles(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(impact)
-        def select(*changes, scale=False):
-            with patch.object(impact, "changed_paths", return_value=changes):
-                full, packages, reasons, expression, inputs = impact.select(RSS_ROOT, "HEAD", "HEAD")
-            self.assertFalse(full)
-            self.assertEqual("outbox-scale" in reasons, scale)
-            return packages, expression, inputs
-
-        packages, expression, inputs = select(("M", path), scale=True)
-        self.assertEqual(packages, {"postgres-integration", "webhook-integration"})
-        self.assertEqual(expression, "all()")
-        self.assertEqual(set(inputs), {"tests/postgres-integration/tests/local_projection.rs"})
-
-        webhook = "crates/transactional-messaging-webhook/src/signature.rs"
-        transaction = "crates/transactional-messaging-postgres/src/transaction.rs"
-        schema = "crates/transactional-messaging-postgres/migrations/install.sql"
-        self.assertEqual(select(("M", webhook)), (
-            {"rss-transactional-messaging-webhook", "webhook-integration"}, "all()", (),
-        ))
-        select(("M", "crates/transactional-messaging-postgres/src/outbox.rs"), scale=True)
-        _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path), scale=True)
-        self.assertFalse(inputs)
-        for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"):
-            self.assertIn(f"package(={provider}-integration)", postgres.split(" or "))
-        self.assertNotIn("timeseries-clickhouse", postgres)
-        _, moved, _ = select(("D", transaction), ("A", webhook), scale=True)
-        self.assertEqual(moved, postgres)
-        pg_image = "crates/testkit/src/containers/postgres.rs"
-        packages, driver, inputs = select(("M", pg_image), scale=True)
-        self.assertIn("postgres-integration", packages)
-        self.assertEqual((driver, inputs), ("all()", ()))
-        _, driver, inputs = select(("M", webhook), ("M", pg_image), scale=True)
-        self.assertEqual((driver, inputs), ("all()", ()))
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        cases = {
+            "crates/observation-postgres/src/lib.rs": {"observation-postgres"},
+            "crates/reconcile-postgres/src/lib.rs": {"reconcile-postgres"},
+            "crates/device-command-postgres/src/lib.rs": {"device-command-postgres"},
+            "crates/projection-postgres/src/lib.rs": {"observation-postgres", "projection-postgres"},
+            "crates/transactional-messaging-postgres/migrations/install.sql": {
+                "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
+            "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
+        }
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in cases], facts, groups, set(), events, old=False)
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
+                          for e in triggers if e["changed_input"] == path}
+                self.assertEqual(actual, expected)
+        self.assertEqual({key for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
+                                                                          for e in triggers)}, {"oidc.entra"})
 
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")
@@ -865,7 +852,7 @@ pub use cases::shared::Original;
             decision,
             full=True,
             packages=[],
-            reason="metadata-unavailable",
+            reason="target-metadata-unavailable",
         )
 
     def test_missing_workspace_resolve_node_fails_full(self) -> None:

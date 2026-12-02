@@ -223,7 +223,7 @@ class SemverTests(unittest.TestCase):
         import shutil
         (self.root / 'hack').mkdir()
         shutil.copy(ROOT / 'Makefile', self.root)
-        for name in ('ci-pipeline.py', 'ci-impact.py', 'ci-run.py', 'ci-semver.py'):
+        for name in ('ci-pipeline.py', 'ci-impact.py', 'ci_risk.py', 'ci-run.py', 'ci-semver.py'):
             shutil.copy(ROOT / 'hack' / name, self.root / 'hack')
         self.git('add', 'Makefile', 'hack')
         self.git('commit', '-qm', 'canonical Make entry')

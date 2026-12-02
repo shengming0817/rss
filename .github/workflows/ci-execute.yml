@@ -34,7 +34,7 @@ jobs:
         with:
           name: test-build
           path: .local-ci-runs/current/build
-      - name: Run archived tests through Make
+      - name: Run the selected consumer archives through Make
         env:
           CI_PART: ${{ inputs.group }}
         run: make ci

@@ -32,9 +32,9 @@ owner_package = "rss-mqtt"
 namespace = "examples"
 test_inputs = ["tests/examples/"]
 */
-mod support;
 #[path = "scenarios/protocol.rs"]
 mod protocol;
+mod support;
 
 #[path = "scenarios/broker.rs"]
 mod broker;
