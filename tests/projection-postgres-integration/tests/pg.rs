@@ -56,7 +56,7 @@ owner_package = "rss-projection-postgres"
 role = "scale"
 namespace = "cost::scale"
 owns_containers = true
-test_inputs = ["tests/cases/cost.rs"]
+test_inputs = ["tests/cases/cost.rs", "tests/cases/workload.rs"]
 scale_inputs = ["src/execution/batch.rs", "src/execution.rs", "src/transaction.rs", "migrations/install.sql"]
 [[risk_group]]
 id = "projection.batch_comparison"
@@ -64,7 +64,7 @@ owner_package = "rss-projection-postgres"
 role = "measurement"
 namespace = "cost::comparison"
 owns_containers = true
-test_inputs = ["tests/cases/cost.rs", "compare_settlement.py"]
+test_inputs = ["tests/cases/cost.rs", "tests/cases/workload.rs", "measurement_worker.rs", "compare_settlement.py"]
 inputs = ["src/execution/batch.rs"]
 */
 #[path = "cases/ack_loss.rs"]
@@ -91,3 +91,5 @@ pub mod pg;
 mod single;
 #[path = "cases/support.rs"]
 mod support;
+#[path = "cases/workload.rs"]
+mod workload;

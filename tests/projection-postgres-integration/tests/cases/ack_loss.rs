@@ -1,5 +1,6 @@
 use super::{pg, support::*};
 use anyhow::{Context as _, ensure};
+use rss_projection::PageBudget;
 use rss_projection::{RunLimit, Stop, run_batched};
 use rss_projection_postgres::append_in_transaction;
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -109,4 +110,53 @@ async fn interrupt_commit(
         .execute(&db.admin)
         .await?;
     attempt
+}
+
+#[tokio::test]
+async fn aborted_commit_retires_connection_and_retries_the_pending_fact() -> anyhow::Result<()> {
+    use super::barrier;
+    prove(async |db, f| {
+        let c = f.control();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*db.writer.connect_options()).clone())
+            .await?;
+        let store = PgStore::new(pool.clone(), &c).await?;
+        let worker = store.projection(store.takeover(&f.scope, &DEFINITION, &c).await?, Write)?;
+        let fact = f.event(0, "retry")?;
+        let mut blocker = barrier::hold_commit(&db.admin).await?;
+        let holder = barrier::pid(&mut blocker).await?;
+        let interrupt = async {
+            let pid = barrier::waiting(&db.admin, holder, Some("COMMIT")).await?;
+            // Cancel just this COMMIT. The caller's lease owns retirement of the still-live session.
+            let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                .bind(pid)
+                .fetch_one(&db.admin)
+                .await?;
+            ensure!(cancelled, "blocked COMMIT was not cancelled");
+            anyhow::Ok(pid)
+        };
+        let (result, pid) = tokio::join!(worker.execute(None, &fact, &c), interrupt);
+        let pid = pid?;
+        let error = result.err().context("cancelled COMMIT succeeded")?;
+        assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+        assert_eq!(error.diagnostic().map(|d| d.phase()), Some(Phase::Commit));
+        barrier::wait_retired(&db.admin, pid).await?;
+        let replacement: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        assert_ne!(replacement, pid);
+        f.receipt("retry", None, false).await?;
+        durable(&db.admin, None, &[], &[]).await?;
+        blocker.rollback().await?;
+        assert_eq!(
+            worker.execute(None, &fact, &c).await?,
+            ApplyOutcome::Applied
+        );
+        f.receipt("retry", Some(fact.position()), true).await?;
+        durable(&db.admin, Some(0), &["retry"], &["retry"]).await?;
+        pool.close().await;
+        Ok(())
+    })
+    .await
 }

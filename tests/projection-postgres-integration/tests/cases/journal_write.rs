@@ -87,3 +87,66 @@ async fn caller_owns_visibility_order_and_skipped_positions() -> anyhow::Result<
     })
     .await
 }
+
+// Freeze the host deadline so only the PostgreSQL watchdog can end the lock wait.
+struct ServerWatchdog;
+impl Timer for ServerWatchdog {
+    fn now(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    async fn sleep_until(&self, _: std::time::Duration) {
+        std::future::pending::<()>().await
+    }
+}
+
+#[tokio::test]
+async fn borrowed_append_installs_server_deadline_and_caller_rolls_back() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    prove(async |db, f| {
+        let source = f.scope.source();
+        let c = f.control();
+        let mut holder = pg::begin(&db.writer, pg::TENANT).await?;
+        let pid = barrier::pid(&mut holder).await?;
+        let initial = append_in_transaction(&mut holder, source, "holder", b"h", &c).await?;
+        let mut blocked = db.writer.begin().await?;
+        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
+            .bind(pg::TENANT)
+            .execute(&mut *blocked)
+            .await?;
+        sqlx::query("INSERT INTO public.business_changes VALUES ('blocked')")
+            .execute(&mut *blocked)
+            .await?;
+        let cancel = CancellationToken::new();
+        let short = Control::new(&ServerWatchdog, Duration::from_secs(1), &cancel);
+        let (result, waiter) = tokio::join!(
+            append_in_transaction(&mut blocked, source, "retry", b"r", &short),
+            barrier::waiting(&db.admin, pid, None)
+        );
+        waiter?;
+        let error = result
+            .err()
+            .context("borrowed append escaped the allocator lock")?;
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(matches!(
+            error.diagnostic().and_then(|d| d.sqlstate()),
+            Some("57014" | "55P03")
+        ));
+        blocked.rollback().await?;
+        holder.rollback().await?;
+        assert_eq!(f.store.high_water(source, &c).await?, None);
+        durable(&db.admin, None, &[], &[]).await?;
+        let mut retry = pg::begin(&db.writer, pg::TENANT).await?;
+        assert_eq!(
+            append_in_transaction(&mut retry, source, "retry", b"r", &c).await?,
+            initial
+        );
+        retry.commit().await?;
+        assert_eq!(
+            f.store.high_water(source, &c).await?,
+            Some(Position::new(0)?)
+        );
+        Ok(())
+    })
+    .await
+}

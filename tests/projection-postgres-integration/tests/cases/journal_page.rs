@@ -1,4 +1,5 @@
 use super::{pg, support::*};
+use rss_projection::PageBudget;
 use rss_projection::ReadPage;
 use rss_projection_postgres::append_in_transaction;
 use rss_request_context::TenantId;

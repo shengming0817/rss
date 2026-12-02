@@ -2,8 +2,8 @@ use crate::pg;
 use anyhow::ensure;
 pub(crate) use rss_projection::{
     ApplyOutcome, BatchExecution, Checkpoint, Control, DefinitionIdentity, ErrorKind, Event,
-    Execution, GenerationStart, PageBudget, Phase, Position, ProjectionScope, ReceiptQuery,
-    ReceiptStatus, ReplayBound, Source, SourceScope, Timer,
+    Execution, GenerationStart, Phase, Position, ProjectionScope, ReceiptQuery, ReceiptStatus,
+    ReplayBound, Source, SourceScope, Timer,
 };
 pub(crate) use rss_projection_postgres::{
     PgEffect, PgEffectOutcome, PgOperationError, PgProjection, PgStore, PgTransaction,

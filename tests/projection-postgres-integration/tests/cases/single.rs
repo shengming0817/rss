@@ -31,6 +31,20 @@ async fn rejected_write_and_later_delivery_share_one_receipt() -> anyhow::Result
         let exec = f.worker(Write).await?;
         assert_eq!(exec.execute(None, &first, &c).await?, ApplyOutcome::Applied);
         f.receipt("one", Some(first.position()), true).await?;
+        let changed = Event::new(
+            f.scope.source().clone(),
+            Position::new(1)?,
+            "one",
+            b"changed".to_vec(),
+        )?;
+        let conflict = exec
+            .execute(Some(first.position()), &changed, &c)
+            .await
+            .err()
+            .context("changed payload settled under an existing ID")?;
+        assert_eq!(conflict.kind(), ErrorKind::Conflict);
+        f.receipt("one", Some(first.position()), true).await?;
+        durable(&db.admin, Some(0), &["one"], &["one"]).await?;
         let later = f.event(1, "one")?;
         assert_eq!(
             exec.execute(Some(first.position()), &later, &c).await?,
