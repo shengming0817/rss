@@ -11,8 +11,13 @@ workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 rss-examples = { path = "../../crates/examples", features = ["projection-pg"] }
+rss-request-context.workspace = true
+rss-projection.workspace = true
 rss-projection-postgres.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "process", "io-util"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

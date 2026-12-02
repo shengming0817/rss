@@ -3568,11 +3568,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rss-examples",
+ "rss-projection",
  "rss-projection-postgres",
+ "rss-request-context",
  "serde_json",
  "sqlx",
  "testkit",
  "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
