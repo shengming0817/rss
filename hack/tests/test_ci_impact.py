@@ -810,6 +810,38 @@ pub use cases::shared::Original;
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
 
+    def test_timeseries_provider_inputs_cover_their_actual_risks(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        adapter = "crates/timeseries-postgres/"
+        prepare = adapter + "src/prepare.rs"
+        native = adapter + "src/maintain/native.rs"
+        txn = adapter + "src/transaction.rs"
+        shared = "tests/fixtures/timeseries_store.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (prepare, native, txn, shared)],
+                            facts, groups, set(), events, old=False)
+
+        def risks(path, role):
+            return {groups[key]["id"] for key, rows in events.items()
+                    if groups[key]["role"] == role and any(row["changed_input"] == path for row in rows)}
+
+        self.assertEqual(risks(prepare, "regular"), {
+            "pg.settlement", "timescale.native-admission", "timescale.shared-isolation"})
+        self.assertIn("timescale.native-publication", risks(native, "regular"))
+        self.assertNotIn("timescale.shared-isolation", risks(native, "regular"))
+        self.assertFalse(risks(native, "scale"))
+        self.assertIn("pg.pages", risks(txn, "regular"))
+        self.assertIn("timescale.shared-isolation", risks(txn, "regular"))
+        for key, rows in events.items():
+            for row in rows:
+                if row["changed_input"] == shared:
+                    self.assertIn(groups[key]["consumer"], {"timeseries-postgres-integration",
+                                                            "timeseries-timescaledb-integration"})
+
     def test_scale_triggers_known_or_unknown_outbox_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
