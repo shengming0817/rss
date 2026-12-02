@@ -49,10 +49,8 @@ struct Waiter {
     weight: u32,
     bypassed: bool,
     granted: Arc<AtomicBool>,
-    ready: oneshot::Sender<Granted>,
+    ready: oneshot::Sender<()>,
 }
-
-struct Granted {}
 
 pub(crate) struct Permit {
     // The flag is shared only with the queued entry. All transitions are under
@@ -62,7 +60,7 @@ pub(crate) struct Permit {
     weight: u32,
 }
 
-type Wake = Vec<(oneshot::Sender<Granted>, Granted)>;
+type Wake = Vec<oneshot::Sender<()>>;
 
 impl Capacity {
     pub(crate) fn new(limits: &Limits) -> Result<Self, Error> {
@@ -85,10 +83,9 @@ impl Capacity {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn grant(state: &mut State, weight: u32) -> Granted {
+    fn grant(state: &mut State, weight: u32) {
         state.slots -= 1;
         state.bytes -= weight;
-        Granted {}
     }
     // At most one fitting successor may pass a byte-blocked head. A cancellation
     // or release can make older waiters eligible; service those before new arrivals.
@@ -114,9 +111,9 @@ impl Capacity {
             };
             if let Some(waiter) = state.waiting.remove(&id) {
                 state.weights.set(id, None);
-                let grant = Self::grant(state, waiter.weight);
+                Self::grant(state, waiter.weight);
                 waiter.granted.store(true, Ordering::Relaxed);
-                grants.push((waiter.ready, grant));
+                grants.push(waiter.ready);
             }
         }
         grants
@@ -178,7 +175,7 @@ impl Capacity {
                 rx,
             )
         };
-        let _grant = received.await.map_err(|_| Error::Unavailable)?;
+        received.await.map_err(|_| Error::Unavailable)?;
         permit.queued = None;
         Ok(permit)
     }
@@ -226,8 +223,8 @@ impl Drop for Permit {
             Capacity::dispatch(&mut state)
         };
         drop(removed);
-        for (ready, grant) in wake {
-            let _ = ready.send(grant);
+        for ready in wake {
+            let _ = ready.send(());
         }
     }
 }

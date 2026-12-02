@@ -10,8 +10,8 @@ mod scale;
 mod support;
 use rss_transactional_messaging::{
     message::*,
-    outbox::{OutboxDisposition, OutboxWriter, PendingMessage},
-    policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline},
+    outbox::{OutboxWriter, PendingMessage},
+    policy::{DeliveryBudget, OperationDeadline},
     transaction::LocalTxAttempt,
 };
 use rss_transactional_messaging_postgres::*;

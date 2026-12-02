@@ -436,6 +436,37 @@ fn distribution(operation: &str, limit: usize, samples: &mut [u128]) {
 }
 
 #[derive(Default)]
+struct Progress {
+    seen: std::collections::HashSet<String>,
+    last: std::collections::HashMap<String, usize>,
+    cold: usize,
+}
+impl Progress {
+    fn observe(&mut self, id: &str, partition: Option<&str>, limit: usize) -> anyhow::Result<()> {
+        if let Some(partition) = partition {
+            let ordinal: usize = id
+                .rsplit('-')
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("fixture ordinal"))?
+                .parse()?;
+            if let Some(previous) = self.last.insert(partition.to_owned(), ordinal) {
+                assert!(ordinal > previous, "partition order");
+            }
+        }
+        if id.starts_with("scale-cold-") {
+            self.cold += 1;
+            if self.cold == 3_000 && limit == 32 {
+                assert!(
+                    self.seen.len() < 15_000 - 1,
+                    "cold partitions drain while the hot partition still has backlog"
+                );
+            }
+        }
+        assert!(self.seen.insert(id.to_owned()), "no duplicate settlement");
+        Ok(())
+    }
+}
+
 pub(super) struct Published(pub(super) tokio::sync::mpsc::UnboundedSender<String>);
 impl rss_transactional_messaging::transport::Publisher<Vec<u8>> for Published {
     type Receipt = ();

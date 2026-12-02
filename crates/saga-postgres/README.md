@@ -96,4 +96,3 @@ independently. These prove library consumption, not product production acceptanc
 
 ref: restatedev/restate crates/worker-api/src/invoker/invocation_reader.rs@7fcc614c75fac74d051b68b118e87421e90467cc
 ref: launchbadge/sqlx sqlx-postgres/src/connection/stream.rs@v0.9.0
-

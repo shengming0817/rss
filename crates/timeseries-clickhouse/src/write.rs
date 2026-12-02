@@ -20,6 +20,11 @@ pub enum ProjectionProgress {
     Expired,
 }
 
+enum Admission {
+    Published(Receipt),
+    Verified,
+    Prepared(Prepared),
+}
 #[derive(clickhouse::Row, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 struct ProjectionProof {
     series: String,

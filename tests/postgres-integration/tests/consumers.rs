@@ -6,14 +6,6 @@ mod fence_fixture;
 mod writer;
 
 async fn prepare(fixture: &testkit::PgTlsFixture) -> anyhow::Result<sqlx::PgPool> {
-    let fixture = testkit::postgres_tls(
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "tmsg-pg",
-        },
-        testkit::PgTlsServerIdentity::MatchingHost,
-    )
-    .await?;
     let params = fixture.params();
     let owner = PgPoolOptions::new()
         .max_connections(4)

@@ -145,7 +145,7 @@ fn settings_error(error: clickhouse::error::Error) -> Error {
             _ => {}
         }
     }
-    crate::projection::provider_error("query-settings", error)
+    Error::Unavailable
 }
 fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_ascii_whitespace()).collect()
