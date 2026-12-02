@@ -335,7 +335,7 @@ def build(plan):
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
             extracted = Path(directory)
             run(['cargo', 'nextest', 'list', '--archive-file', str(archive), '--extract-to', str(extracted),
-                 '--workspace-remap', str(ROOT), '--list-type', 'binaries-only', '--message-format', 'json'], capture=True)
+                 '--workspace-remap', str(ROOT), '--list-type', 'binaries-only', '--message-format', 'json'], env=env, capture=True)
             args = metadata_args(extracted)
             identity = json.loads((extracted / 'target/nextest/binaries-metadata.json').read_text())['rust-build-meta']
             available = inventory(args)
