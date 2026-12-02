@@ -1,6 +1,8 @@
 use anyhow::Context;
-use testcontainers::core::{IntoContainerPort as _, WaitFor};
+use testcontainers::core::IntoContainerPort as _;
+use testcontainers::runners::AsyncRunner as _;
 use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, Image, ImageExt as _};
+use tokio::io::AsyncBufReadExt as _;
 
 use super::{
     NetworkAttachment, PUBLISHED_PORT_MAX_ATTEMPTS, PUBLISHED_PORT_RETRY_BACKOFF_MS, Result,
@@ -107,14 +109,7 @@ async fn postgres_image(
     )?;
     let startup = b"#!/bin/sh\nset -eu\nchown postgres:postgres /rss-tls/server-key.pem\nchmod 600 /rss-tls/server-key.pem\nexec /usr/local/bin/docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/rss-tls/server.pem -c ssl_key_file=/rss-tls/server-key.pem -c ssl_min_protocol_version=TLSv1.2\n";
     let require_tls = b"#!/bin/sh\nset -eu\nsed -i -E 's/^host([[:space:]])/hostssl\\1/' \"$PGDATA/pg_hba.conf\"\n";
-    let image = image
-        .with_exposed_port(PG_PORT.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_wait_for(WaitFor::message_on_stdout(
-            "database system is ready to accept connections",
-        ));
+    let image = image.with_exposed_port(PG_PORT.tcp());
     validate_network_attachment(attachment)?;
     let provider = image.name().to_owned();
     let request = copied_tls_image(image, &material)
@@ -132,7 +127,17 @@ async fn postgres_image(
         )
         .with_cmd(["/rss-tls/start-postgres.sh"]);
     let mut preparation = DuringSetup::new();
-    let container = preparation.resource.insert(runtime::start(request).await?);
+    runtime::start_with(request, async |request| {
+        let container = preparation
+            .resource
+            .insert(create_container(request).await?);
+        wait_for_postgres(container).await
+    })
+    .await?;
+    let container = preparation
+        .resource
+        .as_ref()
+        .context("missing prepared PostgreSQL container")?;
     attach_network(&provider, container.id(), attachment).await?;
     let host = container.get_host().await?.to_string();
     // Query this same final server; on failure retain state before ordinary cleanup.
@@ -160,6 +165,45 @@ async fn postgres_image(
         ca_pem: material.ca_pem,
         wrong_ca_pem: material.wrong_ca_pem,
     })
+}
+
+// The upstream runner can synchronously destroy an internal guard while inspecting the
+// new container. Poll and cancel it off the caller's runtime thread. On cancellation the
+// worker drops its future and any unsent result, with the launcher as the final owner.
+async fn create_container(
+    request: testcontainers::ContainerRequest<GenericImage>,
+) -> Result<ContainerAsync<GenericImage>> {
+    let runtime = tokio::runtime::Handle::current();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let (_cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
+        .name("postgres-create".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _=cancelled=>{}
+                    result=request.start()=>{let _=send.send(result);}
+                }
+            })
+        })?;
+    Ok(receive.await.context("PostgreSQL create worker exited")??)
+}
+
+// Both messages are emitted by the pinned images: initialization writes to stdout,
+// and the final TCP server writes to stderr. Observe EOF as a preparation failure.
+async fn wait_for_postgres(container: &ContainerAsync<GenericImage>) -> Result<()> {
+    async fn ready(stream: impl tokio::io::AsyncBufRead + Unpin) -> Result<()> {
+        let mut lines = stream.lines();
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("database system is ready to accept connections") {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("PostgreSQL exited before readiness");
+    }
+    tokio::try_join!(ready(container.stderr(true)), ready(container.stdout(true)))?;
+    Ok(())
 }
 
 // Before publication, a failed or cancelled preparation must return its own error

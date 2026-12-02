@@ -13,7 +13,13 @@ where
     I: Image,
     T: Into<ContainerRequest<I>> + Send,
 {
-    let mut request = image.into();
+    start_with(image.into(), async |request| Ok(request.start().await?)).await
+}
+
+pub(super) async fn start_with<I: Image, R>(
+    mut request: ContainerRequest<I>,
+    launch: impl AsyncFnOnce(ContainerRequest<I>) -> Result<R>,
+) -> Result<R> {
     if let Ok(run) = std::env::var("RSS_TEST_RUN_ID") {
         anyhow::ensure!(super::is_safe_label_token(&run), "invalid fixture run ID");
         request = request.with_label("rss.test-run", run);
@@ -50,9 +56,9 @@ where
     prepared?;
     let mut startup = Stage::new("start-ready", request.image().name(), 1);
     let container =
-        tokio::time::timeout(std::time::Duration::from_secs(110), request.start()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(110), launch(request)).await;
     startup.finish(matches!(&container, Ok(Ok(_))));
-    Ok(container??)
+    container?
 }
 
 /// Dropping a cancelled resource future still records its elapsed time and attempted starts.
