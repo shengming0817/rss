@@ -17,7 +17,7 @@ pub struct Database {
 }
 
 impl Database {
-    async fn install(schemas: &[(&str, &str)]) -> anyhow::Result<Self> {
+    async fn install(schemas: &[(&'static str, &'static str)]) -> anyhow::Result<Self> {
         let network = testkit::bridge_network("proof-pg").await?;
         let tls = testkit::postgres_tls(
             testkit::NetworkAttachment {
@@ -47,7 +47,7 @@ impl Database {
         )
         .execute(&mut *conn)
         .await?;
-        for (schema, migration) in schemas {
+        for &(schema, migration) in schemas {
             sqlx::raw_sql("SET ROLE proof_owner")
                 .execute(&mut *conn)
                 .await?;
@@ -96,14 +96,14 @@ impl Database {
 }
 
 pub async fn prove(
-    schemas: &[(&str, &str)],
+    schemas: &[(&'static str, &'static str)],
     scenario: impl AsyncFnOnce(&Database) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     prove_with(schemas, async |_| Ok(()), scenario).await
 }
 
 pub async fn prove_with(
-    schemas: &[(&str, &str)],
+    schemas: &[(&'static str, &'static str)],
     prepare: impl AsyncFnOnce(&Database) -> anyhow::Result<()>,
     scenario: impl AsyncFnOnce(&Database) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {

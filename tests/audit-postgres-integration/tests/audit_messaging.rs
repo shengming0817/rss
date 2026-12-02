@@ -130,50 +130,104 @@ async fn original_receipt_and_audit_share_commit_rollback_and_unknown_recovery()
     );
     #[cfg(not(feature = "ledger"))]
     let (schemas, integrity) = (&[support::AUDIT][..], Integrity::Plain);
-    pg::prove_with(schemas,message_owner::install,async |db| {
-        let cancel=CancellationToken::new();
-        let c=support::control(&cancel)?;
-        let store=PgAudit::new(db.writer.clone(),integrity.clone(),support::budget()?,&c).await?;
-        let runtime=message_owner::connect(db).await?;
-        let inbox=PgInboxStore::new(runtime.clone(),LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))?)?;
-        for (id,status) in [("commit",Status::Committed),("rollback",Status::InfrastructureTransient),("unknown",Status::CommitUnknown)] {
-            let record=support::record(pg::TENANT,id,b"exact")?;
-            let message=message(id,record.canonical_bytes().to_vec())?;
-            let meta=message.metadata();
-            let route=SubscriptionIdentity::new(meta.domain().clone(),meta.route().clone(),meta.contract().clone());
-            let binding=verify_ingress(&Validator,ConsumerGroup::parse("audit-test")?,&route,&message)
-                .map_err(|_|anyhow::anyhow!("fixture ingress rejected"))?;
-            let IdempotencyDisposition::Acquired(claim)=claim_inbox(&inbox,&binding).await? else {anyhow::bail!("expected new claim")};
-            let rolled_back=status==Status::InfrastructureTransient;
-            if status==Status::CommitUnknown { runtime.inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck); }
-            let result=PgConsumerTx::receipt_only(runtime.clone(),Effect{capacity:support::budget()?,integrity:integrity.clone(),
-                request:record.clone(),reject:rolled_back}).execute(&claim,&message,binding.receipt_intent(),deadline()?).await;
-            assert_eq!(result.status(),status);
-            let receipt=inbox.read_terminal(execution()?,binding.identity(),deadline()?).await?;
-            assert_eq!(receipt.is_some(),!rolled_back);
-            if let Some(receipt)=receipt { binding.validate_terminal(receipt).map_err(|_|anyhow::anyhow!("receipt identity mismatch"))?; }
-            let effects:i64=sqlx::query_scalar("SELECT count(*) FROM public.business_changes WHERE id=$1").bind(id).fetch_one(&db.admin).await?;
-            assert_eq!(effects,i64::from(!rolled_back));
-            let row:Option<(i64,Option<i64>,Vec<u8>)>=sqlx::query_as("SELECT position,ledger_sequence,canonical FROM rss_audit.records WHERE source_id='message' AND event_id=$1 AND tenant_id=$2::uuid")
-                .bind(id).bind(pg::TENANT).fetch_optional(&db.admin).await?;
-            assert_eq!(row.is_some(),!rolled_back);
-            #[cfg(feature="ledger")] {
-                let links:Vec<i64>=sqlx::query_scalar("SELECT seq FROM rss_ledger.entries WHERE tenant_id=$1::uuid AND chain_id='rss.audit.v1' AND record_id=$2")
-                    .bind(pg::TENANT).bind(format!("v1:message:{id}")).fetch_all(&db.admin).await?;
-                assert_eq!(links.len(),usize::from(!rolled_back));
-                assert_eq!(links.as_slice(),row.as_ref().and_then(|r|r.1).as_slice());
-            }
-            if let Some((position,sequence,bytes))=row {
-                let replay=support::committed(store.append(&record,&c).await)?;
-                assert!(!replay.inserted());
-                assert_eq!(bytes,record.canonical_bytes());
-                assert_eq!(replay.record().position(),u64::try_from(position)?);
-                assert_eq!(replay.record().ledger_sequence(),sequence.map(u64::try_from).transpose()?);
-                assert!(matches!(claim_inbox(&inbox,&binding).await?,IdempotencyDisposition::Terminal(_)));
-            }
+    pg::prove_with(schemas, message_owner::install, async |db| {
+        run(db, integrity).await
+    })
+    .await
+}
+
+async fn run(db: &pg::Database, integrity: Integrity) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let c = support::control(&cancel)?;
+    let store = PgAudit::new(db.writer.clone(), integrity.clone(), support::budget()?, &c).await?;
+    let runtime = message_owner::connect(db).await?;
+    let inbox = PgInboxStore::new(
+        runtime.clone(),
+        LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))?,
+    )?;
+    for (id, status) in [
+        ("commit", Status::Committed),
+        ("rollback", Status::InfrastructureTransient),
+        ("unknown", Status::CommitUnknown),
+    ] {
+        let record = support::record(pg::TENANT, id, b"exact")?;
+        let message = message(id, record.canonical_bytes().to_vec())?;
+        let meta = message.metadata();
+        let route = SubscriptionIdentity::new(
+            meta.domain().clone(),
+            meta.route().clone(),
+            meta.contract().clone(),
+        );
+        let binding = verify_ingress(
+            &Validator,
+            ConsumerGroup::parse("audit-test")?,
+            &route,
+            &message,
+        )
+        .map_err(|_| anyhow::anyhow!("fixture ingress rejected"))?;
+        let IdempotencyDisposition::Acquired(claim) = claim_inbox(&inbox, &binding).await? else {
+            anyhow::bail!("expected new claim")
+        };
+        let rolled_back = status == Status::InfrastructureTransient;
+        if status == Status::CommitUnknown {
+            runtime.inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
         }
-        assert_eq!(pg::count(&db.admin,"SELECT count(*) FROM rss_audit.records").await?,2);
-        runtime.close().await;
-        Ok(())
-    }).await
+        let result = PgConsumerTx::receipt_only(
+            runtime.clone(),
+            Effect {
+                capacity: support::budget()?,
+                integrity: integrity.clone(),
+                request: record.clone(),
+                reject: rolled_back,
+            },
+        )
+        .execute(&claim, &message, binding.receipt_intent(), deadline()?)
+        .await;
+        assert_eq!(result.status(), status);
+        let receipt = inbox
+            .read_terminal(execution()?, binding.identity(), deadline()?)
+            .await?;
+        assert_eq!(receipt.is_some(), !rolled_back);
+        if let Some(receipt) = receipt {
+            binding
+                .validate_terminal(receipt)
+                .map_err(|_| anyhow::anyhow!("receipt identity mismatch"))?;
+        }
+        let effects: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.business_changes WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db.admin)
+                .await?;
+        assert_eq!(effects, i64::from(!rolled_back));
+        let row:Option<(i64,Option<i64>,Vec<u8>)>=sqlx::query_as("SELECT position,ledger_sequence,canonical FROM rss_audit.records WHERE source_id='message' AND event_id=$1 AND tenant_id=$2::uuid")
+                .bind(id).bind(pg::TENANT).fetch_optional(&db.admin).await?;
+        assert_eq!(row.is_some(), !rolled_back);
+        #[cfg(feature = "ledger")]
+        {
+            let links:Vec<i64>=sqlx::query_scalar("SELECT seq FROM rss_ledger.entries WHERE tenant_id=$1::uuid AND chain_id='rss.audit.v1' AND record_id=$2")
+                    .bind(pg::TENANT).bind(format!("v1:message:{id}")).fetch_all(&db.admin).await?;
+            assert_eq!(links.len(), usize::from(!rolled_back));
+            assert_eq!(links.as_slice(), row.as_ref().and_then(|r| r.1).as_slice());
+        }
+        if let Some((position, sequence, bytes)) = row {
+            let replay = support::committed(store.append(&record, &c).await)?;
+            assert!(!replay.inserted());
+            assert_eq!(bytes, record.canonical_bytes());
+            assert_eq!(replay.record().position(), u64::try_from(position)?);
+            assert_eq!(
+                replay.record().ledger_sequence(),
+                sequence.map(u64::try_from).transpose()?
+            );
+            assert!(matches!(
+                claim_inbox(&inbox, &binding).await?,
+                IdempotencyDisposition::Terminal(_)
+            ));
+        }
+    }
+    assert_eq!(
+        pg::count(&db.admin, "SELECT count(*) FROM rss_audit.records").await?,
+        2
+    );
+    runtime.close().await;
+    Ok(())
 }

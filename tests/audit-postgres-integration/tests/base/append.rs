@@ -7,38 +7,74 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn borrowed_batch_returns_exact_receipts_and_obeys_its_sqlx_owner() -> anyhow::Result<()> {
-    pg::prove(&[AUDIT],async |db| {
-        let cancel=CancellationToken::new();
-        let c=control(&cancel)?;
-        let store=PgAudit::new(db.writer.clone(),Integrity::Plain,budget()?,&c).await?;
-        let original=record(TENANT,"old",b"content")?;
-        let first=committed(store.append(&original,&c).await)?;
-        let new=record(TENANT,"new",b"body")?;
-        let rows=[new.clone(),original.clone(),new.clone()];
-        let mut tx=pg::begin(&db.writer,TENANT).await?;
-        sqlx::query("INSERT INTO public.business_changes VALUES ('commit')").execute(&mut *tx).await?;
-        let receipts=store.append_batch_in_transaction(&mut tx,store.try_admit(&rows)?,&c).await?;
-        assert_eq!(receipts.iter().map(|r|r.inserted()).collect::<Vec<_>>(),[true,false,false]);
-        assert_eq!(receipts[1].record().position(),first.record().position());
-        assert_eq!(receipts[0].record().position(),receipts[2].record().position());
-        for (actual,input) in receipts.iter().zip(&rows) {
-            assert_eq!(actual.record().prepared().canonical_bytes(),input.canonical_bytes());
-            assert_eq!(actual.record().ledger_sequence(),None);
-        }
-        let state=async || -> anyhow::Result<(i64,i64)> {
-            Ok(sqlx::query_as("SELECT (SELECT count(*) FROM rss_audit.records),(SELECT count(*) FROM public.business_changes)").fetch_one(&db.admin).await?)
-        };
-        assert_eq!(state().await?,(1,0));
-        tx.commit().await?;
-        assert_eq!(state().await?,(2,1));
-        let durable:(i64,i64,Vec<u8>)=sqlx::query_as("SELECT position,recorded_at,canonical FROM rss_audit.records WHERE event_id='new'").fetch_one(&db.admin).await?;
-        assert_eq!(durable,(i64::try_from(receipts[0].record().position())?,new.recorded_at().unix_seconds(),new.canonical_bytes().to_vec()));
-        let mut tx=pg::begin(&db.writer,TENANT).await?;
-        sqlx::query("INSERT INTO public.business_changes VALUES ('abort')").execute(&mut *tx).await?;
-        let mixed=[record(TENANT,"discard",b"x")?,record(TENANT,"old",b"changed")?];
-        assert!(matches!(store.append_batch_in_transaction(&mut tx,store.try_admit(&mixed)?,&c).await,Err(Error::Conflict)));
-        tx.rollback().await?;
-        assert_eq!(state().await?,(2,1));
-        Ok(())
-    }).await
+    pg::prove(&[AUDIT], run).await
+}
+
+async fn run(db: &pg::Database) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let c = control(&cancel)?;
+    let store = PgAudit::new(db.writer.clone(), Integrity::Plain, budget()?, &c).await?;
+    let original = record(TENANT, "old", b"content")?;
+    let first = committed(store.append(&original, &c).await)?;
+    let new = record(TENANT, "new", b"body")?;
+    let rows = [new.clone(), original.clone(), new.clone()];
+    let mut tx = pg::begin(&db.writer, TENANT).await?;
+    sqlx::query("INSERT INTO public.business_changes VALUES ('commit')")
+        .execute(&mut *tx)
+        .await?;
+    let receipts = store
+        .append_batch_in_transaction(&mut tx, store.try_admit(&rows)?, &c)
+        .await?;
+    assert_eq!(
+        receipts.iter().map(|r| r.inserted()).collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    assert_eq!(receipts[1].record().position(), first.record().position());
+    assert_eq!(
+        receipts[0].record().position(),
+        receipts[2].record().position()
+    );
+    for (actual, input) in receipts.iter().zip(&rows) {
+        assert_eq!(
+            actual.record().prepared().canonical_bytes(),
+            input.canonical_bytes()
+        );
+        assert_eq!(actual.record().ledger_sequence(), None);
+    }
+    let state = async || -> anyhow::Result<(i64, i64)> {
+        Ok(sqlx::query_as("SELECT (SELECT count(*) FROM rss_audit.records),(SELECT count(*) FROM public.business_changes)").fetch_one(&db.admin).await?)
+    };
+    assert_eq!(state().await?, (1, 0));
+    tx.commit().await?;
+    assert_eq!(state().await?, (2, 1));
+    let durable: (i64, i64, Vec<u8>) = sqlx::query_as(
+        "SELECT position,recorded_at,canonical FROM rss_audit.records WHERE event_id='new'",
+    )
+    .fetch_one(&db.admin)
+    .await?;
+    assert_eq!(
+        durable,
+        (
+            i64::try_from(receipts[0].record().position())?,
+            new.recorded_at().unix_seconds(),
+            new.canonical_bytes().to_vec()
+        )
+    );
+    let mut tx = pg::begin(&db.writer, TENANT).await?;
+    sqlx::query("INSERT INTO public.business_changes VALUES ('abort')")
+        .execute(&mut *tx)
+        .await?;
+    let mixed = [
+        record(TENANT, "discard", b"x")?,
+        record(TENANT, "old", b"changed")?,
+    ];
+    assert!(matches!(
+        store
+            .append_batch_in_transaction(&mut tx, store.try_admit(&mixed)?, &c)
+            .await,
+        Err(Error::Conflict)
+    ));
+    tx.rollback().await?;
+    assert_eq!(state().await?, (2, 1));
+    Ok(())
 }
