@@ -193,44 +193,44 @@ async fn provenance(
 ) -> anyhow::Result<()> {
     let b = binding(pg::TENANT)?;
     let foreign = runtime(db).await?;
-    for (owner, scope) in [(&foreign, b), (rt, binding(pg::OTHER)?)] {
+    use rss_transactional_messaging::error::MessagingErrorKind::{Invariant, OwnershipLost};
+    for (owner, scope, expected) in [
+        (&foreign, b, Invariant),
+        (rt, binding(pg::OTHER)?, OwnershipLost),
+    ] {
         let t = target(pg::TENANT, "foreign", "denied")?;
-        let entered = std::sync::atomic::AtomicBool::new(false);
-        let rejected = owner
-            .local_tx_with_context(
-                scope,
-                deadline(),
-                (bridge, &t, &entered),
-                |(bridge, t, entered), tx| {
-                    Box::pin(async move {
-                        bridge
-                            .wake_in(
-                                tx,
-                                t,
-                                &ResourceSet::empty(t.scope().tenant()),
-                                entered,
-                                |entered, _| {
-                                    Box::pin(async {
-                                        entered.store(true, std::sync::atomic::Ordering::SeqCst);
-                                        Ok(())
-                                    })
-                                },
-                            )
-                            .await
+        let result = owner
+            .local_tx_with_context(scope, deadline(), (bridge, &t), |(bridge, t), tx| {
+                Box::pin(async move {
+                    let denied: Result<(), PgError> = bridge
+                        .wake_in(
+                            tx,
+                            t,
+                            &ResourceSet::empty(t.scope().tenant()),
+                            (),
+                            |_, _| Box::pin(async { Err(PgError::EffectInvariant) }),
+                        )
+                        .await;
+                    assert!(matches!(denied, Err(error) if error.kind() == expected && !matches!(error, PgError::EffectInvariant)));
+                    // A server error would have aborted the original transaction.
+                    tx.with_connection(|conn| {
+                        Box::pin(async move {
+                            sqlx::query_scalar::<_, i32>("SELECT 1")
+                                .fetch_one(conn)
+                                .await
+                        })
                     })
-                },
-            )
+                    .await
+                })
+            })
             .await;
-        assert!(rejected.fold(
-            |_| false,
-            |_| false,
-            |_| true,
-            |_| false,
-            |_| false,
-            |_| true
-        ));
-        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(result.fold(Ok, Err, Err, Err, Err, Err)?, 1);
     }
+    let denied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rss_reconcile.targets WHERE reconciler='foreign'")
+            .fetch_one(&db.admin)
+            .await?;
+    assert_eq!(denied, 0);
     foreign.close().await;
     Ok(())
 }

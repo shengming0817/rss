@@ -6,6 +6,8 @@ owns_containers = true
 role = "measurement"
 no_default_features = true
 */
+#[path = "measurement/diagnostics.rs"]
+mod diagnostics;
 #[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 pub mod support;
@@ -79,6 +81,7 @@ async fn seed(
         sqlx::query("INSERT INTO rss_reconcile.target_resources(tenant_id,reconciler,entity,resource)
             SELECT tenant_id,reconciler,entity,'hot' FROM rss_reconcile.targets WHERE reconciler='measure' AND entity LIKE 'prefix-%'").execute(&mut *tx).await?;
     }
+    sqlx::raw_sql("ANALYZE rss_reconcile.targets; ANALYZE rss_reconcile.target_resources; ANALYZE rss_reconcile.resources; ANALYZE rss_reconcile.scans").execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(head.scope().clone())
 }
@@ -89,7 +92,7 @@ struct Sample {
     empty: u64,
     claims: u64,
     first: Option<Duration>,
-    complete_windows: u64,
+    no_more_responses: u64,
 }
 
 #[tokio::test]
@@ -105,13 +108,17 @@ async fn fixed_queue() -> anyhow::Result<()> {
         "invalid baseline SHA"
     );
     ensure!(
-        load.prefix <= 10000
+        load.prefix <= 100_000
             && load.independent <= 64
             && load.calls_per_worker.get() <= 2048
             && cfg.workers.get() <= 4
             && (1..=1024).contains(&cfg.claim_limit)
             && (1..=4096).contains(&cfg.scan_budget),
         "load outside fixture bounds"
+    );
+    ensure!(
+        load.independent > 0 || cfg.workers.get() == 1,
+        "empty-window measurement needs a single scanner"
     );
     pg::prove(&[SCHEMA], async |db| measure(db, &recipe, &raw).await).await
 }
@@ -155,7 +162,7 @@ async fn measure(db: &pg::Database, recipe: &Recipe, raw: &str) -> anyhow::Resul
             for _ in 0..calls {
                 let page = store.claim_due(&scope, limit, scan, LEASE, &c).await?;
                 s.calls += 1;
-                s.complete_windows += u64::from(!page.more);
+                s.no_more_responses += u64::from(!page.more);
                 s.empty += u64::from(page.claims.is_empty());
                 for claim in page.claims {
                     ensure!(
@@ -176,7 +183,7 @@ async fn measure(db: &pg::Database, recipe: &Recipe, raw: &str) -> anyhow::Resul
         total.calls += s.calls;
         total.empty += s.empty;
         total.claims += s.claims;
-        total.complete_windows += s.complete_windows;
+        total.no_more_responses += s.no_more_responses;
         total.first = total.first.into_iter().chain(s.first).min();
     }
     let elapsed = budget.control().elapsed() - start;
@@ -188,17 +195,20 @@ async fn measure(db: &pg::Database, recipe: &Recipe, raw: &str) -> anyhow::Resul
     .await?;
     ensure!(
         if load.independent == 0 {
-            total.claims == 0 && total.complete_windows > 0
+            total.claims == 0 && total.no_more_responses > 0
         } else {
             total.claims > 0
         },
         "workload did not reach its expected result"
     );
+    sqlx::raw_sql("TRUNCATE rss_reconcile.target_resources,rss_reconcile.resources,rss_reconcile.targets,rss_reconcile.scans; ALTER SEQUENCE rss_reconcile.queue_tickets RESTART").execute(&db.admin).await?;
+    seed(db, &store, load, &budget.control()).await?;
+    let diagnostic = diagnostics::first(db, load, cfg).await?;
     println!(
         "{}",
         json!({"recipe":serde_json::from_str::<serde_json::Value>(raw)?,"calls":total.calls,"empty":total.empty,
-            "claims":total.claims,"complete_windows":total.complete_windows,"first_claim_us":total.first.map(|v|v.as_micros()),
-            "elapsed_us":elapsed.as_micros(),"cluster_wal_bytes":wal})
+            "claims":total.claims,"no_more_responses":total.no_more_responses,"first_claim_us":total.first.map(|v|v.as_micros()),
+            "elapsed_us":elapsed.as_micros(),"cluster_wal_bytes":wal,"single_scanner_to_first_result":diagnostic})
     );
     Ok(())
 }

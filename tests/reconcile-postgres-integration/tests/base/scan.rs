@@ -42,6 +42,7 @@ async fn claim_cold(
         let page = store.claim_due(cold.scope(), 1, 1, LEASE, c).await?;
         if let Some(found) = page.claims.into_iter().next() {
             assert_eq!(found.target(), cold);
+            assert!(!page.more, "the cold ticket ends the original window");
             store.finish(&found, Completion::Converged, c).await?;
             return Ok(());
         }
@@ -84,4 +85,75 @@ async fn seed_window(
     let cold = target(pg::TENANT, "page", "cold")?;
     wake(store, &cold, &[], c).await?;
     Ok((head, cold))
+}
+
+#[tokio::test]
+async fn hot_and_future_prefixes_can_reach_an_off_cursor_due_sample() -> anyhow::Result<()> {
+    pg::prove(&[SCHEMA], off_cursor_samples).await
+}
+
+async fn off_cursor_samples(db: &pg::Database) -> anyhow::Result<()> {
+    let budget = Budget::default();
+    let c = budget.control();
+    let store = PgStore::new(db.writer.clone(), &c).await?;
+    let holder = target(pg::TENANT, "holder", "active")?;
+    wake(&store, &holder, &["busy"], &c).await?;
+    let _live = claim(&store, &holder, &c).await?;
+    let scan_version = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM rss_reconcile.scans WHERE reconciler='holder'",
+        )
+    };
+    let before = scan_version().fetch_one(&db.admin).await?;
+    let empty = store.claim_due(holder.scope(), 1, 2, LEASE, &c).await?;
+    assert!(empty.claims.is_empty() && !empty.more);
+    assert_eq!(scan_version().fetch_one(&db.admin).await?, before);
+    let hot = sample_queue(db, &store, "hot", &c).await?;
+    // Two budget positions cannot reach the three distant tickets by walking the prefix.
+    let page = store.claim_due(hot.scope(), 1, 2, LEASE, &c).await?;
+    assert_eq!(
+        page.claims.iter().map(|x| x.target()).collect::<Vec<_>>(),
+        [&hot]
+    );
+    retry_sample_after_unlock(db, &store, &c).await
+}
+
+async fn retry_sample_after_unlock(
+    db: &pg::Database,
+    store: &PgStore,
+    c: &rss_reconcile::Control<'_, Clock>,
+) -> anyhow::Result<()> {
+    let future = sample_queue(db, store, "future", c).await?;
+    sqlx::query("UPDATE rss_reconcile.targets SET next_run=now()+interval '1 day' WHERE reconciler='future' AND entity LIKE 'prefix-%'").execute(&db.admin).await?;
+    let mut lock = db.admin.begin().await?;
+    sqlx::query("SELECT entity FROM rss_reconcile.targets WHERE reconciler='future' AND entity='sample-a' FOR UPDATE").fetch_one(&mut *lock).await?;
+    let skipped = store.claim_due(future.scope(), 1, 1, LEASE, c).await?;
+    assert!(skipped.claims.is_empty() && skipped.more);
+    lock.rollback().await?;
+    let resumed = store.claim_due(future.scope(), 1, 1, LEASE, c).await?;
+    assert_eq!(
+        resumed
+            .claims
+            .iter()
+            .map(|x| x.target())
+            .collect::<Vec<_>>(),
+        [&future]
+    );
+    Ok(())
+}
+
+async fn sample_queue(
+    db: &pg::Database,
+    store: &PgStore,
+    scope: &str,
+    c: &rss_reconcile::Control<'_, Clock>,
+) -> anyhow::Result<rss_reconcile::Target> {
+    for id in ["prefix-a", "prefix-b", "prefix-c", "prefix-d"] {
+        wake(store, &target(pg::TENANT, scope, id)?, &["busy"], c).await?;
+    }
+    for id in ["sample-a", "sample-b", "sample-c"] {
+        wake(store, &target(pg::TENANT, scope, id)?, &[], c).await?;
+    }
+    sqlx::query("UPDATE rss_reconcile.targets SET next_run=now()-interval '1 day' WHERE reconciler=$1 AND entity LIKE 'sample-%'").bind(scope).execute(&db.admin).await?;
+    target(pg::TENANT, scope, "sample-a")
 }

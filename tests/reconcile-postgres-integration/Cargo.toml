@@ -30,6 +30,8 @@ sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"
 testkit = { path = "../../crates/testkit", features = ["containers"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [[test]]
 name = "suite"

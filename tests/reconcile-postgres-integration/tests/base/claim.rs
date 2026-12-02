@@ -16,7 +16,6 @@ async fn takeover(db: &pg::Database) -> anyhow::Result<()> {
     let t = target(pg::TENANT, "takeover", "row")?;
     wake(&a, &t, &["shared"], &c).await?;
     let old = compete(&a, &b, &t, &c).await?;
-    a.renew(&old, Duration::from_secs(4), &c).await?;
     expire_during_write(db, &a, &b, &old, &c).await?;
     let fresh = claim(&b, &t, &c).await?;
     assert!(fresh.epoch() > old.epoch());
@@ -48,7 +47,9 @@ async fn expire_during_write(
     old: &rss_reconcile_postgres::PgClaim,
     c: &rss_reconcile::Control<'_, Clock>,
 ) -> anyhow::Result<()> {
-    let t = old.target();
+    let rival = target(pg::TENANT, "another-scope", "rival")?;
+    wake(b, &rival, &["shared"], c).await?;
+    a.renew(old, Duration::from_secs(4), c).await?;
     let (entered, inside) = tokio::sync::oneshot::channel();
     let (resume, resumed) = tokio::sync::oneshot::channel();
     let write = a.protect(old, c, Some((entered, resumed)), |signals, tx| {
@@ -75,12 +76,13 @@ async fn expire_during_write(
         // Use the actual database lease deadline while the first backend still owns the row lock.
         sqlx::query("SELECT pg_sleep(GREATEST(0,extract(epoch FROM lease_until-clock_timestamp())::float8)) FROM rss_reconcile.targets WHERE entity='row'")
                 .fetch_one(&db.admin).await?;
-        assert!(
-            b.claim_due(t.scope(), 1, 1, LEASE, c)
-                .await?
-                .claims
-                .is_empty()
-        );
+        for scope in [old.target().scope(), rival.scope()] {
+            let page = b.claim_due(scope, 1, 1, LEASE, c).await?;
+            anyhow::ensure!(
+                page.claims.is_empty(),
+                "a live transaction lost its row or resource lock"
+            );
+        }
         resume
             .send(())
             .map_err(|()| anyhow::anyhow!("protected writer stopped"))?;
@@ -89,6 +91,8 @@ async fn expire_during_write(
     let (expired, competing) = tokio::join!(write, compete);
     competing?;
     assert_fenced(expired);
+    let claimed = claim(b, &rival, c).await?;
+    b.finish(&claimed, Completion::Converged, c).await?;
     assert_eq!(
         pg::count(
             &db.admin,
@@ -162,7 +166,11 @@ async fn commit_current(
         })
         .await?;
     assert!(matches!(applied, ReconcileStep::Ready(())));
+    // Wake arrives after the protected effect but before the worker settles its old view.
+    wake(b, fresh.target(), &["shared"], c).await?;
     b.finish(fresh, Completion::Converged, c).await?;
+    let reawakened = claim(b, fresh.target(), c).await?;
+    b.finish(&reawakened, Completion::Converged, c).await?;
     let effects: Vec<String> = sqlx::query_scalar("SELECT id FROM public.business_changes")
         .fetch_all(&db.admin)
         .await?;
