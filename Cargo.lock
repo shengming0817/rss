@@ -1577,6 +1577,7 @@ dependencies = [
  "sqlx",
  "testkit",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

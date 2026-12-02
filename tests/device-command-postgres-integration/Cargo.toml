@@ -20,4 +20,5 @@ rss-transactional-messaging.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync"] }
