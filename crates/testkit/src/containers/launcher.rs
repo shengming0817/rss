@@ -94,6 +94,7 @@ async fn execute(
     let mut child = tokio::process::Command::new(&command[0])
         .args(&command[1..])
         .env("RSS_TEST_FIXTURES", path)
+        .env_remove("RSS_TEST_LAUNCH_RESULT")
         .process_group(0)
         .kill_on_drop(true)
         .spawn()?;

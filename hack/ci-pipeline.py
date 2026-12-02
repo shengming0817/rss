@@ -346,7 +346,7 @@ def generated_output(path):
         return True
     return bool(re.fullmatch(r'build/(?:workspace|(?:amqp|kafka|providers)-risk-\d+)\.tar\.zst|'
                              r'build/(?:objects/[^/]+|profiles/[^/]+\.profraw)|'
-                             r'results/[^/]+/(?:result\.json|fixture[^/]*\.json|fixture-metrics\.incomplete|fixture-metrics/[^/]+\.jsonl|'
+                             r'results/[^/]+/(?:result\.json|fixture-summary\.json|fixture-metrics/\d+\.incomplete|fixture-metrics/\d+/[^/]+\.jsonl|'
                              r'profiles/\d+/[^/]+\.profraw)|coverage/.+', name))
 
 
@@ -508,11 +508,12 @@ def run_group(group, bundle, manifest, manifest_digest):
         shutil.rmtree(output)
     profiles = output / 'profiles'
     profiles.mkdir(parents=True)
-    env = os.environ | {'RSS_TEST_METRICS_DIR': str(output / 'fixture-metrics')}
+    env = os.environ.copy()
     for key in list(env):
         if key.startswith(('__CARGO_LLVM_COV', 'CARGO_LLVM_COV')) or key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
             env.pop(key)
-    env.pop('RSS_TEST_FIXTURES', None)
+    for key in ('RSS_TEST_FIXTURES', 'RSS_TEST_LAUNCH_RESULT', 'RSS_TEST_METRICS_DIR', 'RSS_TEST_RUN_ID'):
+        env.pop(key, None)
     env.pop('CI_MEASUREMENT', None)
     start = time.monotonic()
     batches = manifest['groups'][group]
@@ -549,33 +550,27 @@ def run_group(group, bundle, manifest, manifest_digest):
                 command += ['--run-ignored', 'only']
             if group != 'unit':
                 command += ['--test-threads', '1']
-            receipt = output / f'fixture-{i}.json'
-            env.update(RSS_TEST_RUN_ID=f'rss-{uuid.uuid4().hex}', RSS_TEST_LAUNCH_RESULT=str(receipt))
+            receipt = bundle / f'fixture-{i}.json'
+            batch_env = env.copy()
             if batch['launcher']:
                 phase = 'launcher-setup'
+                batch_env.update(RSS_TEST_RUN_ID=f'rss-{uuid.uuid4().hex}', RSS_TEST_LAUNCH_RESULT=str(receipt),
+                                 RSS_TEST_METRICS_DIR=str(output / 'fixture-metrics' / str(i)))
                 launcher = bundle / 'rss-test-launcher'
                 launcher.chmod(0o755)
                 command = [str(launcher), *batch['brokers'], '--', *command]
-            batch_env = env.copy()
             if batch['role'] == 'measurement':
                 batch_env['CI_MEASUREMENT'] = json.dumps(manifest['plan']['measurement'], allow_nan=False)
             if not batch['launcher']:
                 # Testkit rejects an empty run label before starting a container or creating a bridge.
                 batch_env['RSS_TEST_RUN_ID'] = ''
-            status = run(command, env=batch_env)
-            outcome['exit'] = status
-            if batch['launcher']:
-                try:
-                    outcome['fixture'] = ci_evidence.fixture_receipt(receipt)
-                except (OSError, ValueError):
-                    outcome['receipt_error'] = 'missing-or-invalid'
-            fixture = outcome['fixture']
-            if not fixture or fixture['preparation'] != 'failed':
-                for entry in outcome['entries']:
-                    entry['status'] = 'unconfirmed'
-                outcome['junit_error'] = ci_evidence.record_junit(report, outcome['entries'])
+            try:
+                outcome['exit'] = run(command, env=batch_env)
+            finally:
+                # An interrupted runner may already have persisted a fixture receipt or partial test report.
+                ci_evidence.reconcile(batch, outcome, receipt, report)
             if not ci_evidence.batch_passed(batch, outcome):
-                code = status or code or 2
+                code = outcome['exit'] or code or 2
     except KeyboardInterrupt:
         code, error = None, 'cancelled'
     except (OSError, ValueError):
@@ -588,18 +583,21 @@ def run_group(group, bundle, manifest, manifest_digest):
             profile_error = True
     write(output / 'result.json', dict(group=group, manifest=manifest_digest, exit=code, execution_error=error,
           batches=outcomes, profile_error=profile_error, seconds=time.monotonic()-start))
+    for i, outcome in enumerate(outcomes):
+        for field in ('receipt_error', 'junit_error'):
+            if problem := outcome.get(field):
+                print(f"ci: group={group} batch={i} archive={outcome['archive']} role={outcome['role']} "
+                      f"{field}={problem}; see {output / 'result.json'}", file=sys.stderr)
     if error == 'cancelled':
         raise KeyboardInterrupt
-    fixture_summary(output)
+    fixture_summary(output, [i for i, batch in enumerate(batches) if batch['launcher']])
     return 2 if (error and code is None) or profile_error else code
 
 
-def fixture_summary(output):
-    """Optional diagnostics only; never change the already persisted verdict."""
+def fixture_totals(folder):
     totals = {}
     complete = True
     records = 0
-    folder = output / 'fixture-metrics'
     try:
         complete = not folder.with_suffix('.incomplete').exists()
         files = sorted(folder.iterdir())
@@ -634,9 +632,24 @@ def fixture_summary(output):
                 complete = False
     except OSError:
         complete = False
-    status = 'complete' if complete and records else 'incomplete'
-    value = {'status': status, 'records': records,
-             'totals': [dict(zip(('provider', 'phase', 'outcome'), key)) | value for key, value in sorted(totals.items())]}
+    return dict(complete=bool(complete and records), records=records, totals=totals)
+
+
+def fixture_summary(output, batch_indices):
+    """Optional diagnostics only; never change the already persisted verdict."""
+    totals, batches = {}, []
+    for i in batch_indices:
+        metrics = fixture_totals(output / 'fixture-metrics' / str(i))
+        batches.append(dict(batch=i, complete=metrics['complete'], records=metrics['records']))
+        for key, row in metrics['totals'].items():
+            target = totals.setdefault(key, {'seconds': 0, 'starts': 0, 'attempts': 0})
+            for field, number in row.items():
+                target[field] += number
+    status = 'not-applicable'
+    if batches:
+        status = 'complete' if all(b['complete'] for b in batches) else 'incomplete'
+    value = {'status': status, 'batches': batches, 'records': sum(b['records'] for b in batches),
+             'totals': [dict(zip(('provider', 'phase', 'outcome'), key)) | row for key, row in sorted(totals.items())]}
     try:
         write(output / 'fixture-summary.json', value)
         summary = f'Fixture metrics ({status}): ' + json.dumps(value, allow_nan=False)
@@ -644,7 +657,7 @@ def fixture_summary(output):
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
                 stream.write(summary + '\n')
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         print('::warning::fixture diagnostic output unavailable', file=sys.stderr)
     if status == 'incomplete':
         print('::warning::fixture metrics incomplete; raw files retained', file=sys.stderr)

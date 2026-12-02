@@ -10,7 +10,7 @@ def planned_entries(batch):
 def record_junit(path, entries):
     """Only persist identities and verdicts. Test output can contain fixture credentials."""
     expected = {(entry['binary'], entry['name']): entry for entry in entries}
-    seen = set()
+    verdicts = {}
     try:
         root = ET.parse(path).getroot()
         if root.tag != 'testsuites':
@@ -19,19 +19,22 @@ def record_junit(path, entries):
             for case in suite.findall('testcase'):
                 # ref: nextest 0.9.137 reporter/aggregator/junit.rs, TestFinished.
                 key = (case.get('classname'), case.get('name'))
-                if key not in expected or key in seen or key[0] != suite.get('name'):
+                if key not in expected or key in verdicts or key[0] != suite.get('name'):
                     raise ValueError('unexpected or duplicate JUnit entry')
-                seen.add(key)
                 if case.find('skipped') is not None:
                     verdict = 'not-run'
+                elif (error := case.find('error')) is not None and error.get('type') == 'execution failure':
+                    verdict = 'execution-error'
                 elif case.find('failure') is not None or case.find('error') is not None:
                     verdict = 'failed'
                 else:
                     verdict = 'passed'
-                expected[key]['status'] = verdict
+                verdicts[key] = verdict
     except (ET.ParseError, OSError, ValueError):
         return 'missing-or-invalid'
-    if seen != expected.keys():
+    for key, verdict in verdicts.items():
+        expected[key]['status'] = verdict
+    if verdicts.keys() != expected.keys():
         return 'incomplete'
     return None
 
@@ -49,6 +52,19 @@ def fixture_receipt(path):
     raise ValueError('inconsistent launcher receipt')
 
 
+def reconcile(batch, outcome, receipt, report):
+    if batch['launcher']:
+        try:
+            outcome['fixture'] = fixture_receipt(receipt)
+        except (OSError, ValueError):
+            outcome['receipt_error'] = 'missing-or-invalid'
+    if outcome['fixture'] and outcome['fixture']['preparation'] == 'failed':
+        return
+    for entry in outcome['entries']:
+        entry['status'] = 'unconfirmed'
+    outcome['junit_error'] = record_junit(report, outcome['entries'])
+
+
 def batch_passed(batch, outcome):
     if (outcome['archive'] != batch['archive'] or outcome['role'] != batch['role']
             or type(outcome['exit']) is not int or outcome['exit'] != 0
@@ -56,6 +72,8 @@ def batch_passed(batch, outcome):
         return False
     fixture = outcome['fixture']
     if batch['launcher']:
+        if not isinstance(fixture, dict) or type(fixture.get('child_exit')) is not int:
+            return False
         if fixture != dict(preparation='ready', execution_error=None, child_exit=0, cleanup='success'):
             return False
     elif fixture is not None:

@@ -212,6 +212,8 @@ class ConsumerProof(unittest.TestCase):
             (root/'.gitignore').write_text('/target/\n__pycache__/\n')
             (root/'Cargo.toml').write_text('[package]\nname="roles-integration"\nversion="0.1.0"\nedition="2024"\n')
             (root/'tests').mkdir()
+            (root/'.config').mkdir()
+            (root/'.config/nextest.toml').write_text('[profile.risk]\narchive.include=[]\n')
             roles = ('regular', 'scale', 'measurement', 'child')
             header = ''.join(f'[[risk_group]]\nid="group.{role}"\nowner_package="roles-integration"\n'
                              f'namespace="{role}"\nrole="{role}"\n' for role in roles)

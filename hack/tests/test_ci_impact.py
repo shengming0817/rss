@@ -792,6 +792,8 @@ pub use cases::shared::Original;
                 "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
+            "tests/mqtt-integration/tests/scenarios/outbox_wire.rs": {"mqtt"},
+            "tests/mqtt-integration/tests/scenarios/restart.rs": {"mqtt"},
             "tests/webhook-integration/tests/postgres.rs": {"webhook"},
             "tests/identity-oidc-integration/tests/cases/jwks_rotation.rs": {"identity-oidc"},
         }
@@ -802,7 +804,9 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
-        for source, expected in [('tests/webhook-integration/tests/postgres.rs', {'webhook.postgres','webhook.examples'}),
+        for source, expected in [('tests/mqtt-integration/tests/scenarios/outbox_wire.rs', {'mqtt.outbox-wire'}),
+                                 ('tests/mqtt-integration/tests/scenarios/restart.rs', {'mqtt.restart'}),
+                                 ('tests/webhook-integration/tests/postgres.rs', {'webhook.postgres','webhook.examples'}),
                                  ('tests/identity-oidc-integration/tests/cases/jwks_rotation.rs', {'oidc.cache','oidc.jwks_rotation'})]:
             self.assertEqual({groups[k]['id'] for k, rows in events.items() if any(e['changed_input'] == source for e in rows)}, expected)
         self.assertTrue(any(groups[key]["id"] == "mqtt.examples" and any(e["changed_input"] == "crates/mqtt/src/outbox.rs" for e in rows)
