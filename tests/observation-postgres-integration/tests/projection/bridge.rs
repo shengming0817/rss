@@ -11,7 +11,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("rss_projection", rss_projection_postgres::MIGRATION_SQL),
 ];
 const DEFINITION: DefinitionIdentity = DefinitionIdentity::new([42; 32]);
-pub struct Facts(pub Arc<PgSource<Clock, LocalPages>>);
+pub struct Facts(pub Arc<PgSource<TestClock, LocalPages>>);
 impl PgEffect for Facts {
     type Item = EventWith<VerifiedObservation>;
     const ISOLATION: EffectIsolation = EffectIsolation::ReadCommitted;
@@ -60,13 +60,13 @@ impl PgEffect for Facts {
     }
 }
 pub struct Bridge {
-    pub source: Arc<PgSource<Clock, LocalPages>>,
+    pub source: Arc<PgSource<TestClock, LocalPages>>,
     pub projection: rss_projection_postgres::PgStore,
     pub scope: ProjectionScope,
 }
 impl Bridge {
     pub async fn open(pool: sqlx::PgPool, control: &Control<'_, Budget>) -> anyhow::Result<Self> {
-        let obs = Arc::new(PgStore::new(pool.clone(), Clock, deadline()).await?);
+        let obs = Arc::new(PgStore::new(pool.clone(), TestClock, deadline()).await?);
         let source = Arc::new(source(obs, pg::TENANT, Batch::MAX_ENCODED_BYTES)?.into_local());
         let scope = ProjectionScope::new(source.scope().clone(), "observation", "v1")?;
         let projection = rss_projection_postgres::PgStore::new(pool, control).await?;

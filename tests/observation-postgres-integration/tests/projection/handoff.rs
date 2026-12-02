@@ -14,7 +14,7 @@ async fn staged_gate(
         .await?;
     Ok(gate)
 }
-async fn seed(db: &pg::Database) -> anyhow::Result<(PgStore<Clock>, Scope)> {
+async fn seed(db: &pg::Database) -> anyhow::Result<(PgStore<TestClock>, Scope)> {
     let store = store(db).await?;
     let live = scope(pg::TENANT, "live", "one")?;
     let old = scope(pg::TENANT, "retired", "one")?;
@@ -50,14 +50,7 @@ async fn release_between_callbacks_rolls_back_the_first_fact() -> anyhow::Result
         retire(&store, &old, 1).await?;
         let maint = maintenance(db).await?;
         let cutoff = eligible(db).await?;
-        let time = Budget::default();
-        let c = time.control();
-        let bridge = Bridge::open(db.writer.clone(), &c).await?;
-        bridge.initialize(&c).await?;
-        let mut gate = staged_gate(db).await?;
-        let pid = barrier::pid(&mut gate).await?;
-        let expire = async {
-            barrier::waiting(&db.admin, pid, None).await?;
+        check_mid_page_change(db, rss_projection::ErrorKind::HistoryExpired, async {
             let outcome = maint
                 .reclaim(
                     grant(&old, cutoff, 2)?,
@@ -66,25 +59,116 @@ async fn release_between_callbacks_rolls_back_the_first_fact() -> anyhow::Result
                 )
                 .await?;
             assert_eq!(outcome.reclaimed, 1);
-            gate.rollback().await?;
             anyhow::Ok(())
-        };
-        let session = bridge.session(&c).await?;
-        let limit = rss_projection::RunLimit::new(page(2)?, 2)?;
-        let (report, ()) = tokio::try_join!(
-            async {
-                anyhow::Ok(rss_projection::run_batched(&*bridge.source, &session, &c, limit).await)
-            },
-            expire
+        })
+        .await?;
+        Ok(maint.close(deadline()).await?)
+    })
+    .await
+}
+
+async fn check_mid_page_change(
+    db: &pg::Database,
+    kind: rss_projection::ErrorKind,
+    change_row: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let time = Budget::default();
+    let c = time.control();
+    let bridge = Bridge::open(db.writer.clone(), &c).await?;
+    bridge.initialize(&c).await?;
+    let mut gate = staged_gate(db).await?;
+    let pid = barrier::pid(&mut gate).await?;
+    let change = async {
+        barrier::waiting(&db.admin, pid, None).await?;
+        change_row.await?;
+        gate.rollback().await?;
+        anyhow::Ok(())
+    };
+    let session = bridge.session(&c).await?;
+    let limit = rss_projection::RunLimit::new(page(2)?, 2)?;
+    let (report, ()) = tokio::try_join!(
+        async {
+            anyhow::Ok(rss_projection::run_batched(&*bridge.source, &session, &c, limit).await)
+        },
+        change
+    )?;
+    let error = report
+        .into_result()
+        .err()
+        .context("operation unexpectedly succeeded")?;
+    assert_eq!(error.kind(), kind);
+    assert_eq!(
+        error.diagnostic().map(|d| (d.phase(), d.position())),
+        Some((Phase::Restore, Some(Position::new(2)?)))
+    );
+    assert_unsettled(db).await
+}
+
+#[tokio::test]
+async fn changed_current_body_rolls_back_and_repair_allows_replay() -> anyhow::Result<()> {
+    pg::prove(SCHEMAS, async |db| {
+        seed(db).await?;
+        let raw: Vec<u8> =
+            sqlx::query_scalar("SELECT raw FROM rss_observation.batches WHERE log_position=2")
+                .fetch_one(&db.admin)
+                .await?;
+        check_mid_page_change(db, rss_projection::ErrorKind::Rejected, async {
+            sqlx::query(
+                "UPDATE rss_observation.batches SET raw=decode('00','hex') WHERE log_position=2",
+            )
+            .execute(&db.admin)
+            .await?;
+            Ok(())
+        })
+        .await?;
+        sqlx::query("UPDATE rss_observation.batches SET raw=$1 WHERE log_position=2")
+            .bind(raw)
+            .execute(&db.admin)
+            .await?;
+        assert_eq!(replay(db.writer.clone()).await?.applied, 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fixed_snapshot_rejects_borrowed_resolution() -> anyhow::Result<()> {
+    pg::prove(SCHEMAS, async |db| {
+        seed(db).await?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                db.writer
+                    .connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("default_transaction_isolation", "repeatable\\ read")]),
+            )
+            .await?;
+        let timer = Budget::default();
+        let control = timer.control();
+        let bridge = Bridge::open(pool.clone(), &control).await?;
+        let items = events(
+            bridge
+                .source
+                .read(bridge.source.scope(), None, page(1)?, &control)
+                .await?,
         )?;
-        let error = report.into_result().unwrap_err();
-        assert_eq!(error.kind(), rss_projection::ErrorKind::HistoryExpired);
-        assert_eq!(
-            error.diagnostic().map(|d| (d.phase(), d.position())),
-            Some((Phase::Restore, Some(Position::new(2)?)))
-        );
-        assert_unsettled(db).await?;
-        maint.close(deadline()).await?;
+        let item = items
+            .into_iter()
+            .next()
+            .context("missing local observation")?;
+        let source = bridge.source.clone();
+        let result = bridge
+            .projection
+            .local_tx(bridge.source.scope(), &control, move |tx| {
+                Box::pin(async move { Ok(source.resolve_in_transaction(tx, &item).await) })
+            })
+            .await?;
+        let err = result.err().context("accepted fixed snapshot")?;
+        assert_eq!(err.kind(), rss_projection::ErrorKind::InvalidInput);
+        assert_eq!(err.diagnostic().map(|d| d.phase()), Some(Phase::Admission));
+        pool.close().await;
         Ok(())
     })
     .await

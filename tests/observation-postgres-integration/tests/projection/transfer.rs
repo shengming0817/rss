@@ -84,7 +84,7 @@ pub async fn sample(
     let pg = rss_projection_postgres::PgStore::new(db.writer.clone(), &c).await?;
     let initial = rss(measure).await?;
     let before = transmitted(id).await?;
-    let start = Clock.now();
+    let start = TestClock.now();
     let (loaded, held, logical) = match mode {
         "reference" => {
             let items = try_join_all((0..pages).map(|_| async {
@@ -93,10 +93,7 @@ pub async fn sample(
             .await?;
             let loaded = transmitted(id).await?;
             let held = rss(measure).await?;
-            let mut bytes = 0;
-            for item in items.iter().flatten() {
-                bytes += src.resolve(item, &c).await?.record().batch().encode().len() as u64;
-            }
+            let bytes = reference_bytes(&src, &items, &c).await?;
             (loaded, held, bytes)
         }
         "local" => {
@@ -107,22 +104,12 @@ pub async fn sample(
             .await?;
             let loaded = transmitted(id).await?;
             let held = rss(measure).await?;
-            let mut bytes = 0;
-            for item in items.iter().flatten() {
-                let item = item.clone();
-                let resolve = src.clone();
-                let record = pg
-                    .local_tx(src.scope(), &c, move |tx| {
-                        Box::pin(async move { Ok(resolve.resolve_in_transaction(tx, &item).await) })
-                    })
-                    .await??;
-                bytes += record.record().batch().encode().len() as u64;
-            }
+            let bytes = local_bytes(&src, &pg, &items, &c).await?;
             (loaded, held, bytes)
         }
         _ => anyhow::bail!("unsupported resolution mode"),
     };
-    let elapsed = Clock.now() - start;
+    let elapsed = TestClock.now() - start;
     let after = transmitted(id).await?;
     Ok(Sample {
         source_bytes: loaded.checked_sub(before).context("server counter reset")?,
@@ -131,4 +118,36 @@ pub async fn sample(
         rss: [initial, held, rss(measure).await?],
         elapsed,
     })
+}
+
+async fn reference_bytes(
+    src: &rss_observation_postgres::PgSource<TestClock>,
+    items: &[Vec<rss_projection::Event>],
+    c: &rss_projection::Control<'_, Budget>,
+) -> anyhow::Result<u64> {
+    let mut bytes = 0;
+    for item in items.iter().flatten() {
+        bytes += src.resolve(item, c).await?.record().batch().encode().len() as u64;
+    }
+    Ok(bytes)
+}
+
+async fn local_bytes(
+    src: &Arc<rss_observation_postgres::PgSource<TestClock, rss_observation_postgres::LocalPages>>,
+    pg: &rss_projection_postgres::PgStore,
+    items: &[Vec<rss_projection::EventWith<rss_observation_postgres::VerifiedObservation>>],
+    c: &rss_projection::Control<'_, Budget>,
+) -> anyhow::Result<u64> {
+    let mut bytes = 0;
+    for item in items.iter().flatten() {
+        let item = item.clone();
+        let resolve = src.clone();
+        let record = pg
+            .local_tx(src.scope(), c, move |tx| {
+                Box::pin(async move { Ok(resolve.resolve_in_transaction(tx, &item).await) })
+            })
+            .await??;
+        bytes += record.record().batch().encode().len() as u64;
+    }
+    Ok(bytes)
 }

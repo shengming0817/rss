@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 #[tokio::test]
 async fn final_allocation_drains_admission_and_rollback_reopens_the_slot() -> anyhow::Result<()> {
     pg::prove(&[SCHEMA], async |db| {
@@ -47,7 +48,12 @@ async fn final_allocation_drains_admission_and_rollback_reopens_the_slot() -> an
             async { anyhow::Ok(store.receive(&final_batch, deadline()).await) },
             cancel
         )?;
-        assert_eq!(out.unwrap_err().kind(), ErrorKind::Deadline);
+        assert_eq!(
+            out.err()
+                .context("operation unexpectedly succeeded")?
+                .kind(),
+            ErrorKind::Deadline
+        );
         assert_eq!(
             pg::count(
                 &db.admin,
@@ -78,7 +84,12 @@ async fn final_allocation_drains_admission_and_rollback_reopens_the_slot() -> an
             for body in [Body::Partial(vec![]), Body::Snapshot(vec![])] {
                 let input = report(scope, "closed", 3, body)?;
                 assert_eq!(
-                    store.receive(&input, deadline()).await.unwrap_err().kind(),
+                    store
+                        .receive(&input, deadline())
+                        .await
+                        .err()
+                        .context("operation unexpectedly succeeded")?
+                        .kind(),
                     ErrorKind::Invariant
                 );
                 assert!(matches!(

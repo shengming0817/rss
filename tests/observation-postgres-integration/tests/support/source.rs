@@ -12,14 +12,14 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            start: Clock.now(),
+            start: TestClock.now(),
             cancel: CancellationToken::new(),
         }
     }
 }
 impl Timer for Budget {
     fn now(&self) -> Duration {
-        Clock.now() - self.start
+        TestClock.now() - self.start
     }
     async fn sleep_until(&self, end: Duration) {
         tokio::time::sleep_until((self.start + end).into()).await
@@ -31,10 +31,10 @@ impl Budget {
     }
 }
 pub fn source(
-    store: Arc<PgStore<Clock>>,
+    store: Arc<PgStore<TestClock>>,
     tenant: &str,
     bytes: u32,
-) -> anyhow::Result<PgSource<Clock>> {
+) -> anyhow::Result<PgSource<TestClock>> {
     let tenant = TenantId::parse(tenant)?;
     Ok(PgSource::new(
         store,

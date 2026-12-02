@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 use rss_projection::{ErrorKind as ProjectionError, Source};
 
 #[tokio::test]
@@ -11,6 +12,12 @@ async fn released_position_invalidates_cursor_but_kept_reference_remains_resolva
         for s in [&live, &old] {
             activate(&store, s, None).await?;
         }
+        store
+            .receive(
+                &report(&old, "partial", 0, Body::Partial(vec![]))?,
+                deadline(),
+            )
+            .await?;
         for (s, id, seq) in [
             (&live, "first", 1),
             (&old, "second", 1),
@@ -26,10 +33,19 @@ async fn released_position_invalidates_cursor_but_kept_reference_remains_resolva
         retire(&store, &old, 1).await?;
         let maint = maintenance(db).await?;
         let cutoff = eligible(db).await?;
+        let first = maint
+            .reclaim(
+                grant(&old, cutoff, 0)?,
+                ScanWindow::new(None, 1)?,
+                deadline(),
+            )
+            .await?;
+        assert_eq!((first.reclaimed, first.last_examined), (1, Some(0)));
+        assert_eq!(source.bounds(&c).await?.expired_through, None);
         let released = maint
             .reclaim(
                 grant(&old, cutoff, 2)?,
-                ScanWindow::new(None, 1)?,
+                ScanWindow::new(first.last_examined, 1)?,
                 deadline(),
             )
             .await?;
@@ -66,7 +82,12 @@ async fn released_position_invalidates_cursor_but_kept_reference_remains_resolva
             "first"
         );
         assert_eq!(
-            source.resolve(&all[1], &c).await.unwrap_err().kind(),
+            source
+                .resolve(&all[1], &c)
+                .await
+                .err()
+                .context("operation unexpectedly succeeded")?
+                .kind(),
             ProjectionError::HistoryExpired
         );
         let id = Id::new("second")?;

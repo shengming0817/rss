@@ -3,53 +3,114 @@ use anyhow::{Context, ensure};
 
 #[tokio::test]
 async fn concurrent_identity_and_commit_without_visible_evidence() -> anyhow::Result<()> {
-    pg::prove(&[SCHEMA], async |db|{
-        let store=store(db).await?;
-        let s=scope(pg::TENANT,"receive","one")?;
-        activate(&store,&s,None).await?;
-        let input=snapshot(&s,"same",1)?;
-        let mut lock=pg::begin(&db.admin,pg::TENANT).await?;
-        sqlx::query("SELECT 1 FROM rss_observation.streams FOR UPDATE").execute(&mut *lock).await?;
-        let pid=barrier::pid(&mut lock).await?;
-        let release=async {
-            let first=barrier::waiting(&db.admin,pid,None).await?;
-            // Contenders queue behind either the tuple owner or the transaction owner.
-            loop {
-                let waiting:i64=sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE usename='proof_writer' AND wait_event_type='Lock' AND ($1=ANY(pg_blocking_pids(pid)) OR $2=ANY(pg_blocking_pids(pid)))").bind(pid).bind(first).fetch_one(&db.admin).await?;
-                if waiting==2 {break;}
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            lock.rollback().await?;
-            anyhow::Ok(())
-        };
-        let ((a,b),())=tokio::try_join!(async{anyhow::Ok(tokio::try_join!(store.receive(&input,deadline()),store.receive(&input,deadline()))?)},release)?;
-        assert!(matches!((&a,&b),(ReceiveOutcome::Accepted(_),ReceiveOutcome::Replay(_))|(ReceiveOutcome::Replay(_),ReceiveOutcome::Accepted(_))));
-        assert_eq!(a.record().received_at(),b.record().received_at());
-        assert_eq!(a.record().decision(),b.record().decision());
-        let changed=report(&s,"same",1,Body::Partial(Vec::new()))?;
-        assert_eq!(store.receive(&changed,deadline()).await.unwrap_err().kind(),ErrorKind::Conflict);
+    pg::prove(&[SCHEMA], concurrent_receive).await
+}
 
-        // Terminate a COMMIT still inside its deferred trigger. The client cannot
-        // acknowledge settlement and the fresh scoped read has no matching batch.
-        sqlx::raw_sql("CREATE FUNCTION public.hold_batch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(3466); RETURN NEW; END $$;
-          CREATE CONSTRAINT TRIGGER wait_batch AFTER INSERT ON rss_observation.batches DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.hold_batch()").execute(&db.admin).await?;
-        let mut gate=db.admin.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(3466)").execute(&mut *gate).await?;
-        let gate_pid=barrier::pid(&mut gate).await?;
-        let next=snapshot(&s,"next",2)?;
-        let interrupt=async {
-            let target=barrier::waiting(&db.admin,gate_pid,Some("COMMIT")).await?;
-            terminate(&db.admin,target).await
-        };
-        let (result,())=tokio::try_join!(async{anyhow::Ok(store.receive(&next,deadline()).await)},interrupt)?;
-        assert_eq!(result.unwrap_err().kind(),ErrorKind::CommitUnknown);
-        assert!(matches!(store.lookup(&read(&s)?,next.batch().id(),deadline()).await?,LookupOutcome::NotFound));
-        assert_eq!(store.state(&read(&s)?,deadline()).await?.cursor(),Some(1));
-        assert_eq!(pg::count(&db.admin,"SELECT last_position FROM rss_observation.journals").await?,1);
-        gate.rollback().await?;
-        assert!(matches!(store.receive(&next,deadline()).await?,ReceiveOutcome::Accepted(_)));
-        Ok(())
-    }).await
+async fn concurrent_receive(db: &pg::Database) -> anyhow::Result<()> {
+    let store = store(db).await?;
+    let s = scope(pg::TENANT, "receive", "one")?;
+    activate(&store, &s, None).await?;
+    let input = snapshot(&s, "same", 1)?;
+    contend(db, &store, &input).await?;
+    let changed = report(&s, "same", 1, Body::Partial(Vec::new()))?;
+    assert_eq!(
+        store
+            .receive(&changed, deadline())
+            .await
+            .err()
+            .context("operation unexpectedly succeeded")?
+            .kind(),
+        ErrorKind::Conflict
+    );
+
+    missing_receipt_after_interrupted_commit(db, &store, &s).await
+}
+async fn contend(
+    db: &pg::Database,
+    store: &PgStore<TestClock>,
+    input: &VerifiedBatch,
+) -> anyhow::Result<()> {
+    let mut lock = pg::begin(&db.admin, pg::TENANT).await?;
+    sqlx::query("SELECT 1 FROM rss_observation.streams FOR UPDATE")
+        .execute(&mut *lock)
+        .await?;
+    let pid = barrier::pid(&mut lock).await?;
+    let release = async {
+        let first = barrier::waiting(&db.admin, pid, None).await?;
+        // Contenders queue behind either the tuple owner or the transaction owner.
+        loop {
+            let waiting:i64=sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE usename='proof_writer' AND wait_event_type='Lock' AND ($1=ANY(pg_blocking_pids(pid)) OR $2=ANY(pg_blocking_pids(pid)))").bind(pid).bind(first).fetch_one(&db.admin).await?;
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lock.rollback().await?;
+        anyhow::Ok(())
+    };
+    let ((a, b), ()) = tokio::try_join!(
+        async {
+            anyhow::Ok(tokio::try_join!(
+                store.receive(input, deadline()),
+                store.receive(input, deadline())
+            )?)
+        },
+        release
+    )?;
+    assert!(matches!(
+        (&a, &b),
+        (ReceiveOutcome::Accepted(_), ReceiveOutcome::Replay(_))
+            | (ReceiveOutcome::Replay(_), ReceiveOutcome::Accepted(_))
+    ));
+    assert_eq!(a.record().received_at(), b.record().received_at());
+    assert_eq!(a.record().decision(), b.record().decision());
+    Ok(())
+}
+async fn missing_receipt_after_interrupted_commit(
+    db: &pg::Database,
+    store: &PgStore<TestClock>,
+    s: &Scope,
+) -> anyhow::Result<()> {
+    // Terminate a COMMIT still inside its deferred trigger. The client cannot
+    // acknowledge settlement and the fresh scoped read has no matching batch.
+    let (gate, gate_pid) = block_commit(db).await?;
+    let next = snapshot(s, "next", 2)?;
+    let interrupt = async {
+        let target = barrier::waiting(&db.admin, gate_pid, Some("COMMIT")).await?;
+        terminate(&db.admin, target).await
+    };
+    let (result, ()) = tokio::try_join!(
+        async { anyhow::Ok(store.receive(&next, deadline()).await) },
+        interrupt
+    )?;
+    assert_eq!(
+        result
+            .err()
+            .context("operation unexpectedly succeeded")?
+            .kind(),
+        ErrorKind::CommitUnknown
+    );
+    assert!(matches!(
+        store
+            .lookup(&read(s)?, next.batch().id(), deadline())
+            .await?,
+        LookupOutcome::NotFound
+    ));
+    assert_eq!(store.state(&read(s)?, deadline()).await?.cursor(), Some(1));
+    assert_eq!(
+        pg::count(
+            &db.admin,
+            "SELECT last_position FROM rss_observation.journals"
+        )
+        .await?,
+        1
+    );
+    gate.rollback().await?;
+    assert!(matches!(
+        store.receive(&next, deadline()).await?,
+        ReceiveOutcome::Accepted(_)
+    ));
+    Ok(())
 }
 
 async fn terminate(pool: &sqlx::PgPool, pid: i32) -> anyhow::Result<()> {
@@ -149,4 +210,17 @@ async fn lost_ack_reads_back_committed_batch_on_a_new_connection() -> anyhow::Re
         Ok(())
     })
     .await
+}
+
+async fn block_commit(
+    db: &pg::Database,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    sqlx::raw_sql("CREATE FUNCTION public.hold_batch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(3466); RETURN NEW; END $$;
+          CREATE CONSTRAINT TRIGGER wait_batch AFTER INSERT ON rss_observation.batches DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.hold_batch()").execute(&db.admin).await?;
+    let mut gate = db.admin.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(3466)")
+        .execute(&mut *gate)
+        .await?;
+    let gate_pid = barrier::pid(&mut gate).await?;
+    Ok((gate, gate_pid))
 }

@@ -7,33 +7,48 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::test]
 async fn candidate_window_and_current_epoch_seek_past_old_identities() -> anyhow::Result<()> {
-    pg::prove(&[SCHEMA],async |db|{
-        let store=store(db).await?;
-        let maint=maintenance(db).await?;
-        for (tenant,history,epochs) in [(pg::TENANT,1024_i32,128_i32),(pg::OTHER,32768,2048)]{
-            let old=scope(tenant,"family","old")?;
-            let mut tx=pg::begin(&db.writer,tenant).await?;
-            sqlx::query("SELECT rss_observation.activate(jsonb_set($1::text::jsonb,'{epoch}',to_jsonb(n::text))::text,nullif(n-1,0),$3,$4)
+    pg::prove(&[SCHEMA], measure_windows).await
+}
+
+async fn measure_windows(db: &pg::Database) -> anyhow::Result<()> {
+    let store = store(db).await?;
+    let maint = maintenance(db).await?;
+    for (tenant, history, epochs) in [(pg::TENANT, 1024_i32, 128_i32), (pg::OTHER, 32768, 2048)] {
+        let old = scope(tenant, "family", "old")?;
+        let mut tx = pg::begin(&db.writer, tenant).await?;
+        sqlx::query("SELECT rss_observation.activate(jsonb_set($1::text::jsonb,'{epoch}',to_jsonb(n::text))::text,nullif(n-1,0),$3,$4)
                 FROM generate_series(1,$2::integer) n ORDER BY n").bind(old.encode()?).bind(epochs).bind(Policy::new(1,1,86400)?.encode()?).bind(State::initial().encode()?).execute(&mut *tx).await?;
-            tx.commit().await?;
-            activate(&store,&old,Some(epochs as u64)).await?;
-            sqlx::query("INSERT INTO rss_observation.batches(tenant_id,scope,batch_id,sequence,fingerprint,received_at,applicable)
+        tx.commit().await?;
+        activate(&store, &old, Some(epochs as u64)).await?;
+        sqlx::query("INSERT INTO rss_observation.batches(tenant_id,scope,batch_id,sequence,fingerprint,received_at,applicable)
                 SELECT $1::uuid,$2,n::text,n,sha256(convert_to(n::text,'utf8')),1,false FROM generate_series(1,$3) n")
                 .bind(tenant).bind(old.encode()?).bind(history).execute(&db.admin).await?;
-            // Superseding, unlike explicit retire, actually executes the latest-epoch lookup.
-            activate(&store,&scope(tenant,"family","next")?,Some(epochs as u64+1)).await?;
-            sqlx::raw_sql("ANALYZE rss_observation.batches; ANALYZE rss_observation.streams").execute(&db.admin).await?;
-            for mode in ["force_custom_plan","force_generic_plan"]{
-                let plans=measure(db,&old,mode,history-4).await?;
-                for (sort,table,window) in [("ORDER BY sequence_key","batches",4),("ORDER BY activation_revision DESC","streams",1)]{
-                    let query=plans.iter().find(|p|p["Query Text"].as_str().is_some_and(|q|q.contains(sort))).with_context(||format!("missing measured {table} query"))?;
-                    plan::bounded(&query["Plan"],table,window)?;
-                }
+        // Superseding, unlike explicit retire, actually executes the latest-epoch lookup.
+        activate(
+            &store,
+            &scope(tenant, "family", "next")?,
+            Some(epochs as u64 + 1),
+        )
+        .await?;
+        sqlx::raw_sql("ANALYZE rss_observation.batches; ANALYZE rss_observation.streams")
+            .execute(&db.admin)
+            .await?;
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            let plans = measure(db, &old, mode, history - 4).await?;
+            for (sort, table, window) in [
+                ("ORDER BY sequence_key", "batches", 4),
+                ("ORDER BY activation_revision DESC", "streams", 1),
+            ] {
+                let query = plans
+                    .iter()
+                    .find(|p| p["Query Text"].as_str().is_some_and(|q| q.contains(sort)))
+                    .with_context(|| format!("missing measured {table} query"))?;
+                plan::bounded(&query["Plan"], table, window)?;
             }
         }
-        maint.close(deadline()).await?;
-        Ok(())
-    }).await
+    }
+    maint.close(deadline()).await?;
+    Ok(())
 }
 async fn measure(
     db: &pg::Database,

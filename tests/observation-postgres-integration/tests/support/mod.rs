@@ -13,8 +13,8 @@ impl Authority for Trusted {
     }
 }
 #[derive(Clone, Copy)]
-pub struct Clock;
-impl rss_observation::Clock for Clock {
+pub struct TestClock;
+impl rss_observation::Clock for TestClock {
     #[allow(
         clippy::disallowed_methods,
         reason = "fixture supplies the monotonic clock"
@@ -24,10 +24,10 @@ impl rss_observation::Clock for Clock {
     }
 }
 pub fn deadline() -> Deadline {
-    Deadline::at(Clock.now() + Duration::from_secs(20))
+    Deadline::at(TestClock.now() + Duration::from_secs(20))
 }
-pub async fn store(db: &pg::Database) -> anyhow::Result<PgStore<Clock>> {
-    Ok(PgStore::new(db.writer.clone(), Clock, deadline()).await?)
+pub async fn store(db: &pg::Database) -> anyhow::Result<PgStore<TestClock>> {
+    Ok(PgStore::new(db.writer.clone(), TestClock, deadline()).await?)
 }
 pub fn scope(tenant: &str, object: &str, epoch: &str) -> anyhow::Result<Scope> {
     Ok(Scope::new(
@@ -40,7 +40,7 @@ pub fn scope(tenant: &str, object: &str, epoch: &str) -> anyhow::Result<Scope> {
     ))
 }
 pub async fn activate(
-    store: &PgStore<Clock>,
+    store: &PgStore<TestClock>,
     scope: &Scope,
     previous: Option<u64>,
 ) -> anyhow::Result<u64> {
@@ -78,7 +78,7 @@ pub fn snapshot(scope: &Scope, id: &str, seq: u64) -> anyhow::Result<VerifiedBat
 pub fn read(scope: &Scope) -> anyhow::Result<ReadGrant> {
     Ok(ReadGrant::verify(&Trusted, scope.clone())?)
 }
-pub async fn retire(store: &PgStore<Clock>, scope: &Scope, revision: u64) -> Result<(), Error> {
+pub async fn retire(store: &PgStore<TestClock>, scope: &Scope, revision: u64) -> Result<(), Error> {
     store
         .retire(
             &RetirementGrant::verify(&Trusted, scope.clone(), revision)?,
@@ -86,9 +86,9 @@ pub async fn retire(store: &PgStore<Clock>, scope: &Scope, revision: u64) -> Res
         )
         .await
 }
-pub async fn maintenance(db: &pg::Database) -> anyhow::Result<PgMaintenance<Clock>> {
+pub async fn maintenance(db: &pg::Database) -> anyhow::Result<PgMaintenance<TestClock>> {
     sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) FROM proof_writer; GRANT EXECUTE ON FUNCTION rss_observation.reclaim(text,bigint,bigint,numeric,integer) TO proof_reader").execute(&db.admin).await?;
-    Ok(PgMaintenance::new(db.reader().await?, Clock, deadline()).await?)
+    Ok(PgMaintenance::new(db.reader().await?, TestClock, deadline()).await?)
 }
 pub fn grant(scope: &Scope, cutoff: i64, through: i64) -> Result<MaintenanceGrant, Error> {
     MaintenanceGrant::verify(&Trusted, scope.clone(), cutoff, through)
