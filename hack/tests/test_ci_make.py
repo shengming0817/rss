@@ -20,6 +20,7 @@ class MakeTests(unittest.TestCase):
         shutil.copy(ROOT / "Makefile", self.root)
         shutil.copy(ROOT / "hack/ci-run.py", self.root / "hack")
         shutil.copy(ROOT / "hack/ci-pipeline.py", self.root / "hack")
+        shutil.copy(ROOT / "hack/ci_evidence.py", self.root / "hack")
         shutil.copy(ROOT / "hack/ci_risk.py", self.root / "hack")
         (self.root / 'crates/testkit').mkdir(parents=True)
         (self.root / 'crates/testkit/check-advisory.py').write_text(

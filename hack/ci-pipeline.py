@@ -20,6 +20,7 @@ import tomllib
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_evidence
 import ci_risk
 
 COMPILER = 'binary(/(^trybuild$|_trybuild$|^optional_features$|^feature_matrix$|^consumer$)/)'
@@ -514,9 +515,11 @@ def run_group(group, bundle, manifest, manifest_digest):
     env.pop('RSS_TEST_FIXTURES', None)
     env.pop('CI_MEASUREMENT', None)
     start = time.monotonic()
-    code, error, phase, outcomes = 0, None, 'test-run', []
+    batches = manifest['groups'][group]
+    outcomes = [dict(archive=b['archive'], role=b['role'], exit=None, fixture=None, profiles={},
+                     entries=ci_evidence.planned_entries(b)) for b in batches]
+    code, error, phase = 0, None, 'test-run'
     try:
-        batches = manifest['groups'][group]
         if batches and group == 'consumer':
             phase = 'fetch'
             code = run(['cargo', 'fetch', '--locked'], env=env)
@@ -531,11 +534,15 @@ def run_group(group, bundle, manifest, manifest_digest):
             # The launcher and nextest's internal discovery run outside the test wrapper.
             env['LLVM_PROFILE_FILE'] = str(bundle / 'auxiliary-%p-%m.profraw')
             env['RSS_TEST_PROFILE_FILE'] = str(batch_profiles / '%p-%m.profraw')
-            outcome = dict(archive=batch['archive'], exit=None, fixture=None, profiles={})
-            outcomes.append(outcome)
+            outcome = outcomes[i]
+            # A private path per invocation prevents stale or concurrent reports from satisfying this batch.
+            report = bundle / f'junit-{i}.xml'
+            config = bundle / f'report-{i}.toml'
+            config.write_text('[profile.default.junit]\npath = ' + json.dumps(str(report), ensure_ascii=False)
+                              + '\nstore-success-output = false\nstore-failure-output = false\n')
             command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file',
                        str(bundle / (batch['archive'] + '.tar.zst')), '--workspace-remap', str(ROOT),
-                       '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
+                       '--tool-config-file', f'rss:{config}', '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
             if manifest['plan']['coverage']:
                 command += ['-P', 'rss-coverage']
             if batch['ignored']:
@@ -559,13 +566,16 @@ def run_group(group, bundle, manifest, manifest_digest):
             outcome['exit'] = status
             if batch['launcher']:
                 try:
-                    outcome['fixture'] = json.loads(receipt.read_text())
-                    if not isinstance(outcome['fixture'], dict) or 'cleanup' not in outcome['fixture']:
-                        raise ValueError('invalid fixture receipt')
+                    outcome['fixture'] = ci_evidence.fixture_receipt(receipt)
                 except (OSError, ValueError):
                     outcome['receipt_error'] = 'missing-or-invalid'
-                    status = status or 2
-            code = status or code
+            fixture = outcome['fixture']
+            if not fixture or fixture['preparation'] != 'failed':
+                for entry in outcome['entries']:
+                    entry['status'] = 'unconfirmed'
+                outcome['junit_error'] = ci_evidence.record_junit(report, outcome['entries'])
+            if not ci_evidence.batch_passed(batch, outcome):
+                code = status or code or 2
     except KeyboardInterrupt:
         code, error = None, 'cancelled'
     except (OSError, ValueError):
@@ -679,7 +689,7 @@ def coverage_report(bundle, manifest, manifest_digest):
                 if (not isinstance(outcome, dict) or outcome.get('archive') != batch['archive'] or
                         type(outcome.get('exit')) is not int):
                     raise ValueError('missing archive batch')
-                if outcome['exit'] != 0 or outcome.get('receipt_error'):
+                if not ci_evidence.batch_passed(batch, outcome):
                     status = 1
                 digests = outcome.get('profiles')
                 if not isinstance(digests, dict) or (batch['tests'] and not digests):
