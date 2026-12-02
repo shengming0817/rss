@@ -370,7 +370,11 @@ async fn first_oidc_session(
     Ok(oidc)
 }
 
-#[allow(clippy::unwrap_used, reason = "isolated login observations")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::cognitive_complexity,
+    reason = "ordered login, renewal and personnel assertions in the existing PG fixture"
+)]
 async fn login_observations(f: &Fixture) -> anyhow::Result<()> {
     use rss_identity_core::{
         department::{DepartmentSnapshot, DepartmentSnapshotClaim, UpstreamDepartmentSnapshot},
@@ -537,6 +541,10 @@ fn assert_login_observations(session: &AuthenticatedSession, empty: bool) -> any
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "ordered session and source lifecycle assertions"
+)]
 pub async fn session_summary(f: &Fixture) -> anyhow::Result<()> {
     login_observations(f).await?;
     let scope = binding(f.key.tenant);
