@@ -237,8 +237,8 @@ mod scale {
 }
 mod measurement {
     #[test] #[ignore] fn measure() {
-        assert_eq!(std::env::var("CI_MEASUREMENT").unwrap(),
-                   r#"{"baseline": "ref", "load": 4, "configuration": "bounded"}"#);
+        std::fs::write(std::env::var("RSS_RECIPE_PROOF").unwrap(),
+                       std::env::var("CI_MEASUREMENT").unwrap()).unwrap();
     }
 }
 ''')
@@ -247,6 +247,7 @@ mod measurement {
                 subprocess.run(args, cwd=root, check=True, capture_output=True)
             artifacts = root/'proof-output'
             env = dict(CI_BASE='HEAD', CI_HEAD='HEAD', CI_FULL='0', CI_FILTER='binary(=suite)',
+                       RSS_RECIPE_PROOF=str(root/'target/observed-recipe.json'),
                        CI_MEASUREMENT='{"baseline":"ref","load":4,"configuration":"bounded"}',
                        CARGO_TARGET_DIR=str(root/'target'))
             with chdir(root), patch.object(pipeline,'ROOT',root), patch.object(pipeline,'ARTIFACTS',artifacts), patch.dict(os.environ,env):
@@ -256,6 +257,7 @@ mod measurement {
                 self.assertEqual(len(manifest['archives']), 1)
                 self.assertEqual(pipeline.execute(plan, 'providers'), 0)
                 result = json.loads((artifacts/'results/providers/result.json').read_text())
+                self.assertEqual(json.loads(Path(env['RSS_RECIPE_PROOF']).read_text()), json.loads(env['CI_MEASUREMENT']))
                 self.assertEqual({(b['role'], e['name'], e['status']) for b in result['batches'] for e in b['entries']},
                                  {('regular', 'regular::parent', 'passed'), ('scale', 'scale::accepted_cost', 'passed'),
                                   ('measurement', 'measurement::measure', 'passed')})
