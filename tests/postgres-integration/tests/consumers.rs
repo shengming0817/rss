@@ -1,3 +1,4 @@
+use anyhow::Context;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;
 mod examples;
@@ -38,37 +39,58 @@ async fn prepare(fixture: &testkit::PgTlsFixture) -> anyhow::Result<sqlx::PgPool
     Ok(owner)
 }
 
+async fn with_postgres(
+    name: &str,
+    scenario: impl AsyncFnOnce(
+        &testkit::PgTlsFixture,
+        &testkit::BridgeNetwork,
+        &sqlx::PgPool,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let (network, fixture, owner) = tokio::time::timeout(Duration::from_secs(90), async {
+        let network = testkit::bridge_network(name).await?;
+        let fixture = testkit::postgres_tls(
+            testkit::NetworkAttachment {
+                network: network.name(),
+                dns_name: name,
+            },
+            testkit::PgTlsServerIdentity::MatchingHost,
+        )
+        .await?;
+        let owner = prepare(&fixture).await?;
+        Ok::<_, anyhow::Error>((network, fixture, owner))
+    })
+    .await
+    .context("consumer fixture preparation timed out")??;
+    let result = tokio::time::timeout(
+        Duration::from_secs(180),
+        scenario(&fixture, &network, &owner),
+    )
+    .await
+    .context("consumer behavior timed out")
+    .and_then(|r| r);
+    if tokio::time::timeout(Duration::from_secs(15), owner.close())
+        .await
+        .is_err()
+    {
+        result.context("consumer fixture cleanup also timed out")?;
+        anyhow::bail!("consumer fixture cleanup timed out");
+    }
+    result
+}
+
 #[tokio::test]
 async fn provider_consumer() -> anyhow::Result<()> {
-    let network = testkit::bridge_network("provider-consumer").await?;
-    let fixture = testkit::postgres_tls(
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "provider-consumer",
-        },
-        testkit::PgTlsServerIdentity::MatchingHost,
-    )
-    .await?;
-    let owner = prepare(&fixture).await?;
-    sqlx::raw_sql("GRANT SELECT,INSERT,UPDATE,DELETE ON rss_transactional_messaging.inbox TO tmsg_runtime; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),rss_transactional_messaging.next_outbox_wakeup(uuid,text),rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO tmsg_runtime;").execute(&owner).await?;
-    examples::run(&fixture, &network, &owner).await?;
-    owner.close().await;
-    Ok(())
+    with_postgres("provider-consumer", async |fixture, network, owner| {
+    sqlx::raw_sql("GRANT SELECT,INSERT,UPDATE,DELETE ON rss_transactional_messaging.inbox TO tmsg_runtime; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),rss_transactional_messaging.next_outbox_wakeup(uuid,text),rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO tmsg_runtime;").execute(owner).await?;
+        examples::run(fixture, network, owner).await
+    }).await
 }
 
 #[tokio::test]
 async fn writer_consumer() -> anyhow::Result<()> {
-    let network = testkit::bridge_network("writer-consumer").await?;
-    let fixture = testkit::postgres_tls(
-        testkit::NetworkAttachment {
-            network: network.name(),
-            dns_name: "writer-consumer",
-        },
-        testkit::PgTlsServerIdentity::MatchingHost,
-    )
-    .await?;
-    let owner = prepare(&fixture).await?;
-    writer::run(&fixture).await?;
-    owner.close().await;
-    Ok(())
+    with_postgres("writer-consumer", async |fixture, _, _| {
+        writer::run(fixture).await
+    })
+    .await
 }

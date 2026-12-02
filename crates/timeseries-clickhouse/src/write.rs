@@ -98,8 +98,7 @@ impl<C: Clock> Operation<'_, C> {
         let scope = b.stream().scope();
         let mut tx = self.begin(scope, true, deadline).await?;
         let result = self.prepare_in(tx.connection(), b).await;
-        let settled = tx.finish(result, true).await;
-        settled
+        tx.finish(result, true).await
     }
     async fn prepare_in(&self, c: &mut PgConnection, b: &Batch) -> Result<Admission, Error> {
         let q = identity(b)?;

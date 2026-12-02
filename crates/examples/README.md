@@ -39,8 +39,7 @@ RSS_TEST_RUN_ID=extract-example cargo run --locked -p testkit --features contain
   -- cargo test --locked -p postgres-integration --test consumers -- --nocapture
 ```
 
-加 `--features rss-runtime` 运行仓内托管桥。完整故障矩阵继续归原 PG/AMQP integration、runtime 和
-testkit 测试；不在示例复制 commit-unknown、fencing、租户、ACK-after-commit 等所有组合。
+托管桥由独立 consumer 运行：`python3 hack/extract-package-proof.py --source --scenario managed`。
 
 ## 独立源码和 artifact
 
@@ -106,8 +105,7 @@ RSS_TEST_RUN_ID=execution-examples cargo run --locked -p testkit --features cont
 | Saga | exact definition、补偿失败持久化、销毁并重建 store/executor 后 resume；逆序补偿，journal/receipt 完整 |
 
 Device Command 的 publisher 是显式模拟确认，只证明 PG 命令状态与 outbox 组合；不声称真实 broker 或设备执行。
-Saga 使用短命独立 AEAD/HMAC 密钥和进程内 effect fixture，重建执行器时 effect 服务保持存活；
-进程崩溃、Unknown/probe、完整租户/fencing/commit-unknown 矩阵仍由原 T1/T2 负责。
+Saga 使用短命独立 AEAD/HMAC 密钥和进程内 effect fixture，重建执行器时 effect 服务保持存活。
 原 adapter 中的 compose/counter/setup 已迁移退出，此处是唯一场景来源。
 
 ```sh
@@ -179,7 +177,7 @@ window, and one PG + Object Lock S3 archive with exact-version readback and HOT 
 Compile-only combinations print `GRAPH PASS`: Observation adapter/projection,
 Recovery S3-only/managed, and Axum both/all. These prove independent API/feature resolution.
 Core and provider execution print `BEHAVIOR PASS` (MQTT explicitly reports real broker behavior;
-Axum platform reports its asserted result). Complete fault matrices remain with the component owners.
+Axum platform reports its asserted result).
 
 MQTT also requires the fixture broker `username` and `password` in its stdin input.
 Provider credentials and temporary key bytes arrive through bounded stdin, not logs. The existing

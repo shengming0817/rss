@@ -6,9 +6,8 @@ use super::*;
 #[derive(Default)]
 struct Ranges(Vec<(Timestamp, Timestamp)>);
 impl Ranges {
-    fn locate(&self, mut before: impl FnMut(&(Timestamp, Timestamp)) -> bool) -> usize {
-        let n = self.0.partition_point(|entry| before(entry));
-        n
+    fn locate(&self, before: impl FnMut(&(Timestamp, Timestamp)) -> bool) -> usize {
+        self.0.partition_point(before)
     }
 
     fn push(&mut self, window: Interval) {

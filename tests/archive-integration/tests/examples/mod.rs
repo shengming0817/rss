@@ -1,4 +1,4 @@
-//! One-object candidate archive; the full fault matrix remains in archive.rs.
+//! One-object archive through the public consumer.
 #[path = "../../../fixtures/recovery_example.rs"]
 mod fixture;
 #[tokio::test]

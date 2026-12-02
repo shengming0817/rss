@@ -127,10 +127,9 @@ async fn recheck(
         .map_err(sql_error)?;
     if let Some(row) = &row
         && !row.try_get::<bool, _>("expired").map_err(sql_error)?
+        && row.try_get_raw("raw").map_err(sql_error)?.is_null()
     {
-        if row.try_get_raw("raw").map_err(sql_error)?.is_null() {
-            return Ok(item.data().record.clone());
-        }
+        return Ok(item.data().record.clone());
     }
     resolve_row(row, item.as_ref()).map(Arc::new)
 }

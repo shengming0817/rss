@@ -251,13 +251,13 @@ class ExecutionProof(unittest.TestCase):
             self.assertEqual("rss-transactional-messaging-postgres" in dependencies, scenario == "outbox-writer")
 
     def test_writer_execution_requires_each_selected_binary_once(self):
-        suite = "test provider_consumer ... ok\n"
+        suite = "test writer_consumer ... ok\n"
         binary = "/proof/outbox-writer"
         receipt = f"external-provider-consumer PASS {binary}\n"
-        proof.validate_execution(suite + receipt, "provider_consumer", [binary])
+        proof.validate_execution(suite + receipt, "writer_consumer", [binary])
         for log in (suite, suite + receipt * 2, receipt):
             with self.subTest(log=log), self.assertRaises(ValueError):
-                proof.validate_execution(log, "provider_consumer", [binary])
+                proof.validate_execution(log, "writer_consumer", [binary])
 
 
 

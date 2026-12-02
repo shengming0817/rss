@@ -1,3 +1,4 @@
+use anyhow::Context;
 #[path = "local_projection/claim_progress.rs"]
 mod claim_progress;
 #[path = "../../fixtures/message_fence.rs"]
@@ -186,12 +187,22 @@ async fn run(
         producer,
         worker,
     };
-    scenario(&f, &pg).await?;
-    f.worker.close().await;
-    f.producer.close().await;
-    f.raw_worker.close().await;
-    f.owner.close().await;
-    Ok(())
+    let result = scenario(&f, &pg).await;
+    if tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            f.worker.close(),
+            f.producer.close(),
+            f.raw_worker.close(),
+            f.owner.close()
+        );
+    })
+    .await
+    .is_err()
+    {
+        result.context("projection fixture cleanup also timed out")?;
+        anyhow::bail!("projection fixture cleanup timed out");
+    }
+    result
 }
 
 #[tokio::test]
@@ -202,7 +213,7 @@ async fn projection_consumer() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
     let candidate = candidate.as_deref();
-    run(candidate, async |f, pg| {
+    tokio::time::timeout(Duration::from_secs(180), run(candidate, async |f, pg| {
         sqlx::raw_sql("CREATE TABLE public.effect_a(id text PRIMARY KEY); GRANT INSERT ON public.effect_a TO projection_worker").execute(&f.owner).await?;
         for (id, domain) in [
             ("candidate-success", "orders"),
@@ -230,7 +241,7 @@ async fn projection_consumer() -> anyhow::Result<()> {
         }
         if let Some(binary) = candidate { eprintln!("external-provider-consumer PASS {binary}"); }
         Ok(())
-    }).await
+    })).await.context("projection consumer timed out")?
 }
 async fn receipt_matches(f: &Fixture, id: &str, domain: &str, group: &str) -> anyhow::Result<()> {
     let matched: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND o.domain=$3 AND i.consumer_group=$4 AND o.projected_group=i.consumer_group AND o.fingerprint=i.fingerprint AND o.status='published' AND i.disposition='succeeded'")
