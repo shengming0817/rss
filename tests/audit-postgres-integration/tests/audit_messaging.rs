@@ -13,6 +13,9 @@ no_default_features = true
 features = ["ledger","messaging"]
 inputs = ["src/messaging.rs"]
 */
+#[cfg(feature = "ledger")]
+#[path = "../../fixtures/pg_barrier.rs"]
+pub mod barrier;
 #[path = "../../fixtures/message_fence.rs"]
 pub mod message_fence;
 #[path = "../../fixtures/pg_message_owner.rs"]
@@ -159,6 +162,8 @@ async fn run(
     let cancel = CancellationToken::new();
     let c = support::control(&cancel)?;
     let store = PgAudit::new(db.writer.clone(), integrity.clone(), support::budget()?, &c).await?;
+    #[cfg(feature = "ledger")]
+    prove_prelock(db, runtime, &integrity).await?;
     let check = integrity.clone();
     runtime.local_tx(execution()?, deadline()?, move |tx| Box::pin(async move {
         const SETTINGS: &str = "SELECT current_setting('search_path'), current_setting('quote_all_identifiers')";
@@ -235,16 +240,15 @@ impl MessageProof<'_> {
         .execute(&claim, &message, binding.receipt_intent(), deadline()?)
         .await;
         assert_eq!(result.status(), status);
-        let receipt = self
-            .inbox
-            .read_terminal(execution()?, binding.identity(), deadline()?)
-            .await?;
-        assert_eq!(receipt.is_some(), !rolled_back);
-        if let Some(receipt) = receipt {
-            binding
-                .validate_terminal(receipt)
-                .map_err(|_| anyhow::anyhow!("receipt identity mismatch"))?;
-        }
+        assert!(result.fold(
+            |commit| commit.into_parts().1.disposition() == TerminalDisposition::Succeeded,
+            |_| false,
+            |cause| rolled_back && matches!(cause, FailureClass::Infrastructure),
+            || false,
+            || status == Status::CommitUnknown,
+            || false
+        ));
+        self.check_terminal(&binding, rolled_back).await?;
         let effects: i64 =
             sqlx::query_scalar("SELECT count(*) FROM public.business_changes WHERE id=$1")
                 .bind(id)
@@ -259,6 +263,25 @@ impl MessageProof<'_> {
                 claim_inbox(self.inbox, &binding).await?,
                 IdempotencyDisposition::Terminal(_)
             ));
+        }
+        Ok(())
+    }
+
+    async fn check_terminal(
+        &self,
+        binding: &VerifiedConsumerBinding,
+        rolled_back: bool,
+    ) -> anyhow::Result<()> {
+        let receipt = self
+            .inbox
+            .read_terminal(execution()?, binding.identity(), deadline()?)
+            .await?;
+        assert_eq!(receipt.is_some(), !rolled_back);
+        if let Some(receipt) = receipt {
+            let terminal = binding
+                .validate_terminal(receipt)
+                .map_err(|_| anyhow::anyhow!("receipt identity mismatch"))?;
+            assert_eq!(terminal.disposition(), TerminalDisposition::Succeeded);
         }
         Ok(())
     }
@@ -336,4 +359,72 @@ fn binding(message: &MessageEnvelope<Vec<u8>>) -> anyhow::Result<VerifiedConsume
         message,
     )
     .map_err(|_| anyhow::anyhow!("fixture ingress rejected"))
+}
+
+#[cfg(feature = "ledger")]
+async fn prove_prelock(
+    db: &pg::Database,
+    runtime: &std::sync::Arc<PgRuntime>,
+    integrity: &Integrity,
+) -> anyhow::Result<()> {
+    let owner = integrity.clone();
+    let contender = integrity.clone();
+    let (announce, entered) = tokio::sync::oneshot::channel();
+    let (release, confirmed) = tokio::sync::oneshot::channel();
+    let acquire = runtime.local_tx(execution()?, deadline()?, move |tx| {
+        Box::pin(async move {
+            rss_audit_postgres::lock_head_in(tx, &owner).await?;
+            let pid: i32 = tx
+                .with_connection(|c| {
+                    Box::pin(async {
+                        sqlx::query_scalar("SELECT pg_backend_pid()")
+                            .fetch_one(c)
+                            .await
+                    })
+                })
+                .await?;
+            announce.send(pid).map_err(|_| PgError::EffectInvariant)?;
+            confirmed.await.map_err(|_| PgError::EffectInvariant)?;
+            tx.with_connection(|c| {
+                Box::pin(async {
+                    sqlx::query("INSERT INTO public.business_changes VALUES ('prelock')")
+                        .execute(c)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await
+        })
+    });
+    let other = async {
+        let pid = entered.await?;
+        let writer = runtime.local_tx(execution()?, deadline()?, move |tx| {
+            Box::pin(async move {
+                rss_audit_postgres::lock_head_in(tx, &contender).await?;
+                Ok(())
+            })
+        });
+        let observe = async {
+            let blocked = barrier::waiting(&db.admin, pid, None).await?;
+            let sql: String = sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid=$1")
+                .bind(blocked)
+                .fetch_one(&db.admin)
+                .await?;
+            anyhow::ensure!(
+                sql.contains("rss_ledger.prepare_append"),
+                "contender waited outside ledger head"
+            );
+            release
+                .send(())
+                .map_err(|_| anyhow::anyhow!("prelock owner exited"))
+        };
+        let (second, observed) = tokio::join!(writer, observe);
+        observed?;
+        second.fold(Ok, Err, Err, Err, Err, Err)?;
+        anyhow::Ok(())
+    };
+    let (first, second) = tokio::join!(acquire, other);
+    second?;
+    first.fold(Ok, Err, Err, Err, Err, Err)?;
+    Ok(())
 }

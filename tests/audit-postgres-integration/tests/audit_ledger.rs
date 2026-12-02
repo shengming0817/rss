@@ -74,6 +74,17 @@ async fn audit_conflict_rolls_back_the_chain_and_verified_read_checks_the_row() 
         let window = verify().await?;
         assert_eq!(window.records().len(), 1);
         assert_eq!(window.records()[0].sequence(), Sequence::new(0));
+        sqlx::query(
+            "UPDATE rss_audit.records SET recorded_at=recorded_at+1 WHERE event_id='linked'",
+        )
+        .execute(&db.admin)
+        .await?;
+        assert!(matches!(verify().await, Err(Error::StorageContract)));
+        sqlx::query(
+            "UPDATE rss_audit.records SET recorded_at=recorded_at-1 WHERE event_id='linked'",
+        )
+        .execute(&db.admin)
+        .await?;
         sqlx::query("UPDATE rss_audit.records SET ledger_sequence=1 WHERE event_id='linked'")
             .execute(&db.admin)
             .await?;

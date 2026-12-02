@@ -42,7 +42,8 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
             new.canonical_bytes().to_vec()
         )
     );
-    abort_conflicting_batch(db, &store).await
+    abort_conflicting_batch(db, &store).await?;
+    concurrent_replay(db, &store).await
 }
 
 async fn abort_conflicting_batch(db: &pg::Database, store: &PgAudit) -> anyhow::Result<()> {
@@ -92,4 +93,31 @@ fn check_receipts(
         );
         assert_eq!(actual.record().ledger_sequence(), None);
     }
+}
+
+async fn concurrent_replay(db: &pg::Database, store: &PgAudit) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let c = control(&cancel)?;
+    let rows = [record(TENANT, "contended", b"identical")?];
+    let mut winner = pg::begin(&db.writer, TENANT).await?;
+    let blocker = crate::barrier::pid(&mut winner).await?;
+    let staged = store
+        .append_batch_in_transaction(&mut winner, store.try_admit(&rows)?, &c)
+        .await?;
+    let retry = store.append(&rows[0], &c);
+    let commit = async {
+        crate::barrier::waiting(&db.admin, blocker, None).await?;
+        winner.commit().await?;
+        anyhow::Ok(())
+    };
+    let (retry, confirmed) = tokio::join!(retry, commit);
+    confirmed?;
+    let receipt = committed(retry)?;
+    assert!(!receipt.inserted());
+    assert_eq!(receipt.record().position(), staged[0].record().position());
+    assert_eq!(
+        receipt.record().prepared().canonical_bytes(),
+        rows[0].canonical_bytes()
+    );
+    Ok(())
 }

@@ -20,7 +20,17 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
     seed_tenants(db, &c).await?;
     let tenant = TenantId::parse(TENANT)?;
     reader_login_access(db, tenant, &c).await?;
-    writer_login_cannot_mutate_from_reader(db, tenant).await
+    writer_login_cannot_mutate_from_reader(db, tenant).await?;
+    sqlx::query("ALTER TABLE rss_audit.records NO FORCE ROW LEVEL SECURITY")
+        .execute(&db.admin)
+        .await?;
+    assert!(matches!(
+        PgAuditReader::new(db.writer.clone(), Integrity::Plain, &c).await,
+        Err(Error::Admission(
+            rss_audit_postgres::AdmissionViolation::Rls
+        ))
+    ));
+    Ok(())
 }
 
 async fn seed_tenants(

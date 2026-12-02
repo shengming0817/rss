@@ -28,7 +28,7 @@ pub fn record(tenant: &str, id: &str, bytes: &[u8]) -> anyhow::Result<PreparedAu
         Timepoint::try_from(456_i64)?,
     )?)
 }
-fn event(
+pub fn event(
     tenant: TenantId,
     source: &str,
     id: &str,

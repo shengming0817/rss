@@ -47,18 +47,32 @@ pub async fn hold_commit(pool: &PgPool) -> anyhow::Result<Transaction<'static, P
     Ok(blocker)
 }
 
-pub async fn interrupt_commit(
+pub async fn cancel_commit(
     pool: &PgPool,
-    mut blocker: Transaction<'_, Postgres>,
+    blocker: &mut Transaction<'_, Postgres>,
+    cancel: &tokio_util::sync::CancellationToken,
     while_blocked: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let writer = waiting(pool, pid(&mut blocker).await?, Some("COMMIT")).await?;
+) -> anyhow::Result<i32> {
+    let writer = waiting(pool, pid(blocker).await?, Some("COMMIT")).await?;
     while_blocked()?;
-    let retired: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
-        .bind(writer)
-        .fetch_one(pool)
-        .await?;
-    anyhow::ensure!(retired, "blocked commit backend was not terminated");
-    blocker.rollback().await?;
-    Ok(())
+    cancel.cancel();
+    Ok(writer)
+}
+
+pub async fn wait_retired(pool: &PgPool, pid: i32) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let present: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(pid)
+                    .fetch_one(pool)
+                    .await?;
+            if !present {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("cancelled transaction connection remained live")?
 }

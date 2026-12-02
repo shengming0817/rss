@@ -18,7 +18,7 @@ async fn interrupted_commit_returns_unknown_and_original_bytes_recover_once() ->
         let store = PgAudit::new(db.writer.clone(), Integrity::Plain, capacity, &c).await?;
         let staged = input.clone();
         confirm_aborted_callback(db, &store).await?;
-        let blocker = barrier::hold_commit(&db.admin).await?;
+        let mut blocker = barrier::hold_commit(&db.admin).await?;
         let attempt =
             store.write_tx_with_context(input.identity().tenant(), &c, (), move |_, tx| {
                 Box::pin(async move {
@@ -36,7 +36,7 @@ async fn interrupted_commit_returns_unknown_and_original_bytes_recover_once() ->
             });
         let (outcome, interrupted) = tokio::join!(
             attempt,
-            barrier::interrupt_commit(&db.admin, blocker, || {
+            barrier::cancel_commit(&db.admin, &mut blocker, &cancel, || {
                 assert!(matches!(
                     store.try_admit(std::slice::from_ref(&input)),
                     Err(Error::WriteBusy)
@@ -44,26 +44,34 @@ async fn interrupted_commit_returns_unknown_and_original_bytes_recover_once() ->
                 Ok(())
             })
         );
-        interrupted?;
+        let retired = interrupted?;
         assert!(outcome.fold(
             |_| false,
             |_| false,
             |_| false,
             |_| false,
-            |_| true,
+            |error| matches!(
+                error,
+                rss_audit_postgres::TransactionError::Audit(Error::Cancelled(
+                    rss_transactional_messaging::transaction::LocalTxDeadlineStage::Commit
+                ))
+            ),
             |_| false
         ));
+        blocker.rollback().await?;
+        barrier::wait_retired(&db.admin, retired).await?;
+        let durable = pg::count(&db.admin, "SELECT count(*) FROM rss_audit.records").await?;
+        assert!(durable == 0 || durable == 1);
         assert_eq!(
-            pg::count(&db.admin, "SELECT count(*) FROM rss_audit.records").await?,
-            0
+            durable,
+            pg::count(&db.admin, "SELECT count(*) FROM public.business_changes").await?
         );
-        assert_eq!(
-            pg::count(&db.admin, "SELECT count(*) FROM public.business_changes").await?,
-            0
-        );
+        let fresh = CancellationToken::new();
+        let c = control(&fresh)?;
         let first = committed(store.append(&input, &c).await)?;
         let replay = committed(store.append(&input, &c).await)?;
-        assert!(first.inserted() && !replay.inserted());
+        assert_eq!(first.inserted(), durable == 0);
+        assert!(!replay.inserted());
         assert_eq!(replay.record().position(), first.record().position());
         assert_eq!(
             replay.record().prepared().canonical_bytes(),

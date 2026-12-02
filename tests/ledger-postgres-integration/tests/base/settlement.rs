@@ -16,7 +16,7 @@ async fn interrupted_commit_returns_unknown_and_original_identity_recovers_once(
         let item = request(TENANT, "recover", b"exact")?;
         let staged = item.clone();
         confirm_aborted_callback(db, &store).await?;
-        let blocker = barrier::hold_commit(&db.admin).await?;
+        let mut blocker = barrier::hold_commit(&db.admin).await?;
         let attempt = store.local_tx(item.ledger().tenant(), &c, move |tx| {
             Box::pin(async move {
                 tx.append(&staged).await?;
@@ -33,27 +33,40 @@ async fn interrupted_commit_returns_unknown_and_original_identity_recovers_once(
         });
         let (result, interrupted) = tokio::join!(
             attempt,
-            barrier::interrupt_commit(&db.admin, blocker, || Ok(()))
+            barrier::cancel_commit(&db.admin, &mut blocker, &cancel, || Ok(()))
         );
-        interrupted?;
+        let retired = interrupted?;
         assert!(result.fold(
             |_| false,
             |_| false,
             |_| false,
             |_| false,
-            |_| true,
+            |error| matches!(
+                error,
+                rss_ledger_postgres::Error::Cancelled(
+                    rss_transactional_messaging::transaction::LocalTxDeadlineStage::Commit
+                )
+            ),
             |_| false
         ));
-        for sql in [
-            "SELECT count(*) FROM rss_ledger.heads",
-            "SELECT count(*) FROM rss_ledger.entries",
-            "SELECT count(*) FROM public.business_changes",
-        ] {
-            assert_eq!(pg::count(&db.admin, sql).await?, 0);
-        }
+        blocker.rollback().await?;
+        barrier::wait_retired(&db.admin, retired).await?;
+        let durable = pg::count(&db.admin, "SELECT count(*) FROM rss_ledger.entries").await?;
+        assert!(durable == 0 || durable == 1);
+        assert_eq!(
+            durable,
+            pg::count(&db.admin, "SELECT count(*) FROM public.business_changes").await?
+        );
+        assert_eq!(
+            durable,
+            pg::count(&db.admin, "SELECT count(*) FROM rss_ledger.heads").await?
+        );
+        let fresh = CancellationToken::new();
+        let c = control(&fresh)?;
         let first = committed(store.append(&item, &c).await)?;
         let replay = committed(store.append(&item, &c).await)?;
-        assert!(first.inserted() && !replay.inserted());
+        assert_eq!(first.inserted(), durable == 0);
+        assert!(!replay.inserted());
         assert_eq!(first.entry(), replay.entry());
         assert_eq!(
             pg::count(&db.admin, "SELECT count(*) FROM rss_ledger.entries").await?,

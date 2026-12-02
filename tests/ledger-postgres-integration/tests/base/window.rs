@@ -17,49 +17,48 @@ async fn window_uses_one_snapshot_and_charges_its_authenticated_predecessor() ->
         let store = PgLedger::new(db.writer.clone(), auth()?, &c).await?;
         let first = request(TENANT, "é", b"old")?;
         let a = committed(store.append(&first, &c).await)?;
-        // Pause the exact window statement after acquiring its statement snapshot.
+        // A restrictive policy adds a synchronization point for this reader login only.
+        sqlx::raw_sql(
+            "CREATE FUNCTION public.pause_window() RETURNS boolean LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(3460); RETURN true; END $$;
+            CREATE POLICY fixture_window ON rss_ledger.heads AS RESTRICTIVE
+            FOR SELECT TO proof_reader USING (public.pause_window())",
+        )
+        .execute(&db.admin)
+        .await?;
         let mut lock = db.admin.begin().await?;
         let blocker = barrier::pid(&mut lock).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(3460)")
             .execute(&mut *lock)
             .await?;
-        let mut reader = pg::begin(&db.writer, TENANT).await?;
+        let pool = db.reader().await?;
+        let mut reader = pg::begin(&pool, TENANT).await?;
         let waiter = barrier::pid(&mut reader).await?;
-        const GATED: &str = concat!(
-            "WITH gate AS MATERIALIZED (SELECT pg_advisory_xact_lock(3460))
-            SELECT w.* FROM gate CROSS JOIN LATERAL (",
-            include_str!("../../../../crates/ledger-postgres/src/window.sql"),
-            ") w"
+        let verifier = auth()?;
+        let old = rss_ledger_postgres::read_window_in_transaction(
+            &mut reader,
+            &verifier,
+            first.ledger(),
+            Sequence::new(0),
+            ReadLimit::new(2, 4096)?,
+            &c,
         );
-        let old = sqlx::query(GATED)
-            .bind(TENANT)
-            .bind("ledger")
-            .bind(0_i64)
-            .bind(1_i64)
-            .bind(4096_i64)
-            .bind("test-key")
-            .bind(rss_ledger::V1_ENTRY_FIXED_BYTES as i64)
-            .bind(rss_ledger::MAX_PAYLOAD_BYTES as i64)
-            .fetch_all(&mut *reader);
         let advance = async {
             assert_eq!(barrier::waiting(&db.admin, blocker, None).await?, waiter);
             let next = committed(store.append(&request(TENANT, "二", b"new")?, &c).await)?;
             lock.rollback().await?;
-            Ok::<_, anyhow::Error>(next)
+            anyhow::Ok(next)
         };
         let (old, next) = tokio::join!(old, advance);
         let b = next?;
-        let old = old?;
-        assert_eq!(old.len(), 2);
-        for row in old {
-            if row.try_get::<bool, _>("header")? {
-                assert_eq!(row.try_get::<i64, _>("observed_tail")?, 0);
-            } else {
-                assert_eq!(row.try_get::<Vec<u8>, _>("payload")?, b"old");
-            }
-        }
+        let before = old?;
+        assert_eq!(before.observed_tail(), Some(Sequence::new(0)));
+        assert!(before.predecessor().is_none());
+        assert_eq!(before.verified().entries(), std::slice::from_ref(a.entry()));
         reader.rollback().await?;
+        pool.close().await;
         let total = u64::try_from(a.entry().encoded_len() + b.entry().encoded_len())?;
+        prove_server_budget(db, total).await?;
         let window = async |bytes| {
             committed(
                 store
@@ -97,4 +96,39 @@ async fn window_uses_one_snapshot_and_charges_its_authenticated_predecessor() ->
         Ok(())
     })
     .await
+}
+
+async fn prove_server_budget(db: &pg::Database, total: u64) -> anyhow::Result<()> {
+    let mut tx = pg::begin(&db.writer, TENANT).await?;
+    for (bytes, admitted) in [(total, true), (total - 1, false)] {
+        let rows = sqlx::query(include_str!(
+            "../../../../crates/ledger-postgres/src/window.sql"
+        ))
+        .bind(TENANT)
+        .bind("ledger")
+        .bind(1_i64)
+        .bind(1_i64)
+        .bind(i64::try_from(bytes)?)
+        .bind("test-key")
+        .bind(rss_ledger::V1_ENTRY_FIXED_BYTES as i64)
+        .bind(rss_ledger::MAX_PAYLOAD_BYTES as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        assert_eq!(rows.len(), if admitted { 3 } else { 1 });
+        for row in rows {
+            let header = row.try_get::<bool, _>("header")?;
+            assert_eq!(
+                row.try_get::<i32, _>("status")?,
+                if admitted { 0 } else { 5 }
+            );
+            for column in ["previous_tag", "tag", "payload"] {
+                assert_eq!(
+                    row.try_get::<Option<Vec<u8>>, _>(column)?.is_some(),
+                    !header && admitted
+                );
+            }
+        }
+    }
+    tx.rollback().await?;
+    Ok(())
 }

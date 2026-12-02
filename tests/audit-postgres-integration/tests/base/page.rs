@@ -5,6 +5,7 @@ use crate::{
 use anyhow::Context;
 use rss_audit_postgres::{Cursor, Error, Integrity, PgAudit, ReadLimit};
 use rss_request_context::TenantId;
+use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -38,6 +39,28 @@ async fn continuation_keeps_the_original_upper_bound_and_rejects_an_oversized_pa
             ),
             Err(Error::ReadBudgetExceeded)
         ));
+        for (bytes, admitted) in [(total, true), (total - 1, false)] {
+            let mut tx = pg::begin(&db.writer, TENANT).await?;
+            let rows = sqlx::query(include_str!(
+                "../../../../crates/audit-postgres/src/page.sql"
+            ))
+            .bind(TENANT)
+            .bind(-1_i64)
+            .bind(2_i64)
+            .bind(i64::try_from(bytes)?)
+            .bind(None::<i64>)
+            .fetch_all(&mut *tx)
+            .await?;
+            assert_eq!(rows.len(), if admitted { 2 } else { 1 });
+            for row in rows {
+                assert_eq!(row.try_get::<i32, _>("status")?, i32::from(!admitted));
+                assert_eq!(
+                    row.try_get::<Option<Vec<u8>>, _>("canonical")?.is_some(),
+                    admitted
+                );
+            }
+            tx.rollback().await?;
+        }
         let d = committed(store.append(&record(TENANT, "later", b"3")?, &c).await)?;
         let last = committed(store.read_page(next, ReadLimit::new(3, 4096)?, &c).await)?;
         assert_eq!(last.records().len(), 1);
