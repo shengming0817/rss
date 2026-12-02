@@ -8,8 +8,7 @@ async fn lost_successful_insert_ack_recovers_the_original_identity() -> anyhow::
         let store = relay.store(f.pool(2).await?, limits()?).await?;
         let b = stream_batch(&d, "source", "ack", 1)?;
         let mut gate = relay.gate(Point::RawInsert, Stage::LoseAck).await;
-        let writing = write(&store, b.clone());
-        tokio::pin!(writing);
+        let mut writing=Box::pin(write(&store, b.clone()));
         tokio::select! {r=&mut writing=>anyhow::bail!("INSERT missed gate: {r:?}"),r=gate.wait()=>r?}
         gate.release();
         assert!(matches!(writing.await?, Outcome::Unknown));

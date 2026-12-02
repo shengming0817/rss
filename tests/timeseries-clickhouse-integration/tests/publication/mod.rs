@@ -10,8 +10,7 @@ async fn only_a_contiguous_verified_prefix_is_visible() -> anyhow::Result<()> {
         let head = stream_batch(&d, "first", "head", 1)?;
         let next = stream_batch(&d, "second", "next", 2)?;
         let mut gate = relay.gate(Point::RawInsert, Stage::After).await;
-        let writing = write(&store, head.clone());
-        tokio::pin!(writing);
+        let mut writing=Box::pin(write(&store, head.clone()));
         tokio::select! {r=&mut writing=>anyhow::bail!("head finished before barrier: {r:?}"),r=gate.wait()=>r?}
         assert_eq!(
             f.ch.sql("SELECT count() FROM rss_ts_ch.raw WHERE revision=1")
@@ -56,8 +55,7 @@ async fn extra_physical_row_prevents_publication_after_merge() -> anyhow::Result
         let store = relay.store(f.pool(2).await?, limits()?).await?;
         let b = stream_batch(&d, "source", "original", 1)?;
         let mut gate = relay.gate(Point::RawInsert, Stage::After).await;
-        let writing = write(&store, b.clone());
-        tokio::pin!(writing);
+        let mut writing=Box::pin(write(&store, b.clone()));
         tokio::select! {r=&mut writing=>anyhow::bail!("INSERT missed gate: {r:?}"),r=gate.wait()=>r?}
         f.ch.sql("INSERT INTO rss_ts_ch.raw SELECT * REPLACE ('extra' AS sample_id) FROM rss_ts_ch.raw WHERE sample_id='original'; OPTIMIZE TABLE rss_ts_ch.raw FINAL").await?;
         gate.release();

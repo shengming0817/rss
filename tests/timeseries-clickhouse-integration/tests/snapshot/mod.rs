@@ -16,8 +16,7 @@ async fn slow_raw_page_releases_its_only_pg_connection_and_keeps_its_ceiling() -
         let store = relay.store(f.pool(1).await?, limits()?).await?;
         let q = read_request(&d, 1)?;
         let mut gate = relay.gate(Point::Page, Stage::After).await;
-        let reading = store.query(&q, None, deadline()?);
-        tokio::pin!(reading);
+        let mut reading=Box::pin(store.query(&q, None, deadline()?));
         tokio::select! {r=&mut reading=>anyhow::bail!("page missed barrier: {r:?}"),r=gate.wait()=>r?}
         confirmed(write(&store, stream_batch(&d, "other", "between", 20)?).await?)?;
         gate.release();
@@ -49,8 +48,7 @@ async fn two_reference_replacements_exhaust_the_bounded_retry_without_moving_the
         let proxy = Relay::new(f.ch).await?;
         let store = proxy.store(f.pool(2).await?, limits()?).await?;
         let mut gate=proxy.gate(Point::Page,Stage::After).await;
-        let first=store.aggregate(&q,None,deadline()?);
-        tokio::pin!(first);
+        let mut first=Box::pin(store.aggregate(&q,None,deadline()?));
         tokio::select!{r=&mut first=>anyhow::bail!("unobserved first-page read: {r:?}"),r=gate.wait()=>r?}
         confirmed(f.write(&batch("late",vec![sample(&d,"late-a",20,3)?,sample(&d,"late-b",120,4)?])?).await?)?;
         recompute(&f,"future",&all).await?;
@@ -65,8 +63,7 @@ async fn two_reference_replacements_exhaust_the_bounded_retry_without_moving_the
             ("first", None, Error::Unavailable),
             ("next", Some(&cursor), Error::SnapshotInvalidated),
         ] {
-            let reading = store.aggregate(&q, after, deadline()?);
-            tokio::pin!(reading);
+            let mut reading=Box::pin(store.aggregate(&q, after, deadline()?));
             let mut gate = Some(proxy.gate(Point::Page, Stage::After).await);
             for turn in 0..2 {
                 tokio::select! { _=&mut reading=>anyhow::bail!("read finished before replacement"), r=gate.as_mut().ok_or(Error::Invariant)?.wait()=>r?, }

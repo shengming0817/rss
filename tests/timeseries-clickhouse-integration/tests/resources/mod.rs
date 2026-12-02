@@ -69,12 +69,10 @@ async fn public_read_keeps_one_deadline_across_owner_queue_and_network() -> anyh
         register(&store, &d).await?;
         let q = read_request(&d, 1)?;
         let mut held_gate = proxy.gate(Point::RawInsert, Stage::After).await;
-        let writing = write(&store, batch("held", vec![sample(&d, "held", 10, 1)?])?);
-        tokio::pin!(writing);
+        let mut writing=Box::pin(write(&store, batch("held", vec![sample(&d, "held", 10, 1)?])?));
         tokio::select! { _=&mut writing=>anyhow::bail!("write missed gate"), r=held_gate.wait()=>r?, }
         let end = Deadline::from_timeout(&Timer, Duration::from_secs(3))?;
-        let reading = store.query(&q, None, end);
-        tokio::pin!(reading);
+        let mut reading=Box::pin(store.query(&q, None, end));
         tokio::select! { biased; _=&mut reading=>anyhow::bail!("read skipped owner queue"), ()=std::future::ready(())=>{} }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut read_gate = proxy.gate(Point::Page, Stage::After).await;

@@ -135,7 +135,7 @@ pub async fn run(
     let result = match prepared {
         Ok((pg, ch, admin)) => {
             let deployment = Deployment { pg: &pg, ch: &ch };
-            std::panic::AssertUnwindSafe(scenario(&deployment, &admin))
+            std::panic::AssertUnwindSafe(Box::pin(scenario(&deployment, &admin)))
                 .catch_unwind()
                 .await
                 .map_err(|_| anyhow::anyhow!("fixture coordinator panicked"))

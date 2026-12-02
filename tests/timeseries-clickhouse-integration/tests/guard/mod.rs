@@ -19,7 +19,7 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
             .execute(&mut *blocker)
             .await?;
         let b = batch("blocked", vec![sample(&d, "blocked", 10, 3)?])?;
-        let writer = f.write(&b);
+        let writer = Box::pin(f.write(&b));
         let recover = async {
             tokio::time::timeout(Duration::from_secs(10),async {
             loop {
@@ -31,11 +31,11 @@ async fn revoke_drains_a_real_query_with_an_old_guard_snapshot() -> anyhow::Resu
             let active=format!("SELECT count() FROM system.processes WHERE query_id='{query_id}'");
             assert_eq!(f.ch.sql(&active).await?.trim(),"1");
             let auth = authority(TENANT)?;
-            let recovery = replacement.recover(
+            let recovery = Box::pin(replacement.recover(
                 &d.spec().scope,
                 &auth,
                 Deadline::from_timeout(&Timer, Duration::from_secs(30))?,
-            );
+            ));
             let release = async {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {

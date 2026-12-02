@@ -15,8 +15,7 @@ async fn dirty_revision_switches_cache_only_when_published_and_fold_resumes() ->
         let relay = Relay::new(f.ch).await?;
         let store = relay.store(f.pool(2).await?, limits()?).await?;
         let mut gate = relay.gate(Point::RawInsert, Stage::After).await;
-        let head = write(&store, stream_batch(&d, "other", "gap", 300)?);
-        tokio::pin!(head);
+        let mut head=Box::pin(write(&store, stream_batch(&d, "other", "gap", 300)?));
         tokio::select! {r=&mut head=>anyhow::bail!("missed head: {r:?}"),r=gate.wait()=>r?}
         let late = batch("late", vec![sample(&d, "late", 20, 7)?])?;
         assert!(matches!(f.write(&late).await?, Outcome::Unknown));
