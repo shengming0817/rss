@@ -12,7 +12,7 @@ const PASSWORD: &str = "fixture-only";
 const PREPARE: Duration = Duration::from_secs(180);
 const CLEANUP: Duration = Duration::from_secs(15);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Login {
     host: String,
     port: u16,

@@ -36,8 +36,8 @@ allow = [
   # Data License Agreement，宽松数据许可）授权该 CA 数据。仅此依赖使用，#1116 postgres adapter 激活。
   "CDLA-Permissive-2.0",
   # Boost Software License 1.0（OSI 批准 + FSF Free/Libre，宽松无 copyleft、二进制无需署名）。
-  # `xxhash-rust`（redis-rs 1.x 传递依赖，BSL-1.0 单授权，无 Apache/MIT 备选）经 deadpool-redis 引入，
-  # Saga Redis effect tests activate this dependency.`ryu`/`whoami` 等同名 BSL 条目均 dual-license 走 Apache，不依赖本条。
+  # `xxhash-rust`（redis-rs 1.x 传递依赖，BSL-1.0 单授权，无 Apache/MIT 备选）由 Saga 外部效果测试直接使用的 Redis 客户端引入。
+  # `ryu`/`whoami` 等同名 BSL 条目均 dual-license 走 Apache，不依赖本条。
   "BSL-1.0",
 ]
 # Internal publish=false packages are excluded from license validation.

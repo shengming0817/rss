@@ -10,13 +10,19 @@ workspace = true
 [features]
 default = ["example"]
 example = ["dep:rss-examples"]
+redis-effect = ["dep:redis"]
 
 [dependencies]
+redis = { version = "1.2.4", optional = true, default-features = false, features = ["tokio-comp"] }
 rss-examples = { path = "../../crates/examples", features = ["saga-pg"], optional = true }
 
 [[test]]
 name = "suite"
 required-features = ["example"]
+
+[[test]]
+name = "saga_process"
+required-features = ["redis-effect"]
 
 [dev-dependencies]
 anyhow.workspace = true
