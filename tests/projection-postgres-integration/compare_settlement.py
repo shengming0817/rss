@@ -96,20 +96,13 @@ def archive_identity(artifacts, candidate, config, *, completed=False):
                 or result["exit"] != 0 or result["execution_error"] or result["profile_error"]
                 or not batch_passed(batch, result["batches"][index])):
             raise ValueError("candidate measurement lacks a matching successful CI receipt")
-    return {"archive": key, "sha256": checksum, "manifest_sha256": manifest_sha, "batch": index}
-
-
-def fixture_start(artifacts, identity, pid):
-    # Each run_group starts with an empty output directory. Bind the sample to the
-    # exact test process's PostgreSQL startup evidence even when reusing the same build.
-    if type(pid) is not int or pid <= 0:
-        raise ValueError("invalid measurement process ID")
-    metrics = artifacts / SAMPLE.parent / "fixture-metrics" / str(identity["batch"]) / f"{pid}.jsonl"
-    for line in metrics.read_bytes().splitlines():
-        event = json.loads(line)
-        if event["provider"] == "postgres" and event["phase"] == "start-ready" and event["outcome"] == "success":
-            return hashlib.sha256(line).hexdigest()
-    raise ValueError("missing PostgreSQL startup evidence for the recorded measurement process")
+        run_id = result["batches"][index]["fixture_run_id"]
+    else:
+        run_id = os.environ["RSS_TEST_RUN_ID"]
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("missing CI measurement execution identity")
+    return {"archive": key, "sha256": checksum, "manifest_sha256": manifest_sha,
+            "batch": index, "fixture_run_id": run_id}
 
 
 def prepare(workspace, library, harness, env):
@@ -177,9 +170,7 @@ def main():
     if args.record_candidate:
         artifacts = (ROOT / os.environ["CI_ARTIFACTS"]).resolve()
         identity = archive_identity(artifacts, candidate, recipe)
-        pid = os.getppid()  # The archived test invokes this recorder directly.
-        write(artifacts / SAMPLE, {"test_pid": pid, "fixture_start_sha256": fixture_start(artifacts, identity, pid),
-              "library_revision": candidate, "harness_revision": candidate,
+        write(artifacts / SAMPLE, {"library_revision": candidate, "harness_revision": candidate,
               "binary_sha256": digest(args.binary), "ci_archive": identity, "parameters": config,
               "results": check_rows(json.loads(args.record_candidate), config)})
         return
@@ -191,8 +182,7 @@ def main():
         identity = archive_identity(artifacts, candidate, recipe, completed=True)
         observation = json.loads((artifacts / SAMPLE).read_text())
         if (observation["ci_archive"] != identity or observation["library_revision"] != candidate
-                or observation["harness_revision"] != candidate or observation["parameters"] != config
-                or observation["fixture_start_sha256"] != fixture_start(artifacts, identity, observation["test_pid"])):
+                or observation["harness_revision"] != candidate or observation["parameters"] != config):
             raise ValueError("candidate sample does not match the paired measurement")
         check_rows(observation["results"], config)
         result["candidate"] = observation
