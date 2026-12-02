@@ -60,6 +60,8 @@ members = [
   "tests/kafka-integration",
   "tests/amqp-integration",
   "tests/observation-postgres-integration",
+  "tests/audit-postgres-integration",
+  "tests/ledger-postgres-integration",
   "tests/postgres-integration",
 ]
 
