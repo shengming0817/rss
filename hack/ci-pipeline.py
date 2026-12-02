@@ -536,11 +536,14 @@ def run_group(group, bundle, manifest, manifest_digest):
                 command = [str(launcher), *batch['brokers'], '--', *command]
             status = run(command, env=env)
             outcome['exit'] = status
-            if batch['launcher'] and receipt.exists():
-                outcome['fixture'] = json.loads(receipt.read_text())
-            if batch['launcher'] and outcome['fixture'] is None:
-                error = 'launcher-setup' if status == 0 else error
-                status = status or 2
+            if batch['launcher']:
+                try:
+                    outcome['fixture'] = json.loads(receipt.read_text())
+                    if not isinstance(outcome['fixture'], dict) or 'cleanup' not in outcome['fixture']:
+                        raise ValueError('invalid fixture receipt')
+                except (OSError, ValueError):
+                    outcome['receipt_error'] = 'missing-or-invalid'
+                    status = status or 2
             code = status or code
     except KeyboardInterrupt:
         code, error = None, 'cancelled'
@@ -653,8 +656,10 @@ def coverage_report(bundle, manifest, manifest_digest):
                 status = 1
             for i, (batch, outcome) in enumerate(zip(chosen, result['batches'], strict=True)):
                 if (not isinstance(outcome, dict) or outcome.get('archive') != batch['archive'] or
-                        type(outcome.get('exit')) is not int or outcome['exit'] != 0):
-                    raise ValueError('missing or failed archive batch')
+                        type(outcome.get('exit')) is not int):
+                    raise ValueError('missing archive batch')
+                if outcome['exit'] != 0 or outcome.get('receipt_error'):
+                    status = 1
                 digests = outcome.get('profiles')
                 if not isinstance(digests, dict) or (batch['tests'] and not digests):
                     raise ValueError('missing required raw profiles for archive ' + batch['archive'])

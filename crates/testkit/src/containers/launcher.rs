@@ -195,7 +195,9 @@ pub async fn launch(arguments: Vec<String>) -> Result<i32> {
         let path = std::path::Path::new(&path);
         let store = || -> Result<()> {
             let temporary = tempfile::NamedTempFile::new_in(
-                path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new(".")),
             )?;
             serde_json::to_writer(temporary.as_file(), &receipt)?;
             temporary.persist(path)?;

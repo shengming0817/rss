@@ -486,6 +486,8 @@ def decisions(groups, evidence):
 def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old):
     roots, reverse, macros = workspace_graph(root, facts)
     package_paths = {name: path for path, name in roots}
+    test_only = {p['name'] for p in facts['packages'] if p['id'] in facts['workspace_members']
+                 and all(t['kind'] == ['test'] for t in p['targets'])}
     readmes = {str(package_paths[p['name']] / p['readme']) for p in facts['packages']
                if p['id'] in facts['workspace_members'] and p.get('readme')}
     explicit = {key: [(path, 'workspace-input') for _, path in changes
@@ -516,7 +518,7 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
     targets = {g['source'] for g in groups.values()}
     for group in groups.values():
         profile = (group['consumer'], group['default'], tuple(group['features']))
-        private.setdefault(profile, []).extend(group['inputs'])
+        private.setdefault((profile, group['owner_package']), []).extend(group['inputs'])
         modules.setdefault((profile, group['binary']), []).extend(group['test_inputs'])
     for key, group in groups.items():
         consumer = group['consumer']
@@ -544,7 +546,7 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
                     reason, compiled = 'possible-target-reader', path if status != 'D' else ''
                 elif ci_risk.hits(path, modules[profile, group['binary']]):
                     continue
-                elif ci_risk.hits(path, private[profile]):
+                elif ci_risk.hits(path, private[profile, group['owner_package']]):
                     if not ci_risk.hits(path, group['inputs']):
                         continue
                     reason = 'private-production'
@@ -554,6 +556,9 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
                         compiled = reader
                 elif consumer == package and path.startswith(str(package_paths[package] / 'tests') + '/'):
                     reason, compiled = 'test-support', path if status != 'D' else ''
+                # A library or build-script reader is outside a test executable's rustc dep-info.
+                if package != consumer or consumer not in test_only:
+                    compiled = ''
                 matches.append((path, reason, compiled))
         for path, reason, compiled in sorted(set(matches)):
             event = dict(changed_input=path, side='base' if old else 'head', affected_consumer=consumer,
@@ -600,7 +605,10 @@ def select(root, base, head):
                     survivors = [key] if key in groups else [k for k, g in groups.items()
                         if g['consumer'] == old_group['consumer'] or g['owner_package'] == old_group['owner_package']]
                     for survivor in survivors:
-                        evidence.setdefault(survivor, []).extend(events)
+                        current_events = evidence.setdefault(survivor, [])
+                        compiled = {(e['changed_input'], e['compiled_input']) for e in current_events if e['side'] == 'head'}
+                        current_events.extend(e if (e['changed_input'],e['compiled_input']) in compiled
+                                              else e | {'compiled_input': ''} for e in events)
                 packages = package_closure(affected | old_affected.intersection(reverse), reverse).intersection(reverse)
                 packages.update(groups[k]['consumer'] for k in evidence if k in groups)
                 return selection(False, packages, ['package-change'], decisions(groups, evidence))

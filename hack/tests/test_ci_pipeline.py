@@ -137,11 +137,11 @@ class PipelineTests(unittest.TestCase):
         for group in pipeline.GROUPS:
             folder = self.root / 'results' / group
             folder.mkdir(parents=True)
-            profile = folder / 'profiles/test.profraw'
-            profile.parent.mkdir()
+            profile = folder / 'profiles/0/test.profraw'
+            profile.parent.mkdir(parents=True)
             profile.write_bytes(b'profile')
             pipeline.write(folder / 'result.json', {'group': group, 'manifest': pipeline.sha(self.bundle / 'manifest.json'),
-                'exit': 0, 'execution_error': None, 'profile_error': False, 'profiles': {'test.profraw': pipeline.sha(profile)}})
+                'exit': 0, 'execution_error': None, 'profile_error': False, 'batches':[{'archive':'workspace','exit':0,'profiles':{'test.profraw':pipeline.sha(profile)}}]})
 
     def report(self):
         calls = []
@@ -234,7 +234,7 @@ class PipelineTests(unittest.TestCase):
     def test_profile_failure_keeps_test_exit_but_blocks_gate(self):
         def run(command, **kwargs):
             if kwargs.get('capture'): return 'rustc'
-            profile = self.root / 'results/unit/profiles/unreadable.profraw'
+            profile = self.root / 'results/unit/profiles/0/unreadable.profraw'
             profile.symlink_to(self.root / 'missing')
             return 9
         with patch.object(pipeline, 'run', run):
@@ -277,15 +277,33 @@ class PipelineTests(unittest.TestCase):
         self.results()
         path = self.root / 'results/kafka/result.json'
         good = json.loads(path.read_text())
-        for key, value in [('group', 'other-group'), ('manifest', 'other-sha'), ('profiles', {}), ('profiles', []), ('profiles', 'corrupt'), ('exit', '0'), ('profiles', {'../../escape.profraw': 'digest'})]:
+        for key, value in [('group','other-group'), ('manifest','other-sha'), ('batches',[]), ('exit','0')]:
             with self.subTest(key=key, value=value):
                 pipeline.write(path, good | {key: value})
                 self.assertNotEqual(self.report(), 0)
+        for bad in ({}, [], 'corrupt', {'../../escape.profraw':'digest'}):
+            pipeline.write(path, good | {'batches':[good['batches'][0] | {'profiles':bad}]})
+            self.assertNotEqual(self.report(), 0)
         pipeline.write(path, good)
-        (path.parent / 'profiles/test.profraw').write_bytes(b'corrupt')
+        (path.parent / 'profiles/0/test.profraw').write_bytes(b'corrupt')
         self.assertNotEqual(self.report(), 0)
         path.unlink()
         self.assertNotEqual(self.report(), 0)
+
+    def test_each_batch_requires_its_own_coverage_evidence(self):
+        self.manifest['groups']['unit'] *= 2
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
+        self.results()
+        folder = self.root/'results/unit'
+        result = json.loads((folder/'result.json').read_text())
+        result['batches'].append(result['batches'][0] | {'profiles':{}})
+        pipeline.write(folder/'result.json', result)
+        self.assertNotEqual(self.report(), 0)
+        (folder/'profiles/1').mkdir()
+        (folder/'profiles/1/test.profraw').write_bytes(b'profile')
+        result['batches'][1]['profiles'] = result['batches'][0]['profiles']
+        pipeline.write(folder/'result.json', result)
+        self.assertEqual(self.report(), 0)
 
     def test_affected_does_not_claim_workspace_coverage(self):
         with patch.object(pipeline, 'run', side_effect=AssertionError('must not report')):
@@ -416,7 +434,7 @@ class PipelineTests(unittest.TestCase):
             pipeline.write(self.bundle / 'manifest.json', self.manifest | {'archives': {'workspace': {'digest': pipeline.sha(archive)}}})
             used = Path(command[command.index('--archive-file') + 1])
             self.assertEqual(used.read_bytes(), b'archive')
-            (self.root / 'results/unit/profiles/test.profraw').write_bytes(b'profile')
+            (self.root / 'results/unit/profiles/0/test.profraw').write_bytes(b'profile')
             return 0
 
         with patch.object(pipeline, 'run', replace):

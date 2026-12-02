@@ -25,7 +25,7 @@ class ConsumerProof(unittest.TestCase):
             (root / 'hack').mkdir()
             for name in ('ci-impact.py', 'ci_risk.py'):
                 shutil.copyfile(HACK / name, root / 'hack' / name)
-            (root / '.gitignore').write_text('/artifacts/\n/target/\n__pycache__/\n')
+            (root / '.gitignore').write_text('/target/\n__pycache__/\n')
             (root / 'Cargo.toml').write_text('[workspace]\nmembers=["engine","proof-integration"]\nresolver="2"\n')
             for name in ('engine', 'proof-integration'):
                 pkg = root / name
@@ -73,9 +73,80 @@ class ConsumerProof(unittest.TestCase):
                         specs = list(pipeline.archive_specs(explicit))
                         self.assertEqual(len(specs), 1)
                         self.assertEqual(specs[0][2][0]['binary'], 'socket')
+                    (root/'unexpected.rs').touch()
+                    with self.assertRaisesRegex(ValueError, 'clean candidate'):
+                        pipeline.verify_source(plan)
+                    (root/'unexpected.rs').unlink()
                     chosen['namespace'] = 'missing'
                     with self.assertRaisesRegex(ValueError, 'zero runnable|unowned'):
                         pipeline.build(plan)
+
+    def test_shared_target_source_and_unrelated_cross_package_input_execute(self):
+        from contextlib import chdir
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root/'hack').mkdir()
+            for name in ('ci-impact.py', 'ci_risk.py'):
+                shutil.copyfile(HACK/name, root/'hack'/name)
+            (root/'.config').mkdir()
+            (root/'.config/nextest.toml').write_text('[profile.risk]\narchive.include=[]\n')
+            (root/'.gitignore').write_text('/target/\n__pycache__/\n')
+            (root/'Cargo.toml').write_text('[workspace]\nmembers=["engine","shared","proof-integration","other-integration"]\nresolver="2"\n')
+            def command(*args):
+                return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            def commit():
+                command('/usr/bin/git','add','Cargo.toml','Cargo.lock','engine','shared','proof-integration','other-integration','hack','.config','.gitignore')
+                command('/usr/bin/git','-c','user.name=CI','-c','user.email=ci@example.com','commit','-qm','fixture')
+                return command('/usr/bin/git','rev-parse','HEAD')
+            def group(id, options=''):
+                return f'/* rss-ci\n[[risk_group]]\nid="{id}"\nowner_package="engine"\n{options}*/\n'
+            for name in ('engine','shared','proof-integration','other-integration'):
+                package = root/name
+                package.mkdir()
+                manifest = '[package]\nname="'+name+'"\nversion="0.0.1"\nedition="2024"\n'
+                if name.endswith('-integration'):
+                    (package/'tests').mkdir()
+                    manifest += '[dev-dependencies]\nengine={path="../engine"}\n'
+                else:
+                    (package/'src').mkdir()
+                    (package/'src/lib.rs').write_text('pub const VALUE: u32 = 0;\n')
+                (package/'Cargo.toml').write_text(manifest)
+            (root/'engine/src/private.rs').write_text('pub(crate) const VALUE: u32 = 0;\n')
+            (root/'engine/src/lib.rs').write_text('mod private; pub fn value()->u32 {private::VALUE}\n')
+            # The workspace's existing T1 compiler partition also works on this miniature fixture.
+            (root/'engine/tests').mkdir()
+            (root/'engine/tests/consumer.rs').write_text('#[test] fn public_api() {let _=engine::value();}\n')
+            targets=root/'proof-integration/tests'
+            source=targets/'dr.rs'
+            source.write_text(group('dr','inputs=["src/private.rs"]\n')+
+                              'pub const VALUE:u32=0; #[test] fn own() {let _=VALUE;}\n')
+            (targets/'secondary.rs').write_text(group('secondary')+
+                '#[path="dr.rs"] mod reused; #[test] fn reader(){assert_eq!(reused::VALUE,0);}\n')
+            (targets/'extra.rs').write_text(group('external','role="scale"\nworkspace_inputs=["shared/src/lib.rs"]\n')+
+                '#[path="../../shared/src/lib.rs"] mod shared; #[test] fn reader(){assert_eq!(shared::VALUE,0);}\n')
+            (root/'other-integration/tests/suite.rs').write_text(group('other')+'#[test] fn own() {let _=engine::value();}\n')
+            command('cargo','generate-lockfile','--offline')
+            command('/usr/bin/git','init','-q')
+            base=commit()
+            with chdir(root), patch.object(pipeline,'ROOT',root), patch.object(pipeline,'ARTIFACTS',root/'proof-output'), patch.dict(
+                    os.environ,dict(CI_FULL='0',CI_FILTER='all()', CARGO_TARGET_DIR=str(root/'target'))):
+                for path, text, expected in [(source, source.read_text().replace('VALUE:u32=0','VALUE:u32=1'), 'secondary'),
+                                              (root/'shared/src/lib.rs','pub const VALUE:u32=1;\n','extra'),
+                                              (root/'engine/src/private.rs','pub(crate) const VALUE:u32=1;\n','')]:
+                    path.write_text(text)
+                    head=commit()
+                    with patch.dict(os.environ,dict(CI_HEAD=head,CI_BASE=base)):
+                        plan=pipeline.selection()
+                    base=head
+                    selected={g['id'] for g in plan['risk_groups'] if g['selected']}
+                    if not expected:
+                        self.assertEqual(selected, {'other','dr'})
+                        continue
+                    self.assertEqual(pipeline.build(plan),0)
+                    compiled=json.loads((root/'proof-output/build/manifest.json').read_text())
+                    tests=[t for b in compiled['groups']['providers'] for t in b['tests']]
+                    self.assertIn('proof-integration::'+expected, {t['binary'] for t in tests})
+                    self.assertNotEqual(pipeline.execute(plan,'providers'),0)
 
     def test_equivalent_feature_requests_have_one_execution_archive(self):
         group = dict(id='one', consumer='proof-integration', binary='suite', default=True,
@@ -96,6 +167,10 @@ class ConsumerProof(unittest.TestCase):
         rows = pipeline.archived_tests(plan, members, [], {}, available, [])
         self.assertEqual([(r['binary'], r['risks']) for r in rows],
                          [('sample::first',[('sample','one'),('sample','two')]), ('sample::second',[('sample','three')])])
+        broker_owner = group | {'id':'broker', 'brokers':['mqtt'], 'selected':False}
+        paired = pipeline.archived_tests(plan, members + [broker_owner], [], {}, available, [])
+        self.assertEqual(paired[0]['brokers'], ['mqtt'])
+        self.assertNotIn(('sample','broker'), paired[0]['risks'])
         missing = group | {'owner_package':'second-owner', 'namespace':'absent'}
         with self.assertRaisesRegex(ValueError, 'zero runnable'):
             pipeline.archived_tests(plan, members + [missing], [], {}, available, [])
