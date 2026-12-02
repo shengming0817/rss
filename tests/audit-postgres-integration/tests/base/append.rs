@@ -25,28 +25,10 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
     let receipts = store
         .append_batch_in_transaction(&mut tx, store.try_admit(&rows)?, &c)
         .await?;
-    assert_eq!(
-        receipts.iter().map(|r| r.inserted()).collect::<Vec<_>>(),
-        [true, false, false]
-    );
-    assert_eq!(receipts[1].record().position(), first.record().position());
-    assert_eq!(
-        receipts[0].record().position(),
-        receipts[2].record().position()
-    );
-    for (actual, input) in receipts.iter().zip(&rows) {
-        assert_eq!(
-            actual.record().prepared().canonical_bytes(),
-            input.canonical_bytes()
-        );
-        assert_eq!(actual.record().ledger_sequence(), None);
-    }
-    let state = async || -> anyhow::Result<(i64, i64)> {
-        Ok(sqlx::query_as("SELECT (SELECT count(*) FROM rss_audit.records),(SELECT count(*) FROM public.business_changes)").fetch_one(&db.admin).await?)
-    };
-    assert_eq!(state().await?, (1, 0));
+    check_receipts(&receipts, &rows, first.record().position());
+    assert_eq!(durable_counts(db).await?, (1, 0));
     tx.commit().await?;
-    assert_eq!(state().await?, (2, 1));
+    assert_eq!(durable_counts(db).await?, (2, 1));
     let durable: (i64, i64, Vec<u8>) = sqlx::query_as(
         "SELECT position,recorded_at,canonical FROM rss_audit.records WHERE event_id='new'",
     )
@@ -60,6 +42,12 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
             new.canonical_bytes().to_vec()
         )
     );
+    abort_conflicting_batch(db, &store).await
+}
+
+async fn abort_conflicting_batch(db: &pg::Database, store: &PgAudit) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let c = control(&cancel)?;
     let mut tx = pg::begin(&db.writer, TENANT).await?;
     sqlx::query("INSERT INTO public.business_changes VALUES ('abort')")
         .execute(&mut *tx)
@@ -75,6 +63,33 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
         Err(Error::Conflict)
     ));
     tx.rollback().await?;
-    assert_eq!(state().await?, (2, 1));
+    assert_eq!(durable_counts(db).await?, (2, 1));
     Ok(())
+}
+
+async fn durable_counts(db: &pg::Database) -> anyhow::Result<(i64, i64)> {
+    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM rss_audit.records),(SELECT count(*) FROM public.business_changes)").fetch_one(&db.admin).await?)
+}
+
+fn check_receipts(
+    receipts: &[rss_audit_postgres::StagedAppend],
+    rows: &[rss_audit_core::PreparedAuditV1],
+    original_position: u64,
+) {
+    assert_eq!(
+        receipts.iter().map(|r| r.inserted()).collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    assert_eq!(receipts[1].record().position(), original_position);
+    assert_eq!(
+        receipts[0].record().position(),
+        receipts[2].record().position()
+    );
+    for (actual, input) in receipts.iter().zip(rows) {
+        assert_eq!(
+            actual.record().prepared().canonical_bytes(),
+            input.canonical_bytes()
+        );
+        assert_eq!(actual.record().ledger_sequence(), None);
+    }
 }

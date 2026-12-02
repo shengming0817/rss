@@ -17,20 +17,37 @@ async fn role_grants_tenant_policy_and_reader_transaction_are_enforced_by_postgr
 async fn run(db: &pg::Database) -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
     let c = control(&cancel)?;
-    let writer = PgAudit::new(db.writer.clone(), Integrity::Plain, budget()?, &c).await?;
+    seed_tenants(db, &c).await?;
+    let tenant = TenantId::parse(TENANT)?;
+    reader_login_access(db, tenant, &c).await?;
+    writer_login_cannot_mutate_from_reader(db, tenant).await
+}
+
+async fn seed_tenants(
+    db: &pg::Database,
+    c: &rss_audit_postgres::Control<'_, crate::pg_clock::TestClock>,
+) -> anyhow::Result<()> {
+    let writer = PgAudit::new(db.writer.clone(), Integrity::Plain, budget()?, c).await?;
     for tenant in [TENANT, OTHER] {
         committed(
             writer
-                .append(&record(tenant, "same", tenant.as_bytes())?, &c)
+                .append(&record(tenant, "same", tenant.as_bytes())?, c)
                 .await,
         )?;
     }
+    Ok(())
+}
+
+async fn reader_login_access(
+    db: &pg::Database,
+    tenant: TenantId,
+    c: &rss_audit_postgres::Control<'_, crate::pg_clock::TestClock>,
+) -> anyhow::Result<()> {
     let reader_pool = db.reader().await?;
-    let reader = PgAuditReader::new(reader_pool.clone(), Integrity::Plain, &c).await?;
-    let tenant = TenantId::parse(TENANT)?;
+    let reader = PgAuditReader::new(reader_pool.clone(), Integrity::Plain, c).await?;
     let page = committed(
         reader
-            .read_page(Cursor::start(tenant), ReadLimit::new(2, 4096)?, &c)
+            .read_page(Cursor::start(tenant), ReadLimit::new(2, 4096)?, c)
             .await,
     )?;
     assert_eq!(page.records().len(), 1);
@@ -43,14 +60,24 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
         [TENANT]
     );
     tx.rollback().await?;
-    let denied = PgAudit::new(reader_pool.clone(), Integrity::Plain, budget()?, &c).await?;
+    let denied = PgAudit::new(reader_pool.clone(), Integrity::Plain, budget()?, c).await?;
     assert!(matches!(
-        committed(denied.append(&record(TENANT, "forbidden", b"x")?, &c).await),
+        committed(denied.append(&record(TENANT, "forbidden", b"x")?, c).await),
         Err(Error::Storage {
             kind: StorageFailure::PermissionDenied,
             ..
         })
     ));
+    reader_pool.close().await;
+    Ok(())
+}
+
+async fn writer_login_cannot_mutate_from_reader(
+    db: &pg::Database,
+    tenant: TenantId,
+) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let c = control(&cancel)?;
     let reader = PgAuditReader::new(db.writer.clone(), Integrity::Plain, &c).await?;
     let attempt = reader
         .read_tx_with_context(tenant, &c, (), |_, tx| {
@@ -69,6 +96,5 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
         .await;
     assert!(attempt.fold(|_|false,|_|false,|error| matches!(error,
             rss_audit_postgres::TransactionError::Operation(sqlx::Error::Database(e)) if e.code().as_deref()==Some("25006")),|_|false,|_|false,|_|false));
-    reader_pool.close().await;
     Ok(())
 }
