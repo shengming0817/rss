@@ -25,7 +25,6 @@ base64.workspace = true
 zeroize.workspace = true
 [features]
 default = []
-integration = []
 timescaledb = []
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }

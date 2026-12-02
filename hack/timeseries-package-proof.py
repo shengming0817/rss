@@ -45,9 +45,13 @@ def main():
             native = name.startswith("timescale-")
             install = "timeseries-timescale-install" if native else "timeseries-install"
             run = "timeseries-timescale" if native else "timeseries-pg"
-            target = {"pg": "example_consumer", "timescale-shared": "timescale_shared_consumer", "timescale-native": "timescale_native_consumer"}[name]
+            if native:
+                package, target = "timeseries-timescaledb-integration", "timescale_consumer"
+                case = "shared::example" if name == "timescale-shared" else "native::example"
+            else:
+                package, target, case = "timeseries-postgres-integration", "suite", "examples::example_consumer"
             cargo(["build", "--locked", "--bin", run, "--bin", install], directory)
-            provider_consumer(directory, "timeseries-postgres-integration", "suite", f"examples::{target}", {
+            provider_consumer(directory, package, target, case, {
                 "RSS_TIMESERIES_INSTALL": install, "RSS_TIMESERIES_EXAMPLE": run,
             })
         shutil.rmtree(directory / "target")

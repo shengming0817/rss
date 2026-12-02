@@ -24,6 +24,10 @@ WITH RECURSIVE reachable AS (
  UNION ALL SELECT a.grantee,a.is_grantable FROM funcs p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
 )
 SELECT session_user=current_user
+ AND NOT EXISTS (SELECT FROM pg_inherits i JOIN pg_class parent ON parent.oid=i.inhparent JOIN pg_class child ON child.oid=i.inhrelid
+                 WHERE parent.relnamespace='rss_timeseries'::regnamespace AND parent.relkind IN ('r','p')
+                   AND NOT (parent.relname='samples' AND EXISTS(SELECT FROM _timescaledb_catalog.chunk chunk JOIN _timescaledb_catalog.hypertable h ON h.id=chunk.hypertable_id
+                       WHERE chunk.relid=child.oid AND h.schema_name='rss_timeseries' AND h.table_name='samples')))
  AND current_setting('server_version_num')::integer BETWEEN 170006 AND 179999
  AND has_schema_privilege(current_user,'rss_timeseries','USAGE')
  AND (SELECT count(*)=12 FROM relations WHERE relkind='r')

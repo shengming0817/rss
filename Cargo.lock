@@ -5830,6 +5830,24 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rss-examples",
+ "rss-request-context",
+ "rss-timeseries",
+ "rss-timeseries-postgres",
+ "serde_json",
+ "sqlx",
+ "testkit",
+ "tokio",
+]
+
+[[package]]
+name = "timeseries-timescaledb-integration"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rss-examples",
+ "rss-request-context",
+ "rss-timeseries",
+ "rss-timeseries-postgres",
  "serde_json",
  "sqlx",
  "testkit",
