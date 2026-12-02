@@ -54,19 +54,8 @@ async fn late_business_recheck_rolls_back_the_page() -> anyhow::Result<()> {
     prove(recheck_page).await
 }
 async fn recheck_page(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::raw_sql("CREATE TABLE public.business_rule(allowed boolean NOT NULL);
-            INSERT INTO public.business_rule VALUES(true); GRANT SELECT ON public.business_rule TO proof_writer;
-            ALTER ROLE proof_writer SET default_transaction_isolation='repeatable read'").execute(&db.admin).await?;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with((*db.writer.connect_options()).clone())
-        .await?;
-    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(isolation, "repeatable read");
+    let (pool, store) = repeatable_read_host(db, f).await?;
     let c = f.control();
-    let store = PgStore::new(pool.clone(), &c).await?;
     let claim = store.takeover(&f.scope, &DEFINITION, &c).await?;
     let pause = Arc::new(Pause::default());
     let exec = store.projection(claim, Recheck(Some(pause.clone())))?;
@@ -88,11 +77,10 @@ async fn recheck_page(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<(
     };
     let (error, ()) = tokio::try_join!(
         async {
-            Ok(exec
-                .execute_batch(None, page.clone(), &c)
+            exec.execute_batch(None, page.clone(), &c)
                 .await
                 .err()
-                .context("expected batch rejection")?)
+                .context("expected batch rejection")
         },
         change
     )?;
@@ -155,4 +143,23 @@ async fn finish_conflict(db: &crate::pg::Database, f: &Fixture) -> anyhow::Resul
     tx.rollback().await?;
     f.receipt("first", Some(Position::new(0)?), false).await?;
     durable(&db.admin, Some(0), &["seed"], &["seed"]).await
+}
+
+async fn repeatable_read_host(
+    db: &crate::pg::Database,
+    f: &Fixture,
+) -> anyhow::Result<(sqlx::PgPool, PgStore)> {
+    sqlx::raw_sql("CREATE TABLE public.business_rule(allowed boolean NOT NULL);
+            INSERT INTO public.business_rule VALUES(true); GRANT SELECT ON public.business_rule TO proof_writer;
+            ALTER ROLE proof_writer SET default_transaction_isolation='repeatable read'").execute(&db.admin).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with((*db.writer.connect_options()).clone())
+        .await?;
+    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(isolation, "repeatable read");
+    let store = PgStore::new(pool.clone(), &f.control()).await?;
+    Ok((pool, store))
 }

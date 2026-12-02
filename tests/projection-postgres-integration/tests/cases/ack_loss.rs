@@ -34,6 +34,43 @@ async fn lose_ack(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
     tx.commit().await?;
     let exec = f.worker(Write).await?;
     let limits = RunLimit::new(PageBudget::new(2, 8)?, 4)?;
+    let report = interrupt_commit(db, run_batched(&f.store, &exec, &c, limits)).await?;
+    let error = report
+        .into_result()
+        .err()
+        .context("commit unexpectedly acknowledged")?;
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(error.diagnostic().map(|d| d.phase()), Some(Phase::Commit));
+    verify_replay(db, f, limits).await
+}
+async fn verify_replay(db: &pg::Database, f: &Fixture, limits: RunLimit) -> anyhow::Result<()> {
+    let c = f.control();
+    let fresh = PgPoolOptions::new()
+        .connect_with((*db.writer.connect_options()).clone())
+        .await?;
+    let reopened = PgStore::new(fresh.clone(), &c).await?;
+    let worker = reopened.projection(reopened.takeover(&f.scope, &DEFINITION, &c).await?, Write)?;
+    for id in ["a", "b"] {
+        assert!(
+            matches!(reopened.receipt_status(&ReceiptQuery::new(f.scope.clone(),DEFINITION,id)?,&c).await?,ReceiptStatus::Settled(cp) if cp.position==Some(Position::new(1)?))
+        );
+    }
+    let report = run_batched(&reopened, &worker, &c, limits)
+        .await
+        .into_result()?;
+    assert_eq!(
+        (report.stop, report.applied, report.position),
+        (Stop::CaughtUp, 0, Some(Position::new(1)?))
+    );
+    durable(&db.admin, Some(1), &["a", "b"], &["a", "b"]).await?;
+    fresh.close().await;
+    Ok(())
+}
+
+async fn interrupt_commit(
+    db: &pg::Database,
+    run: impl std::future::IntoFuture<Output = rss_projection::Report>,
+) -> anyhow::Result<rss_projection::Report> {
     let probe_sql = "INSERT INTO public.replication_probe VALUES (1)";
     sqlx::query("CREATE TABLE public.replication_probe(n integer)")
         .execute(&db.admin)
@@ -59,10 +96,7 @@ async fn lose_ack(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
                 ensure!(killed, "commit backend still alive");
                 anyhow::Ok(())
             };
-            let (outcome, ()) = tokio::try_join!(
-                async { anyhow::Ok(run_batched(&f.store, &exec, &c, limits).await) },
-                interrupt
-            )?;
+            let (outcome, ()) = tokio::try_join!(async { anyhow::Ok(run.await) }, interrupt)?;
             anyhow::Ok(outcome)
         };
         tokio::select! {r=probe => {r?; anyhow::bail!("WAL probe stopped early")}, r=exercise=>r}
@@ -74,30 +108,5 @@ async fn lose_ack(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
     sqlx::query("SELECT pg_reload_conf()")
         .execute(&db.admin)
         .await?;
-    let error = attempt?
-        .into_result()
-        .err()
-        .context("commit unexpectedly acknowledged")?;
-    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
-    assert_eq!(error.diagnostic().map(|d| d.phase()), Some(Phase::Commit));
-    let fresh = PgPoolOptions::new()
-        .connect_with((*db.writer.connect_options()).clone())
-        .await?;
-    let reopened = PgStore::new(fresh.clone(), &c).await?;
-    let worker = reopened.projection(reopened.takeover(&f.scope, &DEFINITION, &c).await?, Write)?;
-    for id in ["a", "b"] {
-        assert!(
-            matches!(reopened.receipt_status(&ReceiptQuery::new(f.scope.clone(),DEFINITION,id)?,&c).await?,ReceiptStatus::Settled(cp) if cp.position==Some(Position::new(1)?))
-        );
-    }
-    let report = run_batched(&reopened, &worker, &c, limits)
-        .await
-        .into_result()?;
-    assert_eq!(
-        (report.stop, report.applied, report.position),
-        (Stop::CaughtUp, 0, Some(Position::new(1)?))
-    );
-    durable(&db.admin, Some(1), &["a", "b"], &["a", "b"]).await?;
-    fresh.close().await;
-    Ok(())
+    attempt
 }
