@@ -54,9 +54,11 @@ class PipelineTests(unittest.TestCase):
                          patch.object(pipeline, 'ROOT', self.root), \
                          patch.object(Path, 'home', return_value=home), \
                          patch.object(pipeline, 'run', run), \
-                         patch.object(pipeline, 'inventory', return_value={}):
+                         patch.object(pipeline, 'inventory', return_value={}) as discovery:
                         self.assertEqual(pipeline.build(self.plan | {
                             'full': False, 'packages': ['sample'], 'coverage': covered}), 0)
+                    for call in discovery.call_args_list:
+                        self.assertTrue(call.kwargs['env']['LLVM_PROFILE_FILE'].endswith('/list-%p-%m.profraw'))
                     manifest = json.loads((self.bundle / 'manifest.json').read_text())
                     self.assertEqual(manifest['cargo_home'], str(expected))
                     cargo_calls = [env for command, env in calls if command[0] == 'cargo']

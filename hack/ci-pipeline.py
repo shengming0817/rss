@@ -177,9 +177,9 @@ def metadata_args(extracted):
     return ['--binaries-metadata', str(meta / 'binaries-metadata.json'), '--cargo-metadata', str(meta / 'cargo-metadata.json'), '--workspace-remap', str(ROOT), '--target-dir-remap', str(extracted / 'target')]
 
 
-def inventory(arguments, expression='all()'):
+def inventory(arguments, expression='all()', *, env=None):
     data = json.loads(run(['cargo', 'nextest', 'list', '--ignore-default-filter', '--run-ignored', 'all', *arguments,
-                           '-E', expression, '--message-format', 'json'], capture=True))
+                           '-E', expression, '--message-format', 'json'], env=env, capture=True))
     return {(suite['package-name'], binary, name): test['ignored']
             for binary, suite in data['rust-suites'].items()
             for name, test in suite.get('testcases', {}).items() if test['filter-match']['status'] == 'matches'}
@@ -261,8 +261,8 @@ def risk_ref(group):
     return (group['owner_package'], group['id'])
 
 
-def archived_tests(plan, members, args, dep_info, available, decisions):
-    permitted = available if plan['requested'] == 'all()' else inventory(args, plan['requested'])
+def archived_tests(plan, members, args, dep_info, available, decisions, *, env=None):
+    permitted = available if plan['requested'] == 'all()' else inventory(args, plan['requested'], env=env)
     targets = {(g['consumer'], g['binary']) for g in plan['risk_groups']}
     rows, matched = [], set()
     for (package, binary, name), ignored in sorted(available.items()):
@@ -405,13 +405,16 @@ def build(plan):
                  '--workspace-remap', str(ROOT), '--list-type', 'binaries-only', '--message-format', 'json'], env=env, capture=True)
             args = metadata_args(extracted)
             identity = json.loads((extracted / 'target/nextest/binaries-metadata.json').read_text())['rust-build-meta']
-            available = inventory(args)
+            # Listing runs instrumented test binaries. Discovery counters are temporary,
+            # separate from both compilation and the actual per-batch coverage evidence.
+            listing_env = env | {'LLVM_PROFILE_FILE': str(extracted / 'list-%p-%m.profraw')}
+            available = inventory(args, env=listing_env)
             decisions = []
-            rows = archived_tests(plan, members, args, deps, available, decisions)
+            rows = archived_tests(plan, members, args, deps, available, decisions, env=listing_env)
             all_names = {}
             for _, binary, name in available:
                 all_names.setdefault(binary, set()).add(name)
-            consumer = inventory(args, COMPILER) if not members else {}
+            consumer = inventory(args, COMPILER, env=listing_env) if not members else {}
             partitions = {}
             for row in rows:
                 package = row['package']
