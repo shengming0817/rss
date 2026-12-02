@@ -12,7 +12,7 @@ async fn verify(
         anyhow::bail!("unconfirmed target revision")
     };
     assert_eq!(receipt.new_samples(), 1);
-    f.ch.sql("SYSTEM FLUSH LOGS")
+    f.ch.sql("SYSTEM FLUSH LOGS query_log")
         .await
         .context("flush verification query log")?;
     let sql=format!("SELECT read_rows,ProfileEvents['SelectedMarks'] FROM system.query_log
@@ -44,12 +44,15 @@ async fn verification_skips_unrelated_physical_history() -> anyhow::Result<()> {
         // insert thread. Preparing noise must not repeatedly scan or merge the growing table.
         f.ch.sql("CREATE TABLE default.history_seed ENGINE=Memory AS SELECT * FROM rss_ts_ch.raw WHERE revision=1").await?;
         for partition in 1..=8 {
+            // ClickHouse checks process RSS, including dirty allocator pages left by the
+            // previous fixture INSERT. Return those pages before building the next part.
+            f.ch.sql("SYSTEM JEMALLOC PURGE").await?;
             let time_base:i64=partition*2_592_000_000_000;
             let insert=format!("INSERT INTO rss_ts_ch.raw
                 SELECT r.* REPLACE (concat('history-',toString(n.number)) AS sample_id,
                     toInt64(1000000) AS revision,toInt64({time_base}+n.number) AS observed_at)
                 FROM default.history_seed r CROSS JOIN numbers(32768) AS n
-                SETTINGS max_threads=1,max_insert_threads=1,max_block_size=2048");
+                SETTINGS max_threads=1,max_insert_threads=1,max_block_size=1024,min_insert_block_size_rows=1024,min_insert_block_size_bytes=0");
             f.ch.sql(&insert).await.with_context(||format!("prepare history partition {partition}"))?;
         }
         assert_eq!(
@@ -58,6 +61,7 @@ async fn verification_skips_unrelated_physical_history() -> anyhow::Result<()> {
                 .trim(),
             "262144"
         );
+        f.ch.sql("SYSTEM JEMALLOC PURGE").await?;
         let grown = verify(&f, &d, "with-history", 2).await?;
         assert!(
             small.0 > 0 && grown.0 > 0 && grown.0 <= small.0 + 16384,
