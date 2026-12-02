@@ -3,7 +3,7 @@
 id = "timescale.shared-isolation"
 owner_package = "rss-timeseries-postgres"
 namespace = "shared"
-inputs = ["src/prepare.rs", "src/prepare/", "src/timescale/probe.rs", "src/timescale/install.rs"]
+inputs = ["src/prepare.rs", "src/prepare/", "src/timescale/probe.rs", "src/timescale/install.rs", "src/timescale/native_catalog.sql"]
 test_inputs = ["tests/shared/"]
 [[risk_group]]
 id = "timescale.native-admission"
@@ -34,7 +34,7 @@ mod publication;
 mod shared;
 
 async fn database(a: testkit::NetworkAttachment<'_>) -> anyhow::Result<testkit::PgTlsFixture> {
-    Ok(testkit::timescaledb_tls(a, testkit::PgTlsServerIdentity::MatchingHost).await?)
+    testkit::timescaledb_tls(a, testkit::PgTlsServerIdentity::MatchingHost).await
 }
 async fn install(
     admin: &PgPool,

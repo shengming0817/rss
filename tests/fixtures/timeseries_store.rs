@@ -144,6 +144,14 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub async fn open(name: &str, profile: StorageProfile, caps: Limits) -> anyhow::Result<Self> {
+        Self::with_connections(name, profile, caps, 1).await
+    }
+    pub async fn with_connections(
+        name: &str,
+        profile: StorageProfile,
+        caps: Limits,
+        connections: u32,
+    ) -> anyhow::Result<Self> {
         let network = testkit::bridge_network(name).await?;
         let attachment = testkit::NetworkAttachment {
             network: network.name(),
@@ -164,7 +172,7 @@ impl Fixture {
         sqlx::raw_sql(ROLES).execute(&admin).await?;
         let maintenance = crate::install(&admin, &profile, &base).await?;
         let pool = PgPoolOptions::new()
-            .max_connections(1)
+            .max_connections(connections)
             .connect_with(
                 base.username("ts_runtime")
                     .password("fixture-only")

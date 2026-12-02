@@ -88,10 +88,25 @@ BEGIN
   ), affected AS MATERIALIZED (
    SELECT series_hash,range_agg(int8range(at_time,at_time+1,'[)')) AS changes
    FROM admitted GROUP BY series_hash
+  ), bounded AS MATERIALIZED (
+   -- FORCE RLS prevents pushing the range overlap operator into a GiST scan.
+   -- The longest clean dependency span bounds candidate ends even for predecessor-sensitive folds.
+   SELECT a.*, (SELECT m.hi-lower(m.impact) FROM rss_timeseries.summaries m
+    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,a.series_hash)
+      AND NOT m.dirty ORDER BY m.hi-lower(m.impact) DESC LIMIT 1) AS span
+   FROM affected a
   ), dirtied AS (
-   UPDATE rss_timeseries.summaries m SET dirty=true FROM affected a
-   WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,a.series_hash)
-     AND NOT m.dirty AND m.impact && a.changes
+   UPDATE rss_timeseries.summaries target SET dirty=true
+   FROM bounded a CROSS JOIN LATERAL unnest(a.changes) w(r)
+   CROSS JOIN LATERAL (
+    SELECT m.ctid FROM rss_timeseries.summaries m
+    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,a.series_hash)
+      AND NOT m.dirty AND m.hi>lower(w.r)
+      AND m.hi<=upper(w.r)-1+least(a.span,9223372036854775807-(upper(w.r)-1))
+      AND m.impact && w.r
+    -- Keep the index probe parameterized by this disjoint range.
+    OFFSET 0
+   ) candidates WHERE target.ctid=candidates.ctid
   )
   SELECT r.error_code,(SELECT count(*) FROM samples),(SELECT micros FROM admission_time),b.raw,b.digest
   INTO failure,added,received,suspect_raw,suspect_digest FROM rejected r LEFT JOIN bad_definition b ON true;

@@ -9,7 +9,7 @@ test_inputs = ["tests/admission/"]
 id = "pg.settlement"
 owner_package = "rss-timeseries-postgres"
 namespace = "settlement"
-inputs = ["src/prepare.rs", "src/prepare/"]
+inputs = ["src/write.rs", "src/prepare.rs", "src/prepare/"]
 test_inputs = ["tests/settlement/"]
 [[risk_group]]
 id = "pg.isolation"
@@ -27,7 +27,7 @@ test_inputs = ["tests/pages/"]
 id = "pg.rollup"
 owner_package = "rss-timeseries-postgres"
 namespace = "rollup"
-inputs = ["src/aggregate/", "src/maintain/recompute.rs", "src/read.rs", "src/read/query.rs"]
+inputs = ["src/aggregate.rs", "src/aggregate/", "src/maintain/recompute.rs", "src/read.rs", "src/read/query.rs"]
 test_inputs = ["tests/rollup/"]
 [[risk_group]]
 id = "pg.lifecycle"
@@ -79,7 +79,7 @@ mod pages;
 mod rollup;
 mod settlement;
 async fn database(a: testkit::NetworkAttachment<'_>) -> anyhow::Result<testkit::PgTlsFixture> {
-    Ok(testkit::postgres_tls(a, testkit::PgTlsServerIdentity::MatchingHost).await?)
+    testkit::postgres_tls(a, testkit::PgTlsServerIdentity::MatchingHost).await
 }
 async fn install(
     admin: &PgPool,

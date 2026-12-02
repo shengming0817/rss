@@ -14,6 +14,7 @@ async fn mixed_replay_invalidates_only_changed_buckets_and_restarts_partial_fold
                 sample(&d, "a", 2, 2)?,
                 sample(&d, "b", 3, 3)?,
                 control.clone(),
+                sample(&d, "end", 22, 2)?,
             ],
         )?)
         .await?,
@@ -24,15 +25,22 @@ async fn mixed_replay_invalidates_only_changed_buckets_and_restarts_partial_fold
             name,
             MaintenanceAction::Recompute {
                 spec: sp.clone(),
-                window: window(0, 20)?,
+                window: window(0, 30)?,
             },
             1,
         )
     };
     complete(&f.store, recalc("seed")?).await?;
     confirmed(
-        f.write(&batch("mixed", vec![control, sample(&d, "fresh", 4, 4)?])?)
-            .await?,
+        f.write(&batch(
+            "mixed",
+            vec![
+                control,
+                sample(&d, "fresh", 4, 4)?,
+                sample(&d, "other-fresh", 23, 3)?,
+            ],
+        )?)
+        .await?,
     )?;
     assert_eq!(
         aggregate(&f.store, sp.clone(), 0, 10)
@@ -45,6 +53,12 @@ async fn mixed_replay_invalidates_only_changed_buckets_and_restarts_partial_fold
             .await?
             .refreshed_through,
         Some(Timestamp::new(20)?)
+    );
+    assert_eq!(
+        aggregate(&f.store, sp.clone(), 20, 30)
+            .await?
+            .refreshed_through,
+        None
     );
     let work = recalc("again")?;
     let req = Authorized::<MaintenanceRequest>::verify(&authority(TENANT)?, work)?;

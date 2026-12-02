@@ -74,8 +74,10 @@ CREATE TABLE rss_timeseries.summaries (
  PRIMARY KEY(tenant_id,namespace,spec_digest,lo)
 );
 CREATE INDEX summaries_semantics ON rss_timeseries.summaries(tenant_id,namespace,semantics,lo,hi DESC) WHERE NOT dirty;
-CREATE INDEX summaries_stream ON rss_timeseries.summaries
- (tenant_id,namespace,source,generation,series_digest) WHERE NOT dirty;
+CREATE INDEX summaries_stream_end ON rss_timeseries.summaries
+ (tenant_id,namespace,source,generation,series_digest,hi) WHERE NOT dirty;
+CREATE INDEX summaries_stream_span ON rss_timeseries.summaries
+ (tenant_id,namespace,source,generation,series_digest,(hi-lower(impact)) DESC) WHERE NOT dirty;
 CREATE INDEX summaries_impact ON rss_timeseries.summaries USING gist (impact) WHERE NOT dirty;
 DO $$ DECLARE n text; BEGIN
  FOREACH n IN ARRAY ARRAY['namespaces','fences','plans','summary_ranges','summaries'] LOOP

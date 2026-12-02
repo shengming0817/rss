@@ -4,7 +4,7 @@ use rss_timeseries::Error;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 
 // Fixed PostgreSQL 17 common schema fingerprint, populated from the canonical T2 catalog.
-const COMMON_CATALOG: &str = "19c5e59964737debeeed0d9ead575767";
+const COMMON_CATALOG: &str = "551fea5df8ac27af426fd5de8a3f4d9c";
 pub(crate) async fn validate(
     pool: &PgPool,
     profile: &StorageProfile,

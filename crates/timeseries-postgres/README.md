@@ -153,13 +153,13 @@ For the explicit mixed-write measurement, select `measurement::mixed_write_load`
 `pg_storage` test target. Supply `CI_MEASUREMENT` with the baseline revision,
 host configuration and a `load` object containing `pairs`, `large_samples` and
 `concurrency`. Compare candidate and baseline with identical input. The output
-records committed samples, elapsed time, small-write p99 and sampled process RSS.
+records committed samples per second, elapsed time, small-write p99, sampled process RSS and the effective pool and preparation limits.
 
 The public consumers exercise plain PostgreSQL and the shared and native TimescaleDB profiles.
 `crates/examples` provides `timeseries-install` and `timeseries-pg`; fixture input arrives
 on stdin and includes the host's cursor secret. `hack/timeseries-package-proof.py`
-runs isolated core/PG consumers with explicit `--source` or exact `--artifacts DIR
---revision SHA`, optionally `--scenario core|pg`. Artifact proof is not actual publication.
+runs isolated consumers with explicit `--source` or exact `--artifacts DIR
+--revision SHA`, with repeatable `--scenario` choices including `pg`, `timescale-shared` and `timescale-native`. Artifact proof is not actual publication.
 
 ref: launchbadge/sqlx sqlx-core/src/transaction.rs@v0.9.0
 ref: PostgreSQL 17 declarative partitioning and row security
