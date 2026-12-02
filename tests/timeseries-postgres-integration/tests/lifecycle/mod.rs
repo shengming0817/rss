@@ -124,10 +124,8 @@ async fn dirty_rollups_and_replay_guarantees_block_physical_reclamation() -> any
         )
     };
     complete(&f.store, recalc("first")?).await?;
-    confirmed(
-        f.write(&batch("late", vec![sample(&d, "late", 0, 10)?])?)
-            .await?,
-    )?;
+    let late = batch("late", vec![sample(&d, "late", 0, 10)?])?;
+    confirmed(f.write(&late).await?)?;
     let selection = sp.selection();
     complete(
         &f.store,
@@ -164,24 +162,31 @@ async fn dirty_rollups_and_replay_guarantees_block_physical_reclamation() -> any
     assert!(
         matches!(aggregate(&f.store,sp,0,10).await?.buckets[0].value,AggregateValue::Mean{sum:Sum::U128(17),count} if count.get()==3)
     );
-    let expiry = plan(
-        "expire",
-        MaintenanceAction::ExpireReceipts {
-            stream: b.stream().clone(),
-            before: Timestamp::new(i64::MAX)?,
-        },
-        1,
-    )?;
+    let expiry = |name, before| {
+        plan(
+            name,
+            MaintenanceAction::ExpireReceipts {
+                stream: b.stream().clone(),
+                before: Timestamp::new(before)?,
+            },
+            1,
+        )
+    };
     assert!(matches!(
-        step(&f, expiry.clone()).await?,
+        step(&f, expiry("live-horizon", i64::MAX)?).await?,
         MaintenanceProgress::Blocked {
             reason: MaintenanceBlock::ReplayGuarantee
         }
     ));
-    sqlx::query("UPDATE rss_timeseries.batches SET received_at=1,replay_until=2")
+    sqlx::query("UPDATE rss_timeseries.batches SET received_at=CASE WHEN batch_id='late' THEN 2 ELSE 1 END,replay_until=3")
         .execute(&f.admin)
         .await?;
-    complete(&f.store, expiry).await?;
+    complete(&f.store, expiry("before-two", 2)?).await?;
+    let boundary = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&late)?)?;
+    let Lookup::Found(receipt) = f.store.receipt(&boundary, deadline()?).await? else {
+        anyhow::bail!("receipt at the exclusive expiry boundary disappeared");
+    };
+    assert_eq!(receipt.received_at(), Timestamp::new(2)?);
     let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&b)?)?;
     assert!(matches!(
         f.store.receipt(&q, deadline()?).await?,
@@ -206,6 +211,7 @@ async fn dirty_rollups_and_replay_guarantees_block_physical_reclamation() -> any
         )?,
     )
     .await?;
+    complete(&f.store, expiry("before-three", 3)?).await?;
     let reclaim = plan(
         "reclaim",
         MaintenanceAction::Reclaim {

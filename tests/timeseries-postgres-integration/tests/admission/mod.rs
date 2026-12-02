@@ -133,6 +133,11 @@ async fn waiting_writer_observes_committed_retirement() -> anyhow::Result<()> {
         unlock
     )?;
     assert_eq!(retired.state, DefinitionState::Retired);
+    let Outcome::Replay(repeated) = f.store.change(&retire, deadline()?).await? else {
+        anyhow::bail!("the same public retirement did not replay");
+    };
+    assert_eq!(repeated.state, DefinitionState::Retired);
+    assert_eq!(repeated.definition.digest()?, d.digest()?);
     assert_eq!(result.err(), Some(Error::Retired));
     assert!(matches!(f.write(&original).await?, Outcome::Replay(_)));
     assert_eq!(f.count().await?, 1);
