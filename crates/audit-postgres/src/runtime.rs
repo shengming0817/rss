@@ -401,7 +401,6 @@ impl Drop for Lease {
     }
 }
 
-
 fn audit_only<R>(
     attempt: LocalTxAttempt<Committed<R>, TransactionError<Error>>,
 ) -> LocalTxAttempt<Committed<R>, Error> {

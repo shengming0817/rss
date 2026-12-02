@@ -123,7 +123,6 @@ impl<C: Clock> PgStore<C> {
         .map_err(|_| Error::Deadline)
     }
 
-
     #[cfg(feature = "integration")]
     pub fn inject_next_fault(&self, fault: Fault) {
         self.fault

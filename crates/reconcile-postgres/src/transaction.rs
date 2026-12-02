@@ -42,7 +42,6 @@ impl PgStore {
             database_oid,
             installation,
             operations: Arc::new(Mutex::new(TaskTracker::new())),
-
         })
     }
     /// Hand off an already acquired permit. The host owns scheduling policy.
@@ -238,7 +237,6 @@ impl<P: Send + 'static> PgOperation<'_, P> {
         }
     }
 }
-
 
 // ref: sqlx-core 0.9.0 pool/connection.rs. return_to_pool eagerly takes
 // the live connection; dropping its future releases that exact pool slot.

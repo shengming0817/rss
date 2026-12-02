@@ -13,6 +13,3 @@ impl CommandClock {
         }
     }
 }
-
-
-

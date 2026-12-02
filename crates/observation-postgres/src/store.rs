@@ -50,10 +50,7 @@ impl<C: Clock> PgStore<C> {
             result
         })
         .await??;
-        Ok(Self {
-            pool,
-            clock,
-        })
+        Ok(Self { pool, clock })
     }
     /// Close pool admission immediately and await borrowers within the original deadline.
     /// This closes all clones of the adopted pool. A timed-out drain remains closed and can be awaited
@@ -66,7 +63,7 @@ impl<C: Clock> PgStore<C> {
     pub fn is_closed(&self) -> bool {
         self.pool.is_closed()
     }
-    
+
     async fn setup(
         &self,
         connection: &mut PgConnection,
@@ -106,12 +103,9 @@ impl<C: Clock> PgStore<C> {
             &self.clock,
             deadline,
             &progress,
-            self.transact_inner(
-                tenant,
-                &progress,
-                &budget,
-                |connection, progress, _| operation(connection, progress),
-            ),
+            self.transact_inner(tenant, &progress, &budget, |connection, progress, _| {
+                operation(connection, progress)
+            }),
         )
         .await
         .map_err(E::from)?
@@ -294,13 +288,9 @@ impl<C: Clock> ObservationStore for PgStore<C> {
                 let scope = input.scope().clone();
                 let id = input.batch().id().clone();
                 let found = self
-                    .transact(
-                        input.scope().tenant(),
-                        deadline,
-                        move |connection, _| {
-                            Box::pin(async move { read(connection, &scope, &id).await })
-                        },
-                    )
+                    .transact(input.scope().tenant(), deadline, move |connection, _| {
+                        Box::pin(async move { read(connection, &scope, &id).await })
+                    })
                     .await;
                 match found {
                     Ok(identity) => identity
@@ -444,7 +434,7 @@ pub(crate) fn restore(row: PgRow, scope: &Scope, id: &Id) -> Result<(Record, [u8
             verified,
         ))
     };
-    
+
     let result = restore();
     result.map_err(|e| Error::provider(ErrorKind::Invariant, e))
 }

@@ -3,25 +3,33 @@ use rss_request_context::TenantId;
 
 #[test]
 fn repeats_only_reuse_the_complete_series() -> anyhow::Result<()> {
-    let scope = Scope::new(TenantId::parse("f47ac10b-58cc-4372-a567-0e02b2c3d479")?, Id::new("metrics")?);
+    let scope = Scope::new(
+        TenantId::parse("f47ac10b-58cc-4372-a567-0e02b2c3d479")?,
+        Id::new("metrics")?,
+    );
     let series = |key: &str| -> anyhow::Result<Series> {
-            let d = Definition::new(DefinitionSpec {
-                scope: scope.clone(),
-                key: Id::new(key)?,
-                version: 1,
-                unit: Id::new("units")?,
-                metric: Metric::Gauge {
-                    number: NumberKind::U64,
-                },
-                dimensions: DimensionRules {
-                    allowed: Default::default(),
-                    required: Default::default(),
-                    max_count: 0,
-                    max_value_bytes: 256,
-                    max_total_bytes: 32768,
-                },
-            })?;
-        Ok(Series::new(d, Id::new("device")?, Id::new("resource")?, Default::default())?)
+        let d = Definition::new(DefinitionSpec {
+            scope: scope.clone(),
+            key: Id::new(key)?,
+            version: 1,
+            unit: Id::new("units")?,
+            metric: Metric::Gauge {
+                number: NumberKind::U64,
+            },
+            dimensions: DimensionRules {
+                allowed: Default::default(),
+                required: Default::default(),
+                max_count: 0,
+                max_value_bytes: 256,
+                max_total_bytes: 32768,
+            },
+        })?;
+        Ok(Series::new(
+            d,
+            Id::new("device")?,
+            Id::new("resource")?,
+            Default::default(),
+        )?)
     };
     let first = &series("first")?;
     let other = &series("second")?;

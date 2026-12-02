@@ -62,7 +62,6 @@ pub(crate) struct Budget {
     end: tokio::time::Instant,
 }
 impl Budget {
-
     #[allow(clippy::disallowed_methods)] // reason: inspect the same Tokio watchdog that wakes pool and admission waits.
     pub(crate) fn remaining(self, clock: &impl Clock) -> Result<std::time::Duration, Error> {
         let logical = self
@@ -135,7 +134,7 @@ impl<C: Clock> PgStore<C> {
             let connection = self.pool.acquire().await.map_err(sql_error)?;
             budget.remaining(&self.clock)?;
             let mut lease=Lease{connection,settled:false};
-            
+
             let mut tx = match mode {
                 Mode::Snapshot => lease.connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await,
                 _ => lease.connection.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE").await,

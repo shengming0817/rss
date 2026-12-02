@@ -1,8 +1,8 @@
 mod examples;
 use rss_saga_postgres::MIGRATION_SQL;
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;
-use sqlx::PgPool;
 async fn provision(fixture: &testkit::PgTlsFixture) -> anyhow::Result<PgPool> {
     let params = fixture.params();
     let base = PgConnectOptions::new()
@@ -13,11 +13,7 @@ async fn provision(fixture: &testkit::PgTlsFixture) -> anyhow::Result<PgPool> {
         .ssl_root_cert_from_pem(fixture.ca_pem().as_bytes().to_vec());
     let owner = PgPoolOptions::new()
         .max_connections(5)
-        .connect_with(
-            base
-                .username(&params.username)
-                .password(&params.password),
-        )
+        .connect_with(base.username(&params.username).password(&params.password))
         .await?;
     sqlx::raw_sql("CREATE ROLE saga_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE saga_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO saga_owner;").execute(&owner).await?;
     let mut migration = owner.acquire().await?;

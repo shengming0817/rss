@@ -7,10 +7,7 @@ use super::*;
 struct Ranges(Vec<(Timestamp, Timestamp)>);
 impl Ranges {
     fn locate(&self, mut before: impl FnMut(&(Timestamp, Timestamp)) -> bool) -> usize {
-        
-        let n = self.0.partition_point(|entry| {
-            before(entry)
-        });
+        let n = self.0.partition_point(|entry| before(entry));
         n
     }
 

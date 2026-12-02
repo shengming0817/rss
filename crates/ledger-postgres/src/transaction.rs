@@ -287,4 +287,3 @@ impl LedgerTransaction<'_> {
         operation(self.connection).await
     }
 }
-

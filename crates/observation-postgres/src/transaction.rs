@@ -36,8 +36,6 @@ pub(crate) fn sql_error(error: sqlx::Error) -> Error {
     Error::provider(kind, error)
 }
 
-
-
 use rss_observation::Clock;
 use rss_request_context::Deadline;
 use std::{
@@ -94,8 +92,6 @@ pub(crate) fn runtime_budget(remaining: Duration) -> Result<Duration, Error> {
 pub(crate) fn watchdog(remaining: Duration) -> String {
     format!("{}ms", remaining.as_millis().clamp(1, i32::MAX as u128))
 }
-
-
 
 #[cfg(test)]
 mod tests {

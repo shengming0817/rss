@@ -225,4 +225,3 @@ impl<C: Clock> Operation<'_, C> {
         Ok(())
     }
 }
-

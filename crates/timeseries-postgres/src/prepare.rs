@@ -52,8 +52,7 @@ struct Waiter {
     ready: oneshot::Sender<Granted>,
 }
 
-struct Granted {
-}
+struct Granted {}
 
 pub(crate) struct Permit {
     // The flag is shared only with the queued entry. All transitions are under
@@ -86,14 +85,10 @@ impl Capacity {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn grant(
-        state: &mut State,
-        weight: u32,
-    ) -> Granted {
+    fn grant(state: &mut State, weight: u32) -> Granted {
         state.slots -= 1;
         state.bytes -= weight;
-        Granted {
-        }
+        Granted {}
     }
     // At most one fitting successor may pass a byte-blocked head. A cancellation
     // or release can make older waiters eligible; service those before new arrivals.
@@ -119,10 +114,7 @@ impl Capacity {
             };
             if let Some(waiter) = state.waiting.remove(&id) {
                 state.weights.set(id, None);
-                let grant = Self::grant(
-                    state,
-                    waiter.weight,
-                );
+                let grant = Self::grant(state, waiter.weight);
                 waiter.granted.store(true, Ordering::Relaxed);
                 grants.push((waiter.ready, grant));
             }
@@ -135,7 +127,6 @@ impl Capacity {
             .await
     }
     async fn acquire_weight(&self, weight: u32) -> Result<Permit, Error> {
-        
         let (mut permit, received) = {
             let mut state = self.lock();
             if state.closed {
@@ -154,10 +145,7 @@ impl Capacity {
                     _ => false,
                 };
             if immediate {
-                Self::grant(
-                    &mut state,
-                    weight,
-                );
+                Self::grant(&mut state, weight);
                 return Ok(Permit {
                     capacity: self.clone(),
                     weight,
@@ -206,7 +194,6 @@ impl Capacity {
         };
         drop(waiting);
     }
-
 }
 
 impl Drop for Permit {

@@ -1,6 +1,6 @@
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;
-use sqlx::PgPool;
 const TENANT: &str = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
 const OTHER: &str = "11111111-1111-4111-8111-111111111111";
 const ROLES: &str = "CREATE ROLE ch_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE ch_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; CREATE ROLE ch_guard LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO ch_owner;";
@@ -49,7 +49,11 @@ impl Fixture {
         .await?;
         Self::install_data(&ch, &installation.clickhouse).await?;
         admin.close().await;
-        Ok(Self { ch, pg, _network: network })
+        Ok(Self {
+            ch,
+            pg,
+            _network: network,
+        })
     }
     async fn install_control(admin: &PgPool, control: &str, instance: &str) -> anyhow::Result<()> {
         sqlx::raw_sql(ROLES).execute(admin).await?;
@@ -147,4 +151,3 @@ mod examples {
         Ok(())
     }
 }
-

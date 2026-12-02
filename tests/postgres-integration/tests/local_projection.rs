@@ -2,19 +2,25 @@
 mod claim_progress;
 #[path = "../../fixtures/message_fence.rs"]
 mod fence_fixture;
+#[path = "../../../crates/examples/probes/local-projection.rs"]
+mod probe;
 #[path = "local_projection/scale.rs"]
 mod scale;
 #[path = "../../fixtures/message_recovery.rs"]
 mod support;
-#[path = "../../../crates/examples/probes/local-projection.rs"]
-mod probe;
 use rss_transactional_messaging::{
- message::*, outbox::{OutboxWriter, PendingMessage, OutboxDisposition}, policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline}, transaction::LocalTxAttempt,
+    message::*,
+    outbox::{OutboxDisposition, OutboxWriter, PendingMessage},
+    policy::{DeliveryBudget, LeaseRenewalPolicy, OperationDeadline},
+    transaction::LocalTxAttempt,
 };
 use rss_transactional_messaging_postgres::*;
-use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
-use support::{Timer,tenant};
+use support::{Timer, tenant};
 fn deadline() -> OperationDeadline {
     let timer = Timer::new();
     OperationDeadline::from_cutoff(timer.cutoff(), &timer)
@@ -93,7 +99,10 @@ impl Fixture {
         )
     }
 }
-async fn run(candidate: Option<&str>, scenario: impl AsyncFnOnce(&Fixture, &testkit::PgTlsFixture) -> anyhow::Result<()>) -> anyhow::Result<()> {
+async fn run(
+    candidate: Option<&str>,
+    scenario: impl AsyncFnOnce(&Fixture, &testkit::PgTlsFixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let network = testkit::bridge_network("local-projection").await?;
     let pg = testkit::postgres_tls(
         testkit::NetworkAttachment {
@@ -155,10 +164,9 @@ async fn run(candidate: Option<&str>, scenario: impl AsyncFnOnce(&Fixture, &test
         )
         .await?,
     );
-    let worker_config = config("projection_worker")?;
     let worker = Arc::new(
         PgRuntime::connect(
-            worker_config.clone(),
+            config("projection_worker")?,
             Timer::new(),
             fence_fixture::storage(),
         )
@@ -172,7 +180,12 @@ async fn run(candidate: Option<&str>, scenario: impl AsyncFnOnce(&Fixture, &test
                 .password("fixture-only"),
         )
         .await?;
-    let f = Fixture {owner, raw_worker, producer, worker};
+    let f = Fixture {
+        owner,
+        raw_worker,
+        producer,
+        worker,
+    };
     scenario(&f, &pg).await?;
     f.worker.close().await;
     f.producer.close().await;
@@ -219,12 +232,7 @@ async fn projection_consumer() -> anyhow::Result<()> {
         Ok(())
     }).await
 }
-async fn receipt_matches(
-    f: &Fixture,
-    id: &str,
-    domain: &str,
-    group: &str,
-) -> anyhow::Result<()> {
+async fn receipt_matches(f: &Fixture, id: &str, domain: &str, group: &str) -> anyhow::Result<()> {
     let matched: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND o.domain=$3 AND i.consumer_group=$4 AND o.projected_group=i.consumer_group AND o.fingerprint=i.fingerprint AND o.status='published' AND i.disposition='succeeded'")
         .bind(tenant().to_string()).bind(id).bind(domain).bind(group).fetch_one(&f.owner).await?;
     assert_eq!(matched, 1);

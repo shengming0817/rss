@@ -50,12 +50,9 @@ pub(crate) async fn installation(
     for (client, user) in [(&ch.writer, &ch.users[0]), (&ch.maintenance, &ch.users[1])] {
         identity(client, user, &instance).await?;
     }
-    crate::control_probe::validate(pool)
-        .await?;
-    catalog(ch)
-        .await?;
-    service_grants(ch)
-        .await?;
+    crate::control_probe::validate(pool).await?;
+    catalog(ch).await?;
+    service_grants(ch).await?;
     check_limits(&ch.maintenance, limits, NonZeroU32::MIN).await?;
     let guard = ch
         .writer
@@ -98,8 +95,7 @@ pub(crate) async fn tenant(
 ) -> Result<(), Error> {
     identity(client, user, instance).await?;
     check_limits(client, limits, limits.query_threads).await?;
-    reader(ch, user, tenant)
-        .await
+    reader(ch, user, tenant).await
 }
 
 async fn check_limits(
