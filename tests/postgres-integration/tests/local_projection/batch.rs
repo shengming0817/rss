@@ -406,7 +406,7 @@ pub(super) async fn history_and_policy(f: &Fixture) -> anyhow::Result<()> {
     .await?;
     // Explain the installed candidate definition as the claim function's effective role. SQL
     // functions with SET search_path otherwise hide their inner plan behind Function Scan.
-    let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)'::regprocedure")
+    let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer,boolean)'::regprocedure")
         .fetch_one(&f.owner).await?;
     let explain = format!(
         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
@@ -414,6 +414,7 @@ pub(super) async fn history_and_policy(f: &Fixture) -> anyhow::Result<()> {
             .replace("p_domain", "$2")
             .replace("p_after", "NULL::timestamptz")
             .replace("p_through", "statement_timestamp()")
+            .replace("p_original", "false")
             .replace("p_take", "NULL::integer")
     );
     let mut connection = f.owner.acquire().await?;
@@ -702,7 +703,7 @@ pub(super) async fn head_admission(f: &Fixture) -> anyhow::Result<()> {
     scan_admission(f).await?;
     for (signature, before, after) in [
         (
-            "rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer)",
+            "rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer,boolean)",
             "d.operation_id AS dr_operation",
             "NULL::uuid AS dr_operation",
         ),
@@ -740,7 +741,7 @@ async fn scan_admission(f: &Fixture) -> anyhow::Result<()> {
     for (damage, repair) in [
         (
             "ALTER TABLE rss_transactional_messaging.outbox_scan DROP CONSTRAINT outbox_scan_pkey",
-            "ALTER TABLE rss_transactional_messaging.outbox_scan ADD PRIMARY KEY(tenant_id,domain)",
+            "ALTER TABLE rss_transactional_messaging.outbox_scan ADD PRIMARY KEY(tenant_id,domain,original_only)",
         ),
         (
             "ALTER TABLE rss_transactional_messaging.outbox_scan RENAME CONSTRAINT outbox_scan_pkey TO moved_scan_key",

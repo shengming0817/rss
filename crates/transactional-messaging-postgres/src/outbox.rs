@@ -311,12 +311,26 @@ impl PgOutboxScanBudget {
     }
 }
 
+// This setting narrows automatic selection within the binding already admitted by the runtime.
+async fn select_source_scope(
+    connection: &mut sqlx::PgConnection,
+    original_only: bool,
+) -> Result<(), PgError> {
+    if original_only {
+        sqlx::query("SELECT set_config('rss.outbox_source_scope','original',true)")
+            .execute(connection)
+            .await?;
+    }
+    Ok(())
+}
+
 /// PostgreSQL outbox, generic over the selected publisher's receipt evidence.
 pub struct PgOutboxStore<R> {
     writer: PgOutboxWriter,
     pub(crate) lease_ms: i64,
     budget: DeliveryBudget,
     scan_budget: Option<PgOutboxScanBudget>,
+    original_only: bool,
     receipt: PhantomData<fn() -> R>,
 }
 impl<R> PgOutboxStore<R> {
@@ -331,6 +345,7 @@ impl<R> PgOutboxStore<R> {
             lease_ms: milliseconds(budget.lease_ttl())?,
             budget,
             scan_budget: None,
+            original_only: false,
             receipt: PhantomData,
         })
     }
@@ -338,6 +353,12 @@ impl<R> PgOutboxStore<R> {
     #[must_use]
     pub fn with_scan_budget(mut self, budget: PgOutboxScanBudget) -> Self {
         self.scan_budget = Some(budget);
+        self
+    }
+
+    #[cfg(feature = "recovery")]
+    pub(crate) fn with_original_binding(mut self) -> Self {
+        self.original_only = true;
         self
     }
 
@@ -352,8 +373,18 @@ impl<R> PgOutboxStore<R> {
             .map_err(|_| PgError::invariant())?;
         let tenant = binding.tenant();
         let domain = self.writer.domain.as_str().to_owned();
+        let original_only = self.original_only;
         self.writer.runtime.relay(binding, cutoff, move |c| Box::pin(async move {
-            Ok(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain=$2 AND status='dead_letter')").bind(tenant.to_string()).bind(domain).fetch_one(c).await?)
+            let sql = if original_only {
+                "SELECT EXISTS(SELECT FROM rss_transactional_messaging.outbox
+                  WHERE tenant_id=$1::uuid AND domain=$2 AND status='dead_letter'
+                    AND source_epoch=current_setting('rss.execution_epoch')::bigint
+                    AND source_target=decode(current_setting('rss.storage_target'),'hex')
+                    AND source_lineage=decode(current_setting('rss.storage_lineage'),'hex'))"
+            } else {
+                "SELECT EXISTS(SELECT FROM rss_transactional_messaging.outbox WHERE tenant_id=$1::uuid AND domain=$2 AND status='dead_letter')"
+            };
+            Ok(sqlx::query_scalar(sql).bind(tenant.to_string()).bind(domain).fetch_one(c).await?)
         })).await
     }
     /// Observe one tenant's durable scheduling without claiming, renewing or settling work.
@@ -370,7 +401,9 @@ impl<R> PgOutboxStore<R> {
         let tenant = binding.tenant();
         let domain = self.writer.domain.as_str().to_owned();
         let observed = runtime.timer.now();
+        let original_only = self.original_only;
         let (due_now, micros) = runtime.relay(binding, cutoff, move |connection| Box::pin(async move {
+            select_source_scope(connection, original_only).await?;
             Ok(sqlx::query_as::<_, (bool, Option<i64>)>(
                 "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,$2)",
             ).bind(tenant.to_string()).bind(domain).fetch_one(connection).await?)
@@ -609,10 +642,12 @@ impl<R> PgOutboxStore<R> {
         #[cfg(feature = "recovery")]
         let started = self.writer.runtime.timer.now();
         let mut evidence = Vec::new();
+        let original_only = self.original_only;
         let attempt = self.writer.runtime.transaction_until(binding, cutoff, &mut evidence, true,
             #[cfg(feature = "integration")] None,
             move |evidence, tx| Box::pin(async move {
                 let connection = &mut *tx.connection;
+                select_source_scope(connection, original_only).await?;
                 let rows = sqlx::query("SELECT seq, tenant_id::text, message_id, domain, partition_key, lease_token::text AS token, (extract(epoch FROM lease_until)*1000000)::bigint AS lease_us, envelope::text, payload, fingerprint, dr_operation::text, remaining_us, delivery_us, source_status, attempt_id::text FROM rss_transactional_messaging.claim_outbox($1::uuid,$2,$3,$4,$5)")
                     .bind(tenant.to_string()).bind(&domain).bind(count).bind(scan).bind(ttl).fetch_all(&mut *connection).await?;
                 use rss_transactional_messaging::outbox::OutboxScanProgress;

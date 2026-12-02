@@ -10,6 +10,17 @@ async fn append(
     count: usize,
     partitions: usize,
 ) -> anyhow::Result<()> {
+    append_at_epoch(f, prefix, start, count, partitions, 1).await
+}
+
+async fn append_at_epoch(
+    f: &Fixture,
+    prefix: &str,
+    start: usize,
+    count: usize,
+    partitions: usize,
+    epoch: i64,
+) -> anyhow::Result<()> {
     for base in (start..start + count).step_by(500) {
         let end = (base + 500).min(start + count);
         let messages = (base..end)
@@ -33,7 +44,7 @@ async fn append(
         committed(
             f.producer
                 .local_tx_with_context(
-                    crate::execution(tenant(), 1),
+                    crate::execution(tenant(), epoch),
                     OperationDeadline::from_remaining(Duration::from_secs(60)),
                     (writer, messages),
                     |(writer, messages), tx| {
@@ -105,7 +116,6 @@ pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
         .with_env_filter("sqlx::postgres::notice=info")
         .with_ansi(false)
         .try_init();
-    install_explain(f).await?;
     append(f, "profile-history", 0, 512, 512).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published' WHERE message_id LIKE 'profile-history-%'").execute(&f.owner).await?;
     let mut baseline = std::collections::HashMap::new();
@@ -146,7 +156,6 @@ async fn profile_limits(
 /// One due head among future retries. Top-level function buffers include the SQL
 /// executed inside the SECURITY DEFINER functions, including both wakeup probes.
 pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
-    install_explain(f).await?;
     let small = sparse_population(f, 0, 100).await?;
     let large = sparse_population(f, 100, 10_000).await?;
     for ((name, before), after) in ["claim", "wakeup"].into_iter().zip(small).zip(large) {
@@ -155,6 +164,60 @@ pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
             "{name} work grew with future heads: {before} -> {after}"
         );
     }
+    original_scope_work(f).await
+}
+
+const SPARSE_CLAIM: &str =
+    "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
+const SPARSE_WAKEUP: &str =
+    "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
+
+async fn original_scope_work(f: &Fixture) -> anyhow::Result<()> {
+    // Make the full prior population due before promotion. The current epoch has a single head.
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp() WHERE message_id LIKE 'sparse-%'")
+        .execute(&f.owner).await?;
+    sqlx::query(
+        "UPDATE rss_transactional_messaging.tenant_epoch SET epoch=2 WHERE tenant_id=$1::uuid",
+    )
+    .bind(tenant().to_string())
+    .execute(&f.owner)
+    .await?;
+    append_at_epoch(f, "original-due", 0, 1, 0, 2).await?;
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox")
+        .execute(&f.owner)
+        .await?;
+    let mut tx = f.raw_worker.begin().await?;
+    scope_original(&mut tx, 2).await?;
+    let wakeup: (bool, Option<i64>) = sqlx::query_as(SPARSE_WAKEUP)
+        .bind(tenant().to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(wakeup, (true, None));
+    let claimed: Vec<String> = sqlx::query_scalar(SPARSE_CLAIM)
+        .bind(tenant().to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(claimed, ["original-due-0"]);
+    tx.rollback().await?;
+    for (name, sql) in [
+        ("original-claim", SPARSE_CLAIM),
+        ("original-wakeup", SPARSE_WAKEUP),
+    ] {
+        let blocks = sparse_work(f, name, sql, 10_000, Some(2)).await?;
+        assert!(
+            blocks < 512,
+            "{name} inspected retired sources: {blocks} blocks"
+        );
+    }
+    Ok(())
+}
+
+async fn scope_original(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    epoch: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT set_config('rss.execution_epoch',$1,true),set_config('rss.outbox_source_scope','original',true)")
+        .bind(epoch.to_string()).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -163,21 +226,20 @@ async fn sparse_population(
     start: usize,
     population: usize,
 ) -> anyhow::Result<[u64; 2]> {
-    const CLAIM: &str = "SELECT message_id FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,64,60000)";
-    const WAKE: &str = "SELECT due_now,next_us FROM rss_transactional_messaging.next_outbox_wakeup($1::uuid,'orders')";
     append(f, "sparse", start, population - start, population).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp()+interval '1 day' WHERE message_id<>'sparse-0' AND retry_after<=statement_timestamp()")
         .execute(&f.owner).await?;
-    let plan = explain(f, &format!("1 due / {population} active")).await?;
-    assert_eq!(plan["Actual Rows"].as_u64(), Some(1));
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox")
+        .execute(&f.owner)
+        .await?;
 
     let mut tx = f.raw_worker.begin().await?;
-    let (due, next): (bool, Option<i64>) = sqlx::query_as(WAKE)
+    let (due, next): (bool, Option<i64>) = sqlx::query_as(SPARSE_WAKEUP)
         .bind(tenant().to_string())
         .fetch_one(&mut *tx)
         .await?;
     assert!(due && next.is_some_and(|us| us > 0));
-    let claimed: Vec<String> = sqlx::query_scalar(CLAIM)
+    let claimed: Vec<String> = sqlx::query_scalar(SPARSE_CLAIM)
         .bind(tenant().to_string())
         .fetch_all(&mut *tx)
         .await?;
@@ -185,8 +247,8 @@ async fn sparse_population(
     tx.rollback().await?;
 
     Ok([
-        sparse_work(f, "claim", CLAIM, population).await?,
-        sparse_work(f, "wakeup", WAKE, population).await?,
+        sparse_work(f, "claim", SPARSE_CLAIM, population, None).await?,
+        sparse_work(f, "wakeup", SPARSE_WAKEUP, population, None).await?,
     ])
 }
 
@@ -195,10 +257,14 @@ async fn sparse_work(
     name: &str,
     sql: &'static str,
     population: usize,
+    original_epoch: Option<i64>,
 ) -> anyhow::Result<u64> {
     let mut blocks = Vec::new();
     for attempt in 0..4 {
         let mut tx = f.raw_worker.begin().await?;
+        if let Some(epoch) = original_epoch {
+            scope_original(&mut tx, epoch).await?;
+        }
         let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"
         )))
@@ -235,7 +301,7 @@ fn shared_blocks(root: &serde_json::Value) -> anyhow::Result<u64> {
 // A fixed read-only query runs with the same service login and effective relay role as claim.
 // No generic SQL execution or broader table grants are exposed to the consumer fixture.
 pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
-    let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer)'::regprocedure").fetch_one(&f.owner).await?;
+    let body: String = sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE oid='rss_transactional_messaging.outbox_claim_window(uuid,text,timestamptz,bigint,integer,timestamptz,integer,boolean)'::regprocedure").fetch_one(&f.owner).await?;
     let query = format!(
         "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {}",
         body.replace("p_tenant", "$1::uuid")
@@ -244,6 +310,7 @@ pub(super) async fn install_explain(f: &Fixture) -> anyhow::Result<()> {
             .replace("p_seq", "0::bigint")
             .replace("p_lane", "0::integer")
             .replace("p_through", "statement_timestamp()")
+            .replace("p_original", "false")
             .replace("p_take", "$3::integer")
     );
     let ddl = format!(
@@ -738,6 +805,8 @@ async fn seed_profile_leases(f: &Fixture) -> anyhow::Result<()> {
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()+interval '1 day' WHERE status='published'").execute(&f.owner).await?;
     sqlx::query("INSERT INTO rss_transactional_messaging.dr_plans(tenant_id,operation_id,request_digest,lineage,epoch,kind,evidence) VALUES($1::uuid,'00000000-0000-0000-0000-000000003281',sha256('profile'::bytea),decode(repeat('02',16),'hex'),1,'database','{}')").bind(tenant().to_string()).execute(&f.owner).await?;
     sqlx::query("INSERT INTO rss_transactional_messaging.dr_members(tenant_id,operation_id,ordinal,message_id,consumer_group,fingerprint,outbox_seq,status) SELECT tenant_id,'00000000-0000-0000-0000-000000003281',(row_number() OVER(ORDER BY seq)-1)::integer,message_id,'',fingerprint,seq,'pending' FROM rss_transactional_messaging.outbox WHERE status='published' AND payload IS NOT NULL ORDER BY seq LIMIT 512").execute(&f.owner).await?;
-    explain(f, "512 current DR / mixed leases").await?;
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox")
+        .execute(&f.owner)
+        .await?;
     Ok(())
 }

@@ -185,6 +185,15 @@ impl<H: PgConsumerEffect<Vec<u8>>, K: Aead + Send + Sync> PgLocalProjection<H, K
         self
     }
 
+    /// Filter ordinary candidates, wakeups and source dead letters by their append-time binding.
+    /// Explicitly authorized DR members remain eligible. An older unresolved partition head
+    /// still holds its successors in order.
+    #[must_use]
+    pub fn with_original_binding(mut self) -> Self {
+        self.outbox = self.outbox.with_original_binding();
+        self
+    }
+
     /// Bind a fault to the next effect or source-only settlement transaction, optionally pausing before its connection acquire.
     /// Sibling source/Inbox transactions cannot consume this injection. Use only in fixtures.
     #[cfg(feature = "integration")]

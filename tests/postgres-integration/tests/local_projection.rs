@@ -9,6 +9,8 @@ mod claim_progress;
 mod fence_fixture;
 #[path = "local_projection/leases.rs"]
 mod leases;
+#[path = "local_projection/original_binding.rs"]
+mod original_binding;
 #[path = "local_projection/scale.rs"]
 mod scale;
 #[path = "local_projection/service_identity.rs"]
@@ -217,6 +219,7 @@ struct Fixture {
     producer: Arc<PgRuntime>,
     worker: Arc<PgRuntime>,
     config: PgConfig,
+    dr_config: PgConfig,
 }
 impl Fixture {
     async fn append(&self, id: &str, domain: &str) -> anyhow::Result<()> {
@@ -432,6 +435,7 @@ async fn run(
         producer,
         worker,
         config: worker_config,
+        dr_config: config("projection_dr")?,
     };
     if let Some(binary) = candidate {
         for (id, domain) in [
