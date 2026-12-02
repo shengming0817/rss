@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "timeseries-postgres.consumer"
+owner_package = "rss-timeseries-postgres"
+*/
 mod examples;
 use std::time::Duration;
 const TENANT: &str = "f47ac10b-58cc-4372-a567-0e02b2c3d479";

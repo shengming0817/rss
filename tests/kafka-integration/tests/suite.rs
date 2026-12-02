@@ -1,3 +1,9 @@
+/* rss-ci
+[[risk_group]]
+id = "kafka.suite"
+owner_package = "rss-transactional-messaging-kafka"
+brokers = ["kafka"]
+*/
 #[path = "suite/resources.rs"]
 mod resources;
 mod support;

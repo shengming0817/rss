@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "device-command-postgres.consumer"
+owner_package = "rss-device-command-postgres"
+*/
 mod examples;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;

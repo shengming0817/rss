@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "pg.consumers"
+owner_package = "rss-transactional-messaging-postgres"
+*/
 use anyhow::Context;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;

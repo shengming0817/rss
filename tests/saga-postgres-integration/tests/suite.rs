@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "saga-postgres.consumer"
+owner_package = "rss-saga-postgres"
+*/
 mod examples;
 use rss_saga_postgres::MIGRATION_SQL;
 use sqlx::PgPool;

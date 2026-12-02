@@ -1,3 +1,9 @@
+/* rss-ci
+[[risk_group]]
+id = "axum.protocols"
+owner_package = "rss-axum"
+features = ["auto-protocol"]
+*/
 #![cfg(feature = "http1")]
 #[path = "support/registration.rs"]
 mod registration;
