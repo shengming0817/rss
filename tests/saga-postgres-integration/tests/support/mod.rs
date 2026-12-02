@@ -34,11 +34,8 @@ pub fn scope() -> Result<Scope> {
 pub async fn store(db: &Database, run: &Run) -> Result<PgStore> {
     Ok(PgStore::new(db.login.pool().await?, &run.control()).await?)
 }
-pub fn single<S: Step>(
-    store: PgStore,
-    d: &Definition,
-    step: S,
-) -> Result<(Executor<PgStore, Crypto>, Completion<S::Receipt>)> {
+type SingleStep<R> = (Executor<PgStore, Crypto>, Completion<R>);
+pub fn single<S: Step>(store: PgStore, d: &Definition, step: S) -> Result<SingleStep<S::Receipt>> {
     let (builder, witness) = DefinitionBuilder::new(d.clone())?.last_step(step)?;
     Ok((
         Executor::new(
@@ -99,16 +96,28 @@ pub async fn assert_forward(
     if completed {
         expected.push((1, "ForwardApplied".to_owned(), 1, key, true));
     }
-    ensure!(
-        history(db, s).await? == expected,
-        "unexpected forward journal"
-    );
+    let actual = history(db, s).await?;
+    if actual != expected {
+        let shape = |rows: &[(i64, String, i64, Vec<u8>, bool)]| {
+            rows.iter()
+                .map(|(seq, kind, attempt, k, receipt)| {
+                    (*seq, kind.clone(), *attempt, k == &expected[0].3, *receipt)
+                })
+                .collect::<Vec<_>>()
+        };
+        anyhow::bail!(
+            "forward journal (seq,kind,attempt,key_matches,receipt): actual={:?}, expected={:?}",
+            shape(&actual),
+            shape(&expected)
+        );
+    }
     let (revision,charged,sum):(i64,i64,i64)=sqlx::query_as("SELECT i.revision,i.history_encoded_bytes,
       (SELECT sum(j.encoded_bytes)::bigint FROM rss_saga.journal j WHERE j.tenant_id=i.tenant_id AND j.saga_id=i.saga_id)
       FROM rss_saga.instances i WHERE tenant_id=$1::text::uuid AND saga_id=$2").bind(s.tenant().to_string()).bind(s.id()).fetch_one(&db.admin).await?;
     ensure!(
         revision == expected.len() as i64 && charged == sum,
-        "journal and head disagree"
+        "revision {revision} for {} events, charged {charged} bytes for {sum} journal bytes",
+        expected.len()
     );
     Ok(())
 }

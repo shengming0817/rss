@@ -26,6 +26,17 @@ async fn late_completion_and_release_cannot_overwrite_successor() -> Result<()> 
                     .fetch_one(&db.admin)
                     .await?;
             let old = Lease::from_provider(s, token, epoch)?;
+            let blocked = b
+                .claim(s, Duration::from_secs(30), &c)
+                .await
+                .err()
+                .context("claimed a live lease")?;
+            ensure!(
+                blocked.kind() == ErrorKind::Fenced
+                    && blocked.diagnostic().and_then(|d| d.sqlstate()) == Some("RS001"),
+                "live claim: {blocked:?}"
+            );
+            ensure!(b.snapshot(&old, read_budget()?, &c).await?.revision() == 1);
             b.release(&old, &c).await?;
             let successor = b.claim(s, Duration::from_secs(30), &c).await?;
             ensure!(successor.epoch() > epoch && successor.token() != token);

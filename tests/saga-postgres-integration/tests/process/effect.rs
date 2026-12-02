@@ -47,8 +47,16 @@ impl Step for Remote {
             .arg("NX")
             .query_async(&mut self.connection.clone())
             .await;
-        if !matches!(stored,Ok(Some(ref status)) if status=="OK") {
-            return EffectOutcome::Unknown;
+        match stored {
+            Ok(Some(status)) if status == "OK" => {}
+            Ok(status) => {
+                eprintln!("Redis SET NX did not insert: {status:?}");
+                return EffectOutcome::Unknown;
+            }
+            Err(error) => {
+                eprintln!("Redis SET NX failed: {:?}", error.kind());
+                return EffectOutcome::Unknown;
+            }
         }
         // A separate line also when the libtest harness prints the test name without a newline.
         println!("\n{READY}");
@@ -58,7 +66,10 @@ impl Step for Remote {
         match self.read(c.idempotency_key()).await {
             Ok(Some(value)) => ProbeOutcome::Applied(value),
             Ok(None) => ProbeOutcome::NotApplied,
-            Err(_) => ProbeOutcome::Unknown,
+            Err(error) => {
+                eprintln!("Redis GET failed: {:?}", error.kind());
+                ProbeOutcome::Unknown
+            }
         }
     }
     async fn compensate(&self, _: EffectContext, _: String) -> EffectOutcome<()> {

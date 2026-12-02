@@ -118,27 +118,55 @@ async fn contention(
 #[tokio::test]
 #[ignore = "explicit baseline, populations, registration count and PG version"]
 async fn registration_cost_by_population() -> Result<()> {
-    pg::prove_with_budget(Duration::from_secs(180),async |db|{
-        let load=Recipe::<Load>::read(db).await?.load;
-        ensure!((2..=6).contains(&load.populations.len()) && load.populations.windows(2).all(|p|p[0]<p[1])
-          && load.populations.iter().all(|p|(1..=100000).contains(p)) && (1..=1000).contains(&load.registrations),"unsupported workload");
-        let d=definition(&["one"])?;let run=Run::new();let store=store(db,&run).await?;let c=run.control();
-        for n in load.populations {
-            sqlx::query("TRUNCATE rss_saga.journal,rss_saga.instances,rss_saga.definitions").execute(&db.admin).await?;
-            let first=scope()?;register(&store,first,&d,&run).await?;
-            sqlx::query("INSERT INTO rss_saga.instances(tenant_id,saga_id,contract,version,history_entry_limit,history_byte_limit)
+    pg::prove_with_budget(Duration::from_secs(180), run_measurement).await
+}
+async fn run_measurement(db: &pg::Database) -> Result<()> {
+    let load = Recipe::<Load>::read(db).await?.load;
+    ensure!(
+        (2..=6).contains(&load.populations.len())
+            && load.populations.windows(2).all(|p| p[0] < p[1])
+            && load.populations.iter().all(|p| (1..=100000).contains(p))
+            && (1..=1000).contains(&load.registrations),
+        "unsupported workload"
+    );
+    let d = definition(&["one"])?;
+    let run = Run::new();
+    let store = store(db, &run).await?;
+    let c = run.control();
+    for n in load.populations {
+        sqlx::query("TRUNCATE rss_saga.journal,rss_saga.instances,rss_saga.definitions")
+            .execute(&db.admin)
+            .await?;
+        let first = scope()?;
+        register(&store, first, &d, &run).await?;
+        sqlx::query("INSERT INTO rss_saga.instances(tenant_id,saga_id,contract,version,history_entry_limit,history_byte_limit)
                SELECT tenant_id,gen_random_uuid(),contract,version,history_entry_limit,history_byte_limit
                FROM rss_saga.instances CROSS JOIN generate_series(2,$1) WHERE saga_id=$2").bind(i32::try_from(n)?).bind(first.id()).execute(&db.admin).await?;
-            sqlx::query("ANALYZE rss_saga.instances").execute(&db.admin).await?;
-            let plans=plan(db,&d).await?;
-            let contended=contention(db,&d,&store,&run).await?;
-            let clock=crate::core_fixture::Clock::new();use rss_saga::Timer as _;
-            let start=clock.now();
-            for _ in 0..load.registrations {store.register(scope()?,&d,history_capacity()?,&c).await?;}
-            let cost=clock.now().saturating_sub(start).as_secs_f64()/f64::from(load.registrations);
-            let actual:i64=sqlx::query_scalar("SELECT count(*) FROM rss_saga.instances").fetch_one(&db.admin).await?;
-            ensure!(actual==i64::from(n+2+load.registrations),"registration work differs");
-            println!("{}",serde_json::json!({"population":n,"registrations":load.registrations,"seconds_per_registration":cost,"waited_on_holder":contended,"plans":plans}));
-        }Ok(())
-    }).await
+        sqlx::query("ANALYZE rss_saga.instances")
+            .execute(&db.admin)
+            .await?;
+        let plans = plan(db, &d).await?;
+        let contended = contention(db, &d, &store, &run).await?;
+        let clock = crate::core_fixture::Clock::new();
+        use rss_saga::Timer as _;
+        let start = clock.now();
+        for _ in 0..load.registrations {
+            store
+                .register(scope()?, &d, history_capacity()?, &c)
+                .await?;
+        }
+        let cost = clock.now().saturating_sub(start).as_secs_f64() / f64::from(load.registrations);
+        let actual: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_saga.instances")
+            .fetch_one(&db.admin)
+            .await?;
+        ensure!(
+            actual == i64::from(n + 2 + load.registrations),
+            "registration work differs"
+        );
+        println!(
+            "{}",
+            serde_json::json!({"population":n,"registrations":load.registrations,"seconds_per_registration":cost,"waited_on_holder":contended,"plans":plans})
+        );
+    }
+    Ok(())
 }

@@ -16,8 +16,10 @@ async fn same_instance_id_isolated_by_tenant_and_direct_write_denied() -> Result
         let a = scope()?;
         let b = Scope::new(TenantId::parse(pg::OTHER)?, a.id());
         let d = definition(&["one"])?;
+        let pool = db.login.pool_with_connections(1).await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&pool).await?;
         let worker = Executor::new(
-            store(db, &run).await?,
+            rss_saga_postgres::PgStore::new(pool.clone(), &c).await?,
             protection()?,
             registry(d.clone(), Arc::new(Effects::default()), false)?,
             read_budget()?,
@@ -25,8 +27,11 @@ async fn same_instance_id_isolated_by_tenant_and_direct_write_denied() -> Result
         for s in [a, b] {
             register(worker.store(), s, &d, &run).await?;
             ensure!(worker.run(s, 1, &c).await?.head().status() == Status::Succeeded);
+            let visible: (i32,i64,i64,i64) = sqlx::query_as("SELECT pg_backend_pid(),
+                (SELECT count(*) FROM rss_saga.definitions),(SELECT count(*) FROM rss_saga.instances),
+                (SELECT count(*) FROM rss_saga.journal)").fetch_one(&pool).await?;
+            ensure!(visible == (pid,0,0,0), "unscoped connection after tenant run: {visible:?}");
         }
-        let pool = db.login.pool().await?;
         for s in [a, b] {
             let mut tx = pool.begin().await?;
             sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
@@ -53,6 +58,10 @@ async fn same_instance_id_isolated_by_tenant_and_direct_write_denied() -> Result
             ensure!(err.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"));
             tx.rollback().await?;
         }
+        sqlx::query("GRANT UPDATE (revision) ON rss_saga.instances TO saga_runtime").execute(&db.admin).await?;
+        let rejected = store(db,&run).await.err().context("admitted role with direct write privilege")?;
+        let error = rejected.downcast_ref::<rss_saga::Error>().context("missing storage diagnostic")?;
+        ensure!(error.kind() == rss_saga::ErrorKind::StorageContract && error.diagnostic().map(|d|d.phase()) == Some(rss_saga::DiagnosticPhase::Probe), "admission error: {error:?}");
         Ok(())
     })
     .await

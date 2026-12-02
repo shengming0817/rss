@@ -1,0 +1,16 @@
+[package]
+name = "saga-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ring.workspace = true
+rss-contract.workspace = true
+rss-data-protection.workspace = true
+rss-saga.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
-mod support;
 use rss_saga::*;
+use saga_test_support as support;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, atomic::Ordering},

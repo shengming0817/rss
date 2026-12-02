@@ -68,7 +68,13 @@ async fn interrupt(
         }
         child.start_kill()?;
         let status = child.wait().await?;
-        ensure!(!status.success(), "worker unexpectedly exited successfully");
+        #[cfg(unix)]
+        ensure!(
+            std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL),
+            "worker termination: {status}"
+        );
+        #[cfg(windows)]
+        ensure!(status.code() == Some(1), "worker termination: {status}");
         anyhow::Ok(())
     };
     let reaped = tokio::time::timeout(Duration::from_secs(5), killed)
@@ -85,10 +91,11 @@ async fn interrupt(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_loss_after_external_write() -> Result<()> {
-    pg::prove(async |db| {
-        let redis = testkit::managed_redis()
-            .await
-            .context("Redis preparation")?;
+    let redis = tokio::time::timeout(Duration::from_secs(240), testkit::managed_redis())
+        .await
+        .context("Redis preparation deadline")?
+        .context("Redis preparation")?;
+    let result = pg::prove(async |db| {
         let run = Run::new();
         let c = run.control();
         let d = definition(&["one"])?;
@@ -134,5 +141,13 @@ async fn worker_loss_after_external_write() -> Result<()> {
         ensure!(observer.read(&d.effect_key(s, 0, Phase::Forward)?).await? == Some(value));
         assert_forward(db, s, &d, true).await
     })
-    .await
+    .await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(15), redis.remove())
+        .await
+        .context("Redis removal deadline")
+        .and_then(|result| result.context("Redis removal"));
+    if let Err(error) = cleanup {
+        anyhow::bail!("Redis cleanup: {error:#}; scenario={result:?}");
+    }
+    result
 }

@@ -17,8 +17,7 @@ features = ["redis-effect"]
 role = "child"
 test_inputs = ["tests/process/worker.rs", "tests/process/effect.rs"]
 */
-#[path = "../../../crates/saga/tests/support/mod.rs"]
-pub mod core_fixture;
+use saga_test_support as core_fixture;
 #[path = "process/effect.rs"]
 mod effect;
 pub mod pg;

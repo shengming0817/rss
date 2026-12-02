@@ -904,12 +904,13 @@ pub use cases::shared::Original;
                   if g["consumer"] == "saga-postgres-integration"}
         base = "tests/saga-postgres-integration/tests/"
         example = "crates/examples/src/saga/actions.rs"
+        shared = "tests/saga-test-support/src/lib.rs"
         worker = base + "process/worker.rs"
         fencing = base + "cases/fencing.rs"
         schema = "crates/saga-postgres/migrations/install.sql"
         unrelated = "crates/identity-oidc/src/entra.rs"
         events = {}
-        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (example, worker, fencing, schema, unrelated)],
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (example, worker, fencing, schema, unrelated, shared)],
                             facts, groups, set(), events, old=False)
 
         def direct(path):
@@ -921,6 +922,7 @@ pub use cases::shared::Original;
         self.assertEqual(direct(fencing), {"saga-pg.fencing"})
         self.assertEqual(direct(worker), {"saga.process-recovery", "saga.process-child"})
         self.assertFalse(direct(unrelated))
+        self.assertEqual(direct(shared), {g["id"] for g in groups.values() if g["binary"] != "suite"})
         self.assertEqual(direct(schema), {g["id"] for g in groups.values()})
         parent = next(g for g in groups.values() if g["id"] == "saga.process-recovery")
         child = next(g for g in groups.values() if g["id"] == "saga.process-child")

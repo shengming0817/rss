@@ -4471,12 +4471,12 @@ dependencies = [
  "anyhow",
  "futures",
  "hmac 0.12.1",
- "ring",
  "rss-contract",
  "rss-data-protection",
  "rss-redact",
  "rss-request-context",
  "rss-runtime",
+ "saga-test-support",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -4942,14 +4942,15 @@ name = "saga-postgres-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
+ "libc",
  "redis",
- "ring",
- "rss-contract",
  "rss-data-protection",
  "rss-examples",
  "rss-request-context",
  "rss-saga",
  "rss-saga-postgres",
+ "saga-test-support",
  "serde",
  "serde_json",
  "sqlx",
@@ -4959,6 +4960,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "saga-test-support"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "rss-contract",
+ "rss-data-protection",
+ "rss-saga",
+ "tokio",
 ]
 
 [[package]]

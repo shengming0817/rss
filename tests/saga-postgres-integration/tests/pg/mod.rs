@@ -1,5 +1,6 @@
 //! Each scenario owns a fresh PG server; only setup and observations use its administrator.
 use anyhow::{Context, Result, ensure};
+use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use sqlx::{
     PgPool,
@@ -32,8 +33,11 @@ impl Login {
             .ssl_root_cert_from_pem(self.pg_ca.as_bytes().to_vec())
     }
     pub async fn pool(&self) -> Result<PgPool> {
+        self.pool_with_connections(4).await
+    }
+    pub async fn pool_with_connections(&self, max: u32) -> Result<PgPool> {
         Ok(PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(max)
             .connect_with(
                 self.options()
                     .username(LOGIN)
@@ -106,10 +110,23 @@ pub async fn prove_with_budget(
             .await
             .context("schema preparation deadline")?
             .context("schema preparation")?;
-        let behavior = timeout(budget, case(&db))
-            .await
-            .context("behavior deadline")
-            .and_then(|r| r.context("behavior"));
+        let behavior = timeout(
+            budget,
+            std::panic::AssertUnwindSafe(Box::pin(case(&db))).catch_unwind(),
+        )
+        .await
+        .context("behavior deadline")
+        .and_then(|r| {
+            r.map_err(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic");
+                anyhow::anyhow!("behavior panicked: {message}")
+            })
+        })
+        .and_then(|r| r.context("behavior"));
         let closed = timeout(CLEANUP, db.admin.close()).await;
         ensure!(
             closed.is_ok(),

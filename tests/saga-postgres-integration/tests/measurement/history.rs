@@ -98,17 +98,27 @@ async fn history_work_per_completed_step() -> Result<()> {
                 && (2..=32).contains(&load.steps),
             "unsupported workload"
         );
-        for (fair, budget) in [(false, load.steps), (true, 1), (true, load.steps)] {
-            observe(db, &load, fair, budget).await?;
+        for (fair, budget, peers) in [
+            (false, load.steps, 1),
+            (true, 1, 1),
+            (true, load.steps, 1),
+            (true, load.steps, 2),
+        ] {
+            observe(db, &load, fair, budget, peers).await?;
         }
         Ok(())
     })
     .await
 }
-async fn observe(db: &pg::Database, load: &Load, fair: bool, budget: u32) -> Result<()> {
+async fn observe(
+    db: &pg::Database,
+    load: &Load,
+    fair: bool,
+    budget: u32,
+    peers: u32,
+) -> Result<()> {
     let run = Run::new();
     let c = run.control();
-    let s = scope()?;
     let names: Vec<_> = NAMES.split_whitespace().take(load.steps as usize).collect();
     let d = definition(&names)?;
     let mut builder = DefinitionBuilder::new(d.clone())?;
@@ -128,40 +138,72 @@ async fn observe(db: &pg::Database, load: &Load, fair: bool, budget: u32) -> Res
         Registry::builder().register(builder)?.finish(),
         read_budget()?,
     );
-    register(worker.store(), s, &d, &run).await?;
-    seed(db, s, &d, load.history_entries).await?;
+    let mut scopes = Vec::new();
+    for _ in 0..peers {
+        let s = scope()?;
+        register(worker.store(), s, &d, &run).await?;
+        seed(db, s, &d, load.history_entries).await?;
+        scopes.push(s);
+    }
     let advance = async {
-        let mut total = 0;
-        while total < load.steps {
-            let report = if fair {
+        let mut progress = vec![0; scopes.len()];
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        while progress.iter().any(|&done| done < load.steps) {
+            let reports = if fair {
                 let page = worker
-                    .run_once(s.tenant(), None, SweepBudget::new(1, budget)?, &c)
+                    .run_once(
+                        scopes[0].tenant(),
+                        cursor,
+                        SweepBudget::new(peers, budget)?,
+                        &c,
+                    )
                     .await?;
-                let item = page
-                    .items
+                if page.items.is_empty() {
+                    ensure!(cursor.take().is_some(), "no runnable peer");
+                    continue;
+                }
+                cursor = page.next_cursor;
+                page.items
                     .into_iter()
-                    .next()
-                    .context("missing runnable instance")?;
-                ensure!(item.scope == s);
-                item.result?
+                    .map(|item| Ok((item.scope, item.result?)))
+                    .collect::<Result<Vec<_>>>()?
             } else {
-                worker.run(s, budget, &c).await?
+                vec![(scopes[0], worker.run(scopes[0], budget, &c).await?)]
             };
-            ensure!(report.advances > 0);
-            total += report.advances;
-            if total == load.steps {
+            let mut advances = 0;
+            for (scope, report) in reports {
+                let index = scopes
+                    .iter()
+                    .position(|s| *s == scope)
+                    .context("unexpected runnable peer")?;
+                ensure!(report.advances > 0);
+                advances += report.advances;
+                progress[index] += report.advances;
+                ensure!(progress[index] <= load.steps);
+                if progress[index] == load.steps {
+                    ensure!(
+                        report.head().status() == Status::Succeeded
+                            && report.head().revision()
+                                == u64::from(load.history_entries + 2 * load.steps)
+                    );
+                }
+            }
+            ensure!(advances <= budget);
+            if pages.is_empty() && peers == 2 {
                 ensure!(
-                    report.head().status() == Status::Succeeded
-                        && report.head().revision() == u64::from(load.history_entries + 2 * total)
+                    progress.iter().all(|&n| n > 0),
+                    "first fair page left a peer waiting: {progress:?}"
                 );
             }
+            pages.push(progress.clone());
         }
-        ensure!(total == load.steps);
-        anyhow::Ok(total)
+        anyhow::Ok(pages)
     };
-    let completed = advance
+    let pages = advance
         .with_subscriber(tracing_subscriber::registry().with(Rows(rows.clone())))
         .await?;
+    let completed = peers * load.steps;
     let rows = rows.load(Ordering::Relaxed);
     let opens = opens.load(Ordering::Relaxed);
     ensure!(
@@ -170,7 +212,7 @@ async fn observe(db: &pg::Database, load: &Load, fair: bool, budget: u32) -> Res
     );
     println!(
         "{}",
-        serde_json::json!({"fair":fair,"budget":budget,"completed_steps":completed,"journal_rows":rows,"receipt_opens":opens})
+        serde_json::json!({"fair":fair,"budget":budget,"peers":peers,"progress_per_page":pages,"completed_steps":completed,"journal_rows":rows,"receipt_opens":opens})
     );
     Ok(())
 }

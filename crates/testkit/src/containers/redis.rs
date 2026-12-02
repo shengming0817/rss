@@ -13,11 +13,16 @@ use super::{
 
 /// redis fixture guard：持容器句柄（自起路径）到 `Drop` + `redis://` URL。**须绑定到测试结束**。
 pub struct RedisFixture {
-    pub(super) _container: Box<ContainerAsync<GenericImage>>,
+    pub(super) container: ContainerAsync<GenericImage>,
     pub(super) url: String,
 }
 
 impl RedisFixture {
+    /// Remove the owned container and wait for Docker to acknowledge teardown.
+    pub async fn remove(self) -> Result<()> {
+        Ok(self.container.rm().await?)
+    }
+
     /// `redis://host:port` 连接 URL。
     pub fn url(&self) -> &str {
         &self.url
@@ -35,7 +40,7 @@ pub async fn managed_redis() -> Result<RedisFixture> {
         match container.get_host_port_ipv4(REDIS_PORT).await {
             Ok(port) => {
                 return Ok(RedisFixture {
-                    _container: Box::new(container),
+                    container,
                     url: format!("redis://{host}:{port}"),
                 });
             }
