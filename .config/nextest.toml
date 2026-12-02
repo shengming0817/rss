@@ -23,6 +23,11 @@ filter = 'package(=postgres-integration) & (binary(=consumers) | (binary(=local_
 slow-timeout = { period = "60s", terminate-after = 14 }
 
 [[profile.default.overrides]]
+filter = 'package(=postgres-integration) & binary(/^messaging_(sql|delivery|projection)$/)'
+# PG preparation (300s), behavior (120s), pool close (20s) and Docker teardown (20s).
+slow-timeout = { period = "60s", terminate-after = 8 }
+
+[[profile.default.overrides]]
 filter = 'package(=timeseries-postgres-integration) & binary(=pg_storage) & test(=measurement::mixed_write_load)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 success-output = "final"

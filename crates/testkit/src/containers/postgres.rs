@@ -1,5 +1,7 @@
-use testcontainers::core::{IntoContainerPort as _, WaitFor};
+use testcontainers::core::IntoContainerPort as _;
+use testcontainers::runners::AsyncRunner as _;
 use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, Image as _, ImageExt as _};
+use tokio::io::AsyncBufReadExt as _;
 
 use super::{
     NetworkAttachment, PUBLISHED_PORT_MAX_ATTEMPTS, PUBLISHED_PORT_RETRY_BACKOFF_MS, Result,
@@ -121,34 +123,36 @@ async fn prepare_image(
     )?;
     let startup = b"#!/bin/sh\nset -eu\nchown postgres:postgres /rss-tls/server-key.pem\nchmod 600 /rss-tls/server-key.pem\nexec /usr/local/bin/docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/rss-tls/server.pem -c ssl_key_file=/rss-tls/server-key.pem -c ssl_min_protocol_version=TLSv1.2\n";
     let require_tls = b"#!/bin/sh\nset -eu\nsed -i -E 's/^host([[:space:]])/hostssl\\1/' \"$PGDATA/pg_hba.conf\"\n";
-    let image = image
-        .with_exposed_port(PG_PORT.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(
-            "database system is ready to accept connections",
-        ))
-        .with_wait_for(WaitFor::message_on_stdout(
-            "database system is ready to accept connections",
-        ));
+    let image = image.with_exposed_port(PG_PORT.tcp());
     super::validate_network_attachment(attachment)?;
     let provider = image.name().to_owned();
-    let started = super::runtime::start(
-        copied_tls_image(image, &material)
-            .with_env_var("POSTGRES_DB", PG_DB)
-            .with_env_var("POSTGRES_USER", PG_USER)
-            .with_env_var("POSTGRES_PASSWORD", PG_PASSWORD)
-            .with_copy_to(
-                CopyTargetOptions::new("/rss-tls/start-postgres.sh").with_mode(0o755),
-                startup.to_vec(),
-            )
-            .with_copy_to(
-                CopyTargetOptions::new("/docker-entrypoint-initdb.d/00-require-tls.sh")
-                    .with_mode(0o755),
-                require_tls.to_vec(),
-            )
-            .with_cmd(["/rss-tls/start-postgres.sh"]),
-    )
+    let request = copied_tls_image(image, &material)
+        .with_env_var("POSTGRES_DB", PG_DB)
+        .with_env_var("POSTGRES_USER", PG_USER)
+        .with_env_var("POSTGRES_PASSWORD", PG_PASSWORD)
+        .with_copy_to(
+            CopyTargetOptions::new("/rss-tls/start-postgres.sh").with_mode(0o755),
+            startup.to_vec(),
+        )
+        .with_copy_to(
+            CopyTargetOptions::new("/docker-entrypoint-initdb.d/00-require-tls.sh")
+                .with_mode(0o755),
+            require_tls.to_vec(),
+        )
+        .with_cmd(["/rss-tls/start-postgres.sh"]);
+    super::runtime::start_with(request, async |request| {
+        let container = owned.insert(Box::new(request.start().await?));
+        // The temporary server and the final TCP server report on different streams.
+        tokio::try_join!(
+            ready_message(container.stdout(true)),
+            ready_message(container.stderr(true))
+        )?;
+        Ok(())
+    })
     .await?;
-    let container = owned.insert(Box::new(started));
+    let container = owned
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("PostgreSQL handle missing after readiness"))?;
     super::attach(container, attachment, &provider).await?;
     let host = container.get_host().await?.to_string();
     // Query this same final server; on failure retain state before ordinary cleanup.
@@ -170,6 +174,16 @@ async fn prepare_image(
         material.ca_pem,
         material.wrong_ca_pem,
     ))
+}
+
+async fn ready_message(stream: impl tokio::io::AsyncBufRead + Unpin) -> Result<()> {
+    let mut lines = stream.lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.contains("database system is ready to accept connections") {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("PostgreSQL exited before readiness");
 }
 
 /// Connection material for one exclusive server. Its worker owns all Docker handles,
@@ -279,5 +293,21 @@ pub async fn dedicated_postgres_tls(
                 ))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn readiness_requires_a_server_message_before_log_eof() -> Result<()> {
+        ready_message(&b"LOG: database system is ready to accept connections\n"[..]).await?;
+        let error = ready_message(&b"initialization ended\n"[..])
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("EOF accepted as readiness"))?;
+        assert_eq!(error.to_string(), "PostgreSQL exited before readiness");
+        Ok(())
     }
 }
