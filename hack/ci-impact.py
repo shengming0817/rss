@@ -565,8 +565,8 @@ def select(root, base, head):
                 raise SelectionError('global-input')
             with checkout(root, base) as previous:
                 before, after = metadata(previous), metadata(current)
-                old_roots, _, _ = workspace_graph(previous, before)
                 roots, _, _ = workspace_graph(current, after)
+                old_roots, _, _ = workspace_graph(previous, before)
                 cargo_changed = any(p in ('Cargo.toml', 'Cargo.lock') or p.endswith('/Cargo.toml') for _, p in changes)
                 seeds = graph_changes(previous, current, old_roots, roots) if cargo_changed else set()
                 old_groups = ci_risk.declarations(previous, before, require=False)

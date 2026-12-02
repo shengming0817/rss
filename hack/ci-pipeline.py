@@ -286,7 +286,7 @@ def build(plan):
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
     target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / ('ci-coverage' if plan['coverage'] else 'ci-tests')
-    cargo_home = (ROOT / (os.environ.get('CARGO_HOME') or Path.home() / '.cargo')).resolve()
+    cargo_home = ROOT / (os.environ.get('CARGO_HOME') or Path.home() / '.cargo')
     env = os.environ | {'CARGO_TARGET_DIR': str(target), 'CARGO_HOME': str(cargo_home)}
     if plan['coverage']:
         env = coverage_env(env)
