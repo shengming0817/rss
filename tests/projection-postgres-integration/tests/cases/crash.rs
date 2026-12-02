@@ -1,7 +1,7 @@
-use super::{barrier,pg,support::*};
-use anyhow::{Context as _,ensure};
-use std::{process::Stdio,time::Duration};
-use tokio::{io::AsyncWriteExt,process::Command};
+use super::{barrier, pg, support::*};
+use anyhow::{Context as _, ensure};
+use std::{process::Stdio, time::Duration};
+use tokio::{io::AsyncWriteExt, process::Command};
 
 #[tokio::test]
 async fn terminating_the_worker_discards_its_staged_effect() -> anyhow::Result<()> {

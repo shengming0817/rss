@@ -50,26 +50,44 @@ owner_package = "rss-projection-postgres"
 namespace = "crash_worker"
 role = "child"
 test_inputs = ["tests/cases/crash_worker.rs"]
+[[risk_group]]
+id = "projection.batch_scale"
+owner_package = "rss-projection-postgres"
+role = "scale"
+namespace = "cost::scale"
+owns_containers = true
+test_inputs = ["tests/cases/cost.rs"]
+scale_inputs = ["src/execution/batch.rs", "src/execution.rs", "src/transaction.rs", "migrations/install.sql"]
+[[risk_group]]
+id = "projection.batch_comparison"
+owner_package = "rss-projection-postgres"
+role = "measurement"
+namespace = "cost::comparison"
+owns_containers = true
+test_inputs = ["tests/cases/cost.rs"]
+inputs = ["src/execution/batch.rs"]
 */
-#[path = "../../fixtures/pg_roles.rs"]
-pub mod pg;
-#[path = "cases/support.rs"]
-mod support;
-#[path = "cases/single.rs"]
-mod single;
-#[path = "cases/authority.rs"]
-mod authority;
-#[path = "cases/batch.rs"]
-mod batch;
-#[path = "cases/journal_write.rs"]
-mod journal_write;
-#[path = "cases/journal_page.rs"]
-mod journal_page;
 #[path = "cases/ack_loss.rs"]
 mod ack_loss;
+#[path = "cases/authority.rs"]
+mod authority;
+#[path = "../../fixtures/pg_barrier.rs"]
+pub mod barrier;
+#[path = "cases/batch.rs"]
+mod batch;
+#[path = "cases/cost.rs"]
+mod cost;
 #[path = "cases/crash.rs"]
 mod crash;
 #[path = "cases/crash_worker.rs"]
 mod crash_worker;
-#[path = "../../fixtures/pg_barrier.rs"]
-pub mod barrier;
+#[path = "cases/journal_page.rs"]
+mod journal_page;
+#[path = "cases/journal_write.rs"]
+mod journal_write;
+#[path = "../../fixtures/pg_roles.rs"]
+pub mod pg;
+#[path = "cases/single.rs"]
+mod single;
+#[path = "cases/support.rs"]
+mod support;

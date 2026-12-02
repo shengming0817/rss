@@ -1,11 +1,11 @@
-use super::{pg,support::*};
-use anyhow::{Context as _,ensure};
-use rss_projection::{RunLimit,Stop,run_batched};
+use super::{pg, support::*};
+use anyhow::{Context as _, ensure};
+use rss_projection::{RunLimit, Stop, run_batched};
 use rss_projection_postgres::append_in_transaction;
-use sqlx::{PgPool,postgres::PgPoolOptions};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 
-async fn waiting(pool:&PgPool, query:&str, user:&str) -> anyhow::Result<i32> {
+async fn waiting(pool: &PgPool, query: &str, user: &str) -> anyhow::Result<i32> {
     tokio::time::timeout(Duration::from_secs(8),async {
         loop {
             if let Some(pid)=sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event='SyncRep' AND query=$1 AND usename=$2")

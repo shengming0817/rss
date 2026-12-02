@@ -4,29 +4,48 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 #[derive(Default)]
-struct Pause { prefix:Notify, changed:Notify }
+struct Pause {
+    prefix: Notify,
+    changed: Notify,
+}
 struct Recheck(Option<Arc<Pause>>);
 impl PgEffect for Recheck {
     type Item = Event;
-    const ISOLATION:rss_projection_postgres::EffectIsolation = rss_projection_postgres::EffectIsolation::ReadCommitted;
-    async fn apply(&self, tx:&mut PgTransaction<'_>, s:&ProjectionScope, e:&Event)->Result<PgEffectOutcome,PgOperationError>{
-        if e.id()=="filter" {return Ok(PgEffectOutcome::Filtered)}
-        if e.id()=="last" {
+    const ISOLATION: rss_projection_postgres::EffectIsolation =
+        rss_projection_postgres::EffectIsolation::ReadCommitted;
+    async fn apply(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        s: &ProjectionScope,
+        e: &Event,
+    ) -> Result<PgEffectOutcome, PgOperationError> {
+        if e.id() == "filter" {
+            return Ok(PgEffectOutcome::Filtered);
+        }
+        if e.id() == "last" {
             let state:(bool,Option<i64>,i64)=tx.with_connection(|conn| Box::pin(async {
                 sqlx::query_as("SELECT EXISTS(SELECT FROM public.business_changes WHERE id='first'), position,
                 (SELECT count(*) FROM rss_projection.receipts) FROM rss_projection.checkpoints").fetch_one(conn).await
             })).await?;
-            assert_eq!(state,(true,None,0));
-            if let Some(pause)=&self.0 {
+            assert_eq!(state, (true, None, 0));
+            if let Some(pause) = &self.0 {
                 pause.prefix.notify_one();
                 pause.changed.notified().await;
             }
-            let allowed:bool=tx.with_connection(|conn| Box::pin(async {
-                sqlx::query_scalar("SELECT allowed FROM public.business_rule").fetch_one(conn).await
-            })).await?;
-            if !allowed { return Err(rejected(e)) }
+            let allowed: bool = tx
+                .with_connection(|conn| {
+                    Box::pin(async {
+                        sqlx::query_scalar("SELECT allowed FROM public.business_rule")
+                            .fetch_one(conn)
+                            .await
+                    })
+                })
+                .await?;
+            if !allowed {
+                return Err(rejected(e));
+            }
         }
-        Write.apply(tx,s,e).await
+        Write.apply(tx, s, e).await
     }
 }
 #[tokio::test]
