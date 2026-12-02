@@ -3821,12 +3821,19 @@ name = "reconcile-postgres-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rss-contract",
  "rss-examples",
+ "rss-reconcile",
  "rss-reconcile-postgres",
+ "rss-request-context",
+ "rss-transactional-messaging",
+ "rss-transactional-messaging-postgres",
+ "serde",
  "serde_json",
  "sqlx",
  "testkit",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
