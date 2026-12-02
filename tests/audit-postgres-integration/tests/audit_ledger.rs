@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "audit.ledger"
 owner_package = "rss-audit-postgres"
+owns_containers = true
 no_default_features = true
 features = ["ledger"]
 inputs = ["src/verified.rs"]

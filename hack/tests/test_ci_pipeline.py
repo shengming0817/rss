@@ -4,8 +4,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -21,13 +25,13 @@ class PipelineTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.addCleanup(patch.stopall)
         patch.object(pipeline, 'ARTIFACTS', self.root).start()
-        self.plan = {'format': 'risk-inventory-1', 'requested': 'all()', 'risk_groups': [], 'full': True, 'packages': [], 'reasons': ['explicit-full'], 'deep': True, 'coverage': True, 'sha': 'sha', 'base': 'base'}
+        self.plan = {'format': 'risk-inventory-2', 'requested': 'all()', 'risk_groups': [], 'full': True, 'packages': [], 'reasons': ['explicit-full'], 'deep': True, 'coverage': True, 'sha': 'sha', 'base': 'base'}
         self.bundle = self.root / 'build'
         self.bundle.mkdir()
         (self.bundle / 'workspace.tar.zst').write_bytes(b'archive')
         self.manifest = {'plan': self.plan, 'toolchain': 'rustc', 'cargo_home': str(self.root / 'build-cargo'),
                          'archives': {'workspace': {'digest': pipeline.sha(self.bundle / 'workspace.tar.zst')}},
-                         'launcher': None, 'supplemental': {}, 'groups': {g: [dict(expression='all()', tests=['test'], archive='workspace', ignored=False, launcher=False, brokers=[])] for g in pipeline.GROUPS}}
+                         'launcher': None, 'supplemental': {}, 'groups': {g: [dict(expression='all()', tests=[dict(binary='sample', name='test')], archive='workspace', role='regular', ignored=False, launcher=False, brokers=[])] for g in pipeline.GROUPS}}
         pipeline.write(self.bundle / 'manifest.json', self.manifest)
 
     def test_build_records_the_cargo_home_used_by_compilation(self):
@@ -135,6 +139,11 @@ class PipelineTests(unittest.TestCase):
                                                 '--component', 'clippy', '--component', 'llvm-tools-preview'])
         self.assertEqual(run.call_args_list[1].args[0], ['rustup', 'default', '1.99.1'])
 
+    def junit(self, command, case='<testcase classname="sample" name="test"/>'):
+        config = Path(command[command.index('--tool-config-file') + 1].removeprefix('rss:'))
+        report = Path(tomllib.loads(config.read_text())['profile']['default']['junit']['path'])
+        report.write_text(f'<testsuites><testsuite name="sample">{case}</testsuite></testsuites>')
+
     def results(self):
         for group in pipeline.GROUPS:
             folder = self.root / 'results' / group
@@ -143,7 +152,8 @@ class PipelineTests(unittest.TestCase):
             profile.parent.mkdir(parents=True)
             profile.write_bytes(b'profile')
             pipeline.write(folder / 'result.json', {'group': group, 'manifest': pipeline.sha(self.bundle / 'manifest.json'),
-                'exit': 0, 'execution_error': None, 'profile_error': False, 'batches':[{'archive':'workspace','exit':0,'profiles':{'test.profraw':pipeline.sha(profile)}}]})
+                'exit': 0, 'execution_error': None, 'profile_error': False, 'batches':[{'archive':'workspace','role':'regular','exit':0,'fixture':None,
+                'entries':[dict(binary='sample', name='test', status='passed')],'profiles':{'test.profraw':pipeline.sha(profile)}}]})
 
     def report(self):
         calls = []
@@ -174,6 +184,18 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual([g['selected'] for g in plan['risk_groups']], expected)
                 self.assertEqual(plan['coverage'], requested == 'all()')
 
+    def test_measurement_requires_explicit_filter_and_complete_recipe(self):
+        impact = dict(full=False, packages=[], reasons=[], risk_groups=[])
+        recipe = dict(baseline='v1', load=64, configuration='warm')
+        for requested, invalid in [('all()', recipe), ('test(sample)', recipe | {'load': None}),
+                                   ('test(sample)', recipe | {'baseline': ' '}),
+                                   ('test(sample)', recipe | {'configuration': False})]:
+            with self.subTest(requested=requested, invalid=invalid), patch.dict(os.environ, dict(
+                    CI_FILTER=requested, CI_MEASUREMENT=json.dumps(invalid))), patch.object(
+                    pipeline, 'run', side_effect=['sha', 'sha', json.dumps(impact)]):
+                with self.assertRaisesRegex(ValueError, 'measurement requires'):
+                    pipeline.selection(json.dumps(invalid))
+
     def test_explicit_filter_with_no_matches_fails(self):
         with patch.object(pipeline, 'verify_source'), patch.object(pipeline, 'archive_specs', return_value=[]), self.assertRaisesRegex(ValueError, 'matched no runnable'):
             pipeline.build(self.plan | {'coverage': False, 'requested': 'test(typo)'})
@@ -184,6 +206,10 @@ class PipelineTests(unittest.TestCase):
             def run(command, **kwargs):
                 calls.append(command)
                 if kwargs.get('capture'): return 'rustc'
+                if command[:3] == ['cargo', 'nextest', 'run']:
+                    self.assertNotIn('RSS_TEST_LAUNCH_RESULT', kwargs['env'])
+                    self.assertNotIn('RSS_TEST_METRICS_DIR', kwargs['env'])
+                    self.junit(command)
                 return fetched if command[:2] == ['cargo', 'fetch'] else 0
             with self.subTest(fetched=fetched), patch.object(pipeline, 'run', run):
                 self.assertEqual(pipeline.execute(self.plan, 'consumer'), fetched)
@@ -193,15 +219,61 @@ class PipelineTests(unittest.TestCase):
                 if tests: self.assertGreater(tests[0], fetch)
                 result = json.loads((self.root / 'results/consumer/result.json').read_text())
                 self.assertEqual(result['exit'], fetched)
+                metrics = json.loads((self.root/'results/consumer/fixture-summary.json').read_text())
+                self.assertEqual(metrics['status'], 'not-applicable')
+
+    def test_fixture_and_entry_failures_are_independent(self):
+        archive = self.bundle/'rss-test-launcher'
+        archive.write_bytes(b'launcher')
+        batch, = self.manifest['groups']['providers']
+        batch['launcher'] = True
+        self.manifest['launcher'] = pipeline.sha(archive)
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
+        ready = dict(preparation='ready', child_exit=0, execution_error=None, cleanup='success')
+        failed_case = '<testcase classname="sample" name="test"><failure/></testcase>'
+        cases = [
+            (ready, None, 0, 'unconfirmed'),
+            (ready, '<testcase classname="sample" name="test"/>' + failed_case, 0, 'unconfirmed'),
+            (ready | {'child_exit':100},
+             '<testcase classname="sample" name="test"><error type="execution failure"/></testcase>', 1, 'execution-error'),
+            (ready, '<testcase classname="wrong" name="test"/>', 0, 'unconfirmed'),
+            (ready, '<testcase classname="sample" name="test"><skipped/></testcase>', 0, 'not-run'),
+            (ready | {'cleanup':'failed'}, '<testcase classname="sample" name="test"/>', 1, 'passed'),
+            (ready | {'child_exit':100, 'cleanup':'failed'}, failed_case, 1, 'failed'),
+            (ready | {'child_exit':None, 'execution_error':'fixture-startup-error', 'preparation':'failed'},
+             None, 1, 'not-run'),
+            (None, '<testcase classname="sample" name="test"/>', 0, 'passed'),
+        ]
+        for fixture, xml, status, expected in cases:
+            def run(command, **kwargs):
+                if kwargs.get('capture'): return 'rustc'
+                if fixture:
+                    pipeline.write(Path(kwargs['env']['RSS_TEST_LAUNCH_RESULT']), fixture)
+                if xml: self.junit(command, xml)
+                return status
+            with self.subTest(fixture=fixture, xml=xml), patch.object(pipeline, 'run', run):
+                self.assertNotEqual(pipeline.execute(self.plan, 'providers'), 0)
+                result = json.loads((self.root/'results/providers/result.json').read_text())
+                outcome, = result['batches']
+                self.assertEqual(outcome['entries'][0]['status'], expected)
+                self.assertEqual(outcome['fixture'], fixture)
 
     def test_diagnostics_do_not_change_execution_verdict(self):
+        launcher = self.bundle / 'rss-test-launcher'
+        launcher.write_bytes(b'launcher')
+        self.manifest['launcher'] = pipeline.sha(launcher)
+        self.manifest['groups']['unit'][0]['launcher'] = True
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
         for code in (0, 9):
             for fault in ('json', 'type', 'directory', 'summary'):
                 with self.subTest(code=code, fault=fault):
                     def run(command, **kwargs):
                         if kwargs.get('capture'): return 'rustc'
+                        self.junit(command)
+                        pipeline.write(Path(kwargs['env']['RSS_TEST_LAUNCH_RESULT']),
+                                       dict(preparation='ready', execution_error=None, child_exit=code, cleanup='success'))
                         metrics = Path(kwargs['env']['RSS_TEST_METRICS_DIR'])
-                        metrics.mkdir(exist_ok=True)
+                        metrics.mkdir(parents=True, exist_ok=True)
                         if fault == 'directory':
                             metrics.rmdir()
                             metrics.write_text('not a directory')
@@ -220,13 +292,13 @@ class PipelineTests(unittest.TestCase):
                         self.assertEqual(summary['status'], 'incomplete')
 
     def test_attachment_phase_is_complete_without_inventing_container_starts(self):
-        folder = self.root / 'fixture-metrics'
-        folder.mkdir()
+        folder = self.root / 'fixture-metrics/0'
+        folder.mkdir(parents=True)
         rows = [dict(provider='postgres', phase='network-attach', outcome=outcome,
                      seconds=0.1, starts=0, attempts=0)
                 for outcome in ('success', 'error', 'cancelled')]
         (folder / '123.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
-        pipeline.fixture_summary(self.root)
+        pipeline.fixture_summary(self.root, [0])
         summary = json.loads((self.root / 'fixture-summary.json').read_text())
         self.assertEqual(summary['status'], 'complete')
         self.assertEqual(summary['records'], 3)
@@ -246,24 +318,81 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(result['profile_error'])
 
     def test_cancelled_execution_saves_evidence_and_propagates(self):
+        first, = self.manifest['groups']['unit']
+        first['tests'].append(dict(binary='sample', name='pending'))
+        self.manifest['groups']['unit'].append(first)
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
         def run(command, **kwargs):
             if kwargs.get('capture'): return 'rustc'
+            self.junit(command)
             raise KeyboardInterrupt()
         with patch.object(pipeline, 'run', run), self.assertRaises(KeyboardInterrupt):
             pipeline.execute(self.plan, 'unit')
         result = json.loads((self.root / 'results/unit/result.json').read_text())
         self.assertIsNone(result['exit'])
         self.assertEqual(result['execution_error'], 'cancelled')
+        self.assertEqual([[e['status'] for e in b['entries']] for b in result['batches']],
+                         [['passed', 'unconfirmed'], ['not-run', 'not-run']])
+
+    def test_batch_signals_wait_for_receipt_before_recording_cancellation(self):
+        batch, = self.manifest['groups']['providers']
+        batch['launcher'] = True
+        self.manifest['groups']['providers'].append(batch)
+        launcher = self.bundle/'rss-test-launcher'
+        launcher.write_text(f'#!{sys.executable}\n' + """import json, os, signal, sys, time, tomllib
+from pathlib import Path
+
+def cleanup(sig, _):
+    time.sleep(0.4)
+    report = sys.argv[sys.argv.index('--tool-config-file') + 1].removeprefix('rss:')
+    junit = tomllib.loads(Path(report).read_text())['profile']['default']['junit']['path']
+    Path(junit).write_text('<testsuites><testsuite name="sample"><testcase classname="sample" name="test"/></testsuite></testsuites>')
+    Path(os.environ['RSS_TEST_LAUNCH_RESULT']).write_text(json.dumps(dict(
+        preparation='ready', child_exit=None, execution_error='child-execution-error', cleanup='success')))
+    sys.exit(1)
+
+signal.signal(signal.SIGINT, cleanup)
+signal.signal(signal.SIGTERM, cleanup)
+print('ready', flush=True)
+time.sleep(8)
+""")
+        repo = Path(pipeline.__file__).resolve().parents[1]
+        self.plan['sha'] = subprocess.check_output(['/usr/bin/git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+        self.manifest['toolchain'] = subprocess.check_output(['rustc', '-Vv'], cwd=repo, text=True)
+        self.manifest['launcher'] = pipeline.sha(launcher)
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
+        pipeline.write(self.root/'plan.json', self.plan)
+        args = ['make', '-s', 'ci', 'CI_PART=providers', 'CI_PLAN=' + str(self.root/'plan.json'),
+                'CI_ARTIFACTS=' + str(self.root)]
+        env = os.environ | {'RSS_TARGET_POOL_N':'off', 'RSS_COMPILER_CACHE':'off',
+                            'CARGO_TARGET_DIR':str(self.root/'target')}
+        for key in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL'):
+            env.pop(key, None)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig), subprocess.Popen(
+                    args, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, start_new_session=True) as parent:
+                self.assertTrue(select.select([parent.stdout], [], [], 8)[0])
+                self.assertEqual(parent.stdout.readline().strip(), 'ready')
+                os.killpg(parent.pid, sig)
+                _, stderr = parent.communicate(timeout=8)
+                self.assertNotEqual(parent.returncode, 0, stderr)
+                result = json.loads((self.root/'results/providers/result.json').read_text())
+                current, pending = result['batches']
+                self.assertEqual(result['cancel_signal'], sig.name)
+                self.assertEqual(result['execution_error'], 'cancelled')
+                self.assertEqual(current['fixture']['cleanup'], 'success')
+                self.assertEqual(current['entries'][0]['status'], 'passed')
+                self.assertEqual(pending['entries'][0]['status'], 'not-run')
 
     def test_execution_start_failure_keeps_formal_result(self):
-        def run(command, **kwargs):
-            if kwargs.get('capture'): return 'rustc'
-            raise OSError('sensitive-command-text')
-        with patch.object(pipeline, 'run', run):
-            self.assertEqual(pipeline.execute(self.plan, 'unit'), 2)
+        with patch.dict(os.environ, {'PATH': str(self.root/'missing')}):
+            self.assertEqual(pipeline.run_group('unit', self.bundle, self.manifest, 'digest'), 2)
         result = json.loads((self.root / 'results/unit/result.json').read_text())
         self.assertIsNone(result['exit'])
-        self.assertEqual(result['execution_error'], 'test-run')
+        self.assertEqual(result['execution_error'], 'batch-start')
+        self.assertEqual(result['batches'][0]['entries'][0]['status'], 'not-run')
+        self.assertNotIn('junit_error', result['batches'][0])
         self.assertNotIn('sensitive', json.dumps(result))
 
     def test_complete_and_failed_groups_still_generate_report(self):
@@ -279,6 +408,9 @@ class PipelineTests(unittest.TestCase):
         self.results()
         path = self.root / 'results/kafka/result.json'
         good = json.loads(path.read_text())
+        for field, value in [('role', 'scale'), ('entries', []), ('entries', [dict(binary='other', name='test', status='passed')])]:
+            pipeline.write(path, good | {'batches': [good['batches'][0] | {field: value}]})
+            self.assertNotEqual(self.report(), 0)
         for key, value in [('group','other-group'), ('manifest','other-sha'), ('batches',[]), ('exit','0')]:
             with self.subTest(key=key, value=value):
                 pipeline.write(path, good | {key: value})
@@ -428,14 +560,16 @@ class PipelineTests(unittest.TestCase):
         self.results()
         old = pipeline.sha(self.bundle / 'manifest.json')
 
-        def replace(command, *, capture=False, env=None):
+        def replace(command, *, capture=False, env=None, batch=False):
             if capture:
                 return 'rustc'
+            self.assertTrue(batch)
             archive = self.bundle / 'workspace.tar.zst'
             archive.write_bytes(b'new archive')
             pipeline.write(self.bundle / 'manifest.json', self.manifest | {'archives': {'workspace': {'digest': pipeline.sha(archive)}}})
             used = Path(command[command.index('--archive-file') + 1])
             self.assertEqual(used.read_bytes(), b'archive')
+            self.junit(command)
             (self.root / 'results/unit/profiles/0/test.profraw').write_bytes(b'profile')
             return 0
 

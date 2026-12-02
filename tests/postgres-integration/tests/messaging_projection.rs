@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "pg.projection.atomic"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "atomic"
 test_inputs = ["tests/messaging/atomic.rs"]
 inputs = ["src/grants-consumer.sql"]
@@ -9,6 +10,7 @@ inputs = ["src/grants-consumer.sql"]
 [[risk_group]]
 id = "pg.projection.original"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "original"
 test_inputs = ["tests/messaging/original.rs"]
 inputs = ["src/grants-consumer.sql"]

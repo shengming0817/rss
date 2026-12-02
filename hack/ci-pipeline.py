@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import tomllib
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_evidence
 import ci_risk
 
 COMPILER = 'binary(/(^trybuild$|_trybuild$|^optional_features$|^feature_matrix$|^consumer$)/)'
@@ -28,13 +30,64 @@ ROOT = Path.cwd().resolve()
 ARTIFACTS = Path(os.environ.get('CI_ARTIFACTS', ROOT / '.local-ci-runs/current')).resolve()
 
 
-def run(command, *, env=None, capture=False):
+class BatchStartError(OSError):
+    """The batch executable never started."""
+
+
+def run_batch(command, env):
+    # nextest and the Rust launcher each forward signals to their own descendants.
+    # Keep the foreground group's signal from reaching the batch twice.
+    cancelled = None
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = cancelled or signum
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        try:
+            process = subprocess.Popen(command, env=env, start_new_session=True)
+        except OSError as exc:
+            raise BatchStartError() from exc
+        while cancelled is None:
+            try:
+                code = process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                continue
+            if cancelled is None:
+                return code
+        if process.poll() is None:
+            try:
+                # The Rust launcher drains on TERM/INT when its owning terminal disconnects.
+                os.killpg(process.pid, signal.SIGTERM if cancelled == signal.SIGHUP else cancelled)
+            except ProcessLookupError:
+                pass
+            try:
+                # Launcher allows 20 s to reap nextest and 30 s for labelled resource cleanup.
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+        raise KeyboardInterrupt(cancelled)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def run(command, *, env=None, capture=False, batch=False):
     started = time.monotonic()
-    result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE if capture else None)
-    print(f'ci: phase={command[0]} operation={command[1] if len(command)>1 else ""} seconds={time.monotonic()-started:.3f} exit={result.returncode}', file=sys.stderr)
-    if capture and result.returncode:
+    if batch:
+        result = subprocess.CompletedProcess(command, run_batch(command, env))
+    else:
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE if capture else None)
+    code = result.returncode
+    print(f'ci: phase={command[0]} operation={command[1] if len(command)>1 else ""} seconds={time.monotonic()-started:.3f} exit={code}', file=sys.stderr)
+    if capture and code:
         raise RuntimeError(f'command failed: {command[0]} {command[1]}')
-    return result.stdout if capture else result.returncode
+    return result.stdout if capture else code
 
 
 def semver_module():
@@ -105,7 +158,7 @@ def sha(path):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
-def selection():
+def selection(recipe=None):
     head = run(['/usr/bin/git', 'rev-parse', '--verify', '--end-of-options',
                 os.environ.get('CI_HEAD', 'HEAD') + '^{commit}'], capture=True).strip()
     if head != run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip():
@@ -121,14 +174,19 @@ def selection():
             or ci_risk.names(impact['packages'], r'[\w-]+') != impact['packages']
             or not isinstance(impact['reasons'], list) or (impact['full'] and impact['packages'])):
         raise ValueError('invalid impact contract or unavailable candidate risk declarations')
-    requested = os.environ.get('CI_FILTER', 'all()')
+    requested = os.environ.get('CI_FILTER', 'all()').strip()
     scope = explicit_targets(requested)
     deep = os.environ.get('CI_FULL') == '1'
     full = deep or impact['full'] or requested != 'all()'
-    measurement = json.loads(os.environ['CI_MEASUREMENT']) if os.environ.get('CI_MEASUREMENT') else None
-    if measurement is not None and (requested == 'all()' or not isinstance(measurement, dict)
-            or not all(measurement.get(k) for k in ('baseline', 'load', 'configuration'))):
-        raise ValueError('measurement requires an explicit filter, baseline, load and configuration')
+    measurement = None
+    if recipe:
+        measurement = json.loads(recipe)
+        if (requested == 'all()' or not isinstance(measurement, dict)
+                or not all(measurement.get(key) and str(measurement[key]).strip()
+                           and not isinstance(measurement[key], bool)
+                           for key in ('baseline', 'load', 'configuration'))):
+            raise ValueError('measurement requires an explicit filter, baseline, load and configuration')
+        json.dumps(measurement, allow_nan=False)
     for group in impact['risk_groups']:
         role = group['role']
         if scope is not None and (group['consumer'], group['binary']) not in scope:
@@ -147,7 +205,7 @@ def selection():
             reason = group['reason']
         group['reason'] = reason
         group['selected'] = reason not in ('parent-only', 'measurement-not-requested', 'no-related-input', 'outside-explicit-target')
-    return impact | {'full': full, 'packages': [] if full else impact['packages'], 'format': 'risk-inventory-1',
+    return impact | {'full': full, 'packages': [] if full else impact['packages'], 'format': 'risk-inventory-2',
                      'requested': requested, 'explicit_targets': [list(t) for t in sorted(scope)] if scope is not None else None,
                      'measurement': measurement, 'coverage': full and requested == 'all()',
                      'deep': deep, 'sha': head, 'base': base}
@@ -273,20 +331,22 @@ def archived_tests(plan, members, args, dep_info, available, decisions, *, env=N
                 continue
             if package.endswith('-integration'):
                 raise ValueError(f'undeclared integration target: {binary}')
-            rows.append(dict(package=package, binary=binary, name=name, risks=[], brokers=[], ignored=False))
+            rows.append(dict(package=package, binary=binary, name=name, risks=[], role='regular', brokers=[],
+                             owns_containers=False, ignored=False))
             continue
         owners = [g for g in members if g['binary'] == target and ci_risk.member(name, g)]
         if not owners or len({g['role'] for g in owners}) != 1:
             raise ValueError(f'unowned test or conflicting roles: {binary} {name}')
         selected = []
         for g in owners:
-            if not g['selected'] or (ignored and g['role'] not in ('measurement', 'scale')):
+            if not g['selected'] or g['role'] == 'child' or (ignored and g['role'] not in ('measurement', 'scale')):
                 continue
             matched.add((risk_ref(g), g['binary'], g['namespace']))
             if entry in permitted:
                 selected.append(g)
         if selected:
             rows.append(dict(package=package, binary=binary, name=name, risks=sorted({risk_ref(g) for g in selected}),
+                             role=owners[0]['role'], owns_containers=any(g['owns_containers'] for g in owners),
                              ignored=ignored, brokers=sorted({b for g in owners for b in g['brokers']})))
     for g in members:
         if g['selected'] and (risk_ref(g), g['binary'], g['namespace']) not in matched:
@@ -338,7 +398,7 @@ def generated_output(path):
         return True
     return bool(re.fullmatch(r'build/(?:workspace|(?:amqp|kafka|providers)-risk-\d+)\.tar\.zst|'
                              r'build/(?:objects/[^/]+|profiles/[^/]+\.profraw)|'
-                             r'results/[^/]+/(?:result\.json|fixture[^/]*\.json|fixture-metrics\.incomplete|fixture-metrics/[^/]+\.jsonl|'
+                             r'results/[^/]+/(?:result\.json|fixture-summary\.json|fixture-metrics/\d+\.incomplete|fixture-metrics/\d+/[^/]+\.jsonl|'
                              r'profiles/\d+/[^/]+\.profraw)|coverage/.+', name))
 
 
@@ -363,6 +423,7 @@ def build(plan):
     target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / ('ci-coverage' if plan['coverage'] else 'ci-tests')
     cargo_home = ROOT / (os.environ.get('CARGO_HOME') or Path.home() / '.cargo')
     env = os.environ | {'CARGO_TARGET_DIR': str(target), 'CARGO_HOME': str(cargo_home)}
+    env.pop('CI_MEASUREMENT', None)
     if plan['coverage']:
         env = coverage_env(env)
     target.mkdir(parents=True, exist_ok=True)
@@ -422,16 +483,18 @@ def build(plan):
                     lane = provider_lane(package)
                 else:
                     lane = 'consumer' if (package, row['binary'], row['name']) in consumer else 'unit'
-                partitions.setdefault((lane, row['ignored']), []).append(row)
-            for (lane, ignored), entries in partitions.items():
-                brokers = sorted({b for r in entries for b in r['brokers']})
-                launcher = bool(members and (brokers or any('containers' in f for f in
-                                features.get('crates/testkit/Cargo.toml', ()))))
-                expression = exact_filter(entries, all_names)
-                groups[lane].append(dict(archive=key, tests=entries, expression=expression, ignored=ignored,
-                                         brokers=brokers, launcher=launcher))
+                brokers = tuple(row['brokers'])
+                launcher = bool(brokers or row['owns_containers'])
+                partition = (lane, row['role'], row['ignored'], brokers, launcher)
+                partitions.setdefault(partition, []).append(row)
+            for (lane, role, ignored, brokers, launcher), entries in partitions.items():
+                groups[lane].append(dict(archive=key, tests=entries, expression=exact_filter(entries, all_names),
+                                         role=role, ignored=ignored, brokers=list(brokers), launcher=launcher))
             archives[key] = dict(digest=sha(archive), cargo_args=flags, platforms=identity['platforms'], decisions=decisions,
                                  features={k: sorted(v) for k,v in sorted(features.items())})
+    if plan.get('measurement') and not any(batch['role'] == 'measurement'
+                                           for batches in groups.values() for batch in batches):
+        raise ValueError('CI_MEASUREMENT matched no runnable measurement entries')
     if plan['requested'] != 'all()' and not any(groups.values()):
         raise ValueError('explicit CI_FILTER matched no runnable tests')
     launcher = None
@@ -461,7 +524,7 @@ def load_build(plan, snapshot, group=None):
     cargo_home = manifest.get('cargo_home')
     if not isinstance(cargo_home, str) or '\0' in cargo_home or not Path(cargo_home).is_absolute():
         raise ValueError('invalid build cargo home')
-    if (plan.get('format') != 'risk-inventory-1' or manifest['plan'] != plan or
+    if (plan.get('format') != 'risk-inventory-2' or manifest['plan'] != plan or
             manifest['toolchain'] != run(['rustc', '-Vv'], capture=True)):
         raise ValueError('build identity mismatch')
     keys = manifest['archives'] if group is None else {b['archive'] for b in manifest['groups'][group]}
@@ -497,18 +560,20 @@ def run_group(group, bundle, manifest, manifest_digest):
         shutil.rmtree(output)
     profiles = output / 'profiles'
     profiles.mkdir(parents=True)
-    env = os.environ | {'RSS_TEST_METRICS_DIR': str(output / 'fixture-metrics')}
+    env = os.environ.copy()
     for key in list(env):
         if key.startswith(('__CARGO_LLVM_COV', 'CARGO_LLVM_COV')) or key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
             env.pop(key)
-    if manifest['plan'].get('measurement'):
-        env['CI_MEASUREMENT'] = json.dumps(manifest['plan']['measurement'])
-    else:
-        env.pop('CI_MEASUREMENT', None)
+    for key in ('RSS_TEST_FIXTURES', 'RSS_TEST_LAUNCH_RESULT', 'RSS_TEST_METRICS_DIR', 'RSS_TEST_RUN_ID'):
+        env.pop(key, None)
+    env.pop('CI_MEASUREMENT', None)
     start = time.monotonic()
-    code, error, phase, outcomes = 0, None, 'test-run', []
+    batches = manifest['groups'][group]
+    outcomes = [dict(archive=b['archive'], role=b['role'], exit=None, fixture=None, profiles={},
+                     entries=ci_evidence.planned_entries(b)) for b in batches]
+    code, error, phase = 0, None, 'test-run'
+    interrupted = None
     try:
-        batches = manifest['groups'][group]
         if batches and group == 'consumer':
             phase = 'fetch'
             code = run(['cargo', 'fetch', '--locked'], env=env)
@@ -523,37 +588,48 @@ def run_group(group, bundle, manifest, manifest_digest):
             # The launcher and nextest's internal discovery run outside the test wrapper.
             env['LLVM_PROFILE_FILE'] = str(bundle / 'auxiliary-%p-%m.profraw')
             env['RSS_TEST_PROFILE_FILE'] = str(batch_profiles / '%p-%m.profraw')
-            outcome = dict(archive=batch['archive'], exit=None, fixture=None, profiles={})
-            outcomes.append(outcome)
+            outcome = outcomes[i]
+            # A private path per invocation prevents stale or concurrent reports from satisfying this batch.
+            report = bundle / f'junit-{i}.xml'
+            config = bundle / f'report-{i}.toml'
+            config.write_text('[profile.default.junit]\npath = ' + json.dumps(str(report), ensure_ascii=False)
+                              + '\nstore-success-output = false\nstore-failure-output = false\n')
             command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file',
                        str(bundle / (batch['archive'] + '.tar.zst')), '--workspace-remap', str(ROOT),
-                       '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
+                       '--tool-config-file', f'rss:{config}', '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
             if manifest['plan']['coverage']:
                 command += ['-P', 'rss-coverage']
             if batch['ignored']:
                 command += ['--run-ignored', 'only']
             if group != 'unit':
                 command += ['--test-threads', '1']
-            receipt = output / f'fixture-{i}.json'
-            env.update(RSS_TEST_RUN_ID=f'rss-{uuid.uuid4().hex}', RSS_TEST_LAUNCH_RESULT=str(receipt))
+            receipt = bundle / f'fixture-{i}.json'
+            batch_env = env.copy()
             if batch['launcher']:
                 phase = 'launcher-setup'
+                batch_env.update(RSS_TEST_RUN_ID=f'rss-{uuid.uuid4().hex}', RSS_TEST_LAUNCH_RESULT=str(receipt),
+                                 RSS_TEST_METRICS_DIR=str(output / 'fixture-metrics' / str(i)))
                 launcher = bundle / 'rss-test-launcher'
                 launcher.chmod(0o755)
                 command = [str(launcher), *batch['brokers'], '--', *command]
-            status = run(command, env=env)
-            outcome['exit'] = status
-            if batch['launcher']:
-                try:
-                    outcome['fixture'] = json.loads(receipt.read_text())
-                    if not isinstance(outcome['fixture'], dict) or 'cleanup' not in outcome['fixture']:
-                        raise ValueError('invalid fixture receipt')
-                except (OSError, ValueError):
-                    outcome['receipt_error'] = 'missing-or-invalid'
-                    status = status or 2
-            code = status or code
-    except KeyboardInterrupt:
-        code, error = None, 'cancelled'
+            if batch['role'] == 'measurement':
+                batch_env['CI_MEASUREMENT'] = json.dumps(manifest['plan']['measurement'], allow_nan=False)
+            if not batch['launcher']:
+                # Testkit rejects an empty run label before starting a container or creating a bridge.
+                batch_env['RSS_TEST_RUN_ID'] = ''
+            try:
+                outcome['exit'] = run(command, env=batch_env, batch=True)
+            except BatchStartError:
+                phase = 'batch-start'
+                raise
+            except (KeyboardInterrupt, OSError):
+                ci_evidence.reconcile(batch, outcome, receipt, report)
+                raise
+            ci_evidence.reconcile(batch, outcome, receipt, report)
+            if not ci_evidence.batch_passed(batch, outcome):
+                code = outcome['exit'] or code or 2
+    except KeyboardInterrupt as exc:
+        code, error, interrupted = None, 'cancelled', exc
     except (OSError, ValueError):
         code, error = None, phase
     profile_error = False
@@ -563,19 +639,23 @@ def run_group(group, bundle, manifest, manifest_digest):
         except OSError:
             profile_error = True
     write(output / 'result.json', dict(group=group, manifest=manifest_digest, exit=code, execution_error=error,
+          cancel_signal=signal.Signals(interrupted.args[0]).name if interrupted and interrupted.args else None,
           batches=outcomes, profile_error=profile_error, seconds=time.monotonic()-start))
-    if error == 'cancelled':
-        raise KeyboardInterrupt
-    fixture_summary(output)
+    for i, outcome in enumerate(outcomes):
+        for field in ('receipt_error', 'junit_error'):
+            if problem := outcome.get(field):
+                print(f"ci: group={group} batch={i} archive={outcome['archive']} role={outcome['role']} "
+                      f"{field}={problem}; see {output / 'result.json'}", file=sys.stderr)
+    if interrupted is not None:
+        raise interrupted
+    fixture_summary(output, [i for i, batch in enumerate(batches) if batch['launcher']])
     return 2 if (error and code is None) or profile_error else code
 
 
-def fixture_summary(output):
-    """Optional diagnostics only; never change the already persisted verdict."""
+def fixture_totals(folder):
     totals = {}
     complete = True
     records = 0
-    folder = output / 'fixture-metrics'
     try:
         complete = not folder.with_suffix('.incomplete').exists()
         files = sorted(folder.iterdir())
@@ -610,9 +690,24 @@ def fixture_summary(output):
                 complete = False
     except OSError:
         complete = False
-    status = 'complete' if complete and records else 'incomplete'
-    value = {'status': status, 'records': records,
-             'totals': [dict(zip(('provider', 'phase', 'outcome'), key)) | value for key, value in sorted(totals.items())]}
+    return dict(complete=bool(complete and records), records=records, totals=totals)
+
+
+def fixture_summary(output, batch_indices):
+    """Optional diagnostics only; never change the already persisted verdict."""
+    totals, batches = {}, []
+    for i in batch_indices:
+        metrics = fixture_totals(output / 'fixture-metrics' / str(i))
+        batches.append(dict(batch=i, complete=metrics['complete'], records=metrics['records']))
+        for key, row in metrics['totals'].items():
+            target = totals.setdefault(key, {'seconds': 0, 'starts': 0, 'attempts': 0})
+            for field, number in row.items():
+                target[field] += number
+    status = 'not-applicable'
+    if batches:
+        status = 'complete' if all(b['complete'] for b in batches) else 'incomplete'
+    value = {'status': status, 'batches': batches, 'records': sum(b['records'] for b in batches),
+             'totals': [dict(zip(('provider', 'phase', 'outcome'), key)) | row for key, row in sorted(totals.items())]}
     try:
         write(output / 'fixture-summary.json', value)
         summary = f'Fixture metrics ({status}): ' + json.dumps(value, allow_nan=False)
@@ -620,7 +715,7 @@ def fixture_summary(output):
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
                 stream.write(summary + '\n')
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         print('::warning::fixture diagnostic output unavailable', file=sys.stderr)
     if status == 'incomplete':
         print('::warning::fixture metrics incomplete; raw files retained', file=sys.stderr)
@@ -665,7 +760,7 @@ def coverage_report(bundle, manifest, manifest_digest):
                 if (not isinstance(outcome, dict) or outcome.get('archive') != batch['archive'] or
                         type(outcome.get('exit')) is not int):
                     raise ValueError('missing archive batch')
-                if outcome['exit'] != 0 or outcome.get('receipt_error'):
+                if not ci_evidence.batch_passed(batch, outcome):
                     status = 1
                 digests = outcome.get('profiles')
                 if not isinstance(digests, dict) or (batch['tests'] and not digests):
@@ -727,9 +822,16 @@ def main():
     part = os.environ.get('CI_PART', 'all')
     if part not in ('all', 'select', 'checks', 'build', 'docs', 'tests', 'coverage', 'semver', *GROUPS):
         raise ValueError('invalid CI_PART')
+    recipe = os.environ.pop('CI_MEASUREMENT', None)
+    # GNU Make re-exports command-line assignments to nested Make invocations.
+    # Preserve other overrides (including their escaped spaces) and jobserver flags.
+    for key in ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MAKEOVERRIDES'):
+        if 'CI_MEASUREMENT=' in os.environ.get(key, ''):
+            os.environ[key] = re.sub(r'(?:\\.|[^\s\\])+',
+                                     lambda m: '' if m[0].startswith('CI_MEASUREMENT=') else m[0], os.environ[key])
     plan_path = Path(os.environ['CI_PLAN']) if os.environ.get('CI_PLAN') else None
-    plan = json.loads(plan_path.read_text()) if plan_path else selection()
-    if plan.get('format') != 'risk-inventory-1':
+    plan = json.loads(plan_path.read_text()) if plan_path else selection(recipe)
+    if plan.get('format') != 'risk-inventory-2':
         raise ValueError('invalid plan format; regenerate the plan')
     if plan['sha'] != run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip():
         raise ValueError('selection SHA mismatch')
@@ -768,8 +870,8 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(install_toolchain() if sys.argv[1:] == ['--install-toolchain'] else main())
-    except KeyboardInterrupt:
-        sys.exit(130)
+    except KeyboardInterrupt as exc:
+        sys.exit(128 + (exc.args[0] if exc.args else signal.SIGINT))
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         print(f'ci: {error}', file=sys.stderr)
         sys.exit(2)

@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "audit.batch-cost"
 owner_package = "rss-audit-postgres"
+owns_containers = true
 namespace = "batch"
 role = "measurement"
 no_default_features = true
@@ -11,6 +12,7 @@ test_inputs = ["tests/measurement/batch.rs"]
 [[risk_group]]
 id = "audit.write-pressure"
 owner_package = "rss-audit-postgres"
+owns_containers = true
 namespace = "pressure"
 role = "measurement"
 no_default_features = true

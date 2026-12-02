@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "audit.messaging"
 owner_package = "rss-audit-postgres"
+owns_containers = true
 no_default_features = true
 features = ["messaging"]
 inputs = ["src/messaging.rs"]
@@ -9,6 +10,7 @@ inputs = ["src/messaging.rs"]
 [[risk_group]]
 id = "audit.messaging"
 owner_package = "rss-audit-postgres"
+owns_containers = true
 no_default_features = true
 features = ["ledger","messaging"]
 inputs = ["src/messaging.rs"]

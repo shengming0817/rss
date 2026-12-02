@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "pg.sql.wire"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "wire"
 test_inputs = ["tests/messaging/wire.rs"]
 workspace_inputs = ["crates/transactional-messaging/message-wire-v1-vector.json"]
@@ -10,6 +11,7 @@ inputs = ["src/grants-consumer.sql"]
 [[risk_group]]
 id = "pg.sql.tenant"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "tenant"
 test_inputs = ["tests/messaging/tenant.rs"]
 inputs = ["src/grants-consumer.sql"]
@@ -17,6 +19,7 @@ inputs = ["src/grants-consumer.sql"]
 [[risk_group]]
 id = "pg.sql.latin1"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "latin1"
 test_inputs = ["tests/messaging/latin1.rs"]
 inputs = ["src/grants-consumer.sql"]

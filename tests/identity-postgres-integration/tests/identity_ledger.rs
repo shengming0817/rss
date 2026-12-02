@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "identity.ledger_provision"
 owner_package = "rss-identity-postgres"
+owns_containers = true
 features = ["ledger"]
 test_inputs = ["tests/support/provision.rs"]
 */

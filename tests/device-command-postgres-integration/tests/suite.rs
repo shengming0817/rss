@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "device-command-postgres.consumer"
 owner_package = "rss-device-command-postgres"
+owns_containers = true
 */
 mod examples;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};

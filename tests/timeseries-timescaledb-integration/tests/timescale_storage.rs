@@ -2,24 +2,28 @@
 [[risk_group]]
 id = "timescale.shared-isolation"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "shared"
 inputs = ["src/prepare.rs", "src/prepare/", "src/timescale/probe.rs", "src/timescale/install.rs", "src/timescale/native_catalog.sql"]
 test_inputs = ["tests/shared/"]
 [[risk_group]]
 id = "timescale.native-admission"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "admission"
 inputs = ["src/prepare.rs", "src/prepare/", "src/timescale/probe.rs", "src/timescale/install.rs", "src/timescale/native_catalog.sql"]
 test_inputs = ["tests/admission/"]
 [[risk_group]]
 id = "timescale.native-publication"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "publication"
 inputs = ["src/maintain/native.rs", "src/timescale/native.sql"]
 test_inputs = ["tests/publication/"]
 [[risk_group]]
 id = "timescale.columnstore"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "conversion"
 inputs = ["src/timescale/columnstore.rs"]
 test_inputs = ["tests/conversion/"]

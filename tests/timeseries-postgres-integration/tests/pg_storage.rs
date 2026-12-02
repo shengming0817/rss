@@ -2,48 +2,56 @@
 [[risk_group]]
 id = "pg.admission"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "admission"
 inputs = ["src/write.rs", "src/write/", "src/definition.rs"]
 test_inputs = ["tests/admission/"]
 [[risk_group]]
 id = "pg.settlement"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "settlement"
 inputs = ["src/write.rs", "src/write/"]
 test_inputs = ["tests/settlement/"]
 [[risk_group]]
 id = "pg.capacity"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "capacity"
 inputs = ["src/write.rs", "src/prepare.rs", "src/prepare/"]
 test_inputs = ["tests/capacity/"]
 [[risk_group]]
 id = "pg.isolation"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "isolation"
 inputs = ["src/read.rs", "src/read/query.rs", "src/probe.rs", "src/probe.sql", "src/catalog.sql"]
 test_inputs = ["tests/isolation/"]
 [[risk_group]]
 id = "pg.pages"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "pages"
 inputs = ["src/read.rs", "src/read/query.rs"]
 test_inputs = ["tests/pages/"]
 [[risk_group]]
 id = "pg.rollup"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "rollup"
 inputs = ["src/write.rs", "src/write/", "src/aggregate.rs", "src/aggregate/", "src/maintain/recompute.rs", "src/read.rs", "src/read/query.rs"]
 test_inputs = ["tests/rollup/"]
 [[risk_group]]
 id = "pg.lifecycle"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "lifecycle"
 inputs = ["src/read.rs", "src/read/query.rs", "src/maintain/prune.rs"]
 test_inputs = ["tests/lifecycle/"]
 [[risk_group]]
 id = "pg.scale-expiry"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 role = "scale"
 namespace = "cost::expiry"
 scale_inputs = ["src/maintain/prune.rs", "migrations/functions.sql", "migrations/tables.sql"]
@@ -52,6 +60,7 @@ scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
 [[risk_group]]
 id = "pg.scale-invalidation"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 role = "scale"
 namespace = "cost::invalidation"
 scale_inputs = ["src/write.rs", "src/write/", "src/aggregate.rs", "src/maintain/recompute.rs", "migrations/admission.sql", "migrations/functions.sql", "migrations/tables.sql"]
@@ -60,6 +69,7 @@ scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
 [[risk_group]]
 id = "pg.scale-density"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 role = "scale"
 namespace = "cost::density"
 scale_inputs = ["src/aggregate.rs", "src/aggregate/", "src/read/query.rs", "src/maintain/recompute.rs", "migrations/tables.sql"]
@@ -68,6 +78,7 @@ scale_excludes = ["src/timescale/", "src/maintain/native.rs"]
 [[risk_group]]
 id = "pg.write-measurement"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 role = "measurement"
 namespace = "measurement"
 test_inputs = ["tests/measurement/"]

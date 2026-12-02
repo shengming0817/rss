@@ -14,12 +14,14 @@ test_inputs = ["tests/pool.rs"]
 [[risk_group]]
 id = "webhook.postgres"
 owner_package = "rss-transactional-messaging-webhook"
+owns_containers = true
 namespace = "postgres"
 test_inputs = ["tests/postgres.rs"]
 
 [[risk_group]]
 id = "webhook.examples"
 owner_package = "rss-transactional-messaging-webhook"
+owns_containers = true
 namespace = "examples"
 test_inputs = ["tests/examples.rs", "tests/postgres.rs"]
 */

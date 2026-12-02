@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "kafka.outbox"
 owner_package = "rss-transactional-messaging-kafka"
+owns_containers = true
 brokers = ["kafka"]
 */
 #[path = "../../fixtures/message_fence.rs"]

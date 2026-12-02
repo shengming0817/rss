@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -172,7 +173,12 @@ class ConsumerProof(unittest.TestCase):
                 (root/d).mkdir(parents=True)
             for f in ('ci-impact.py','ci_risk.py'):
                 shutil.copyfile(HACK/f, root/'hack'/f)
-            shutil.copyfile(HACK.parent/'.config/nextest.toml', root/'.config/nextest.toml')
+            # Use the real coverage wrapper and profile. Production per-target overrides
+            # reference packages and binaries outside this miniature Cargo workspace.
+            config = (HACK.parent/'.config/nextest.toml').read_text()
+            sections = re.split(r'(?m)(?=^\[)', config)
+            (root/'.config/nextest.toml').write_text(''.join(
+                section for section in sections if not section.startswith('[[profile.default.overrides]]')))
             (root/'.gitignore').write_text('/target/\n__pycache__/\n')
             (root/'Cargo.toml').write_text('[workspace]\nmembers=["engine","postgres-integration"]\nresolver="2"\n')
             (root/'engine/Cargo.toml').write_text('[package]\nname="engine"\nversion="0.0.1"\nedition="2024"\n')
@@ -202,6 +208,72 @@ class ConsumerProof(unittest.TestCase):
                 self.assertNotEqual(pipeline.coverage(plan),0)
 
 
+    def test_roles_reach_the_actual_process_in_one_consumer_archive(self):
+        from contextlib import chdir
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root/'hack').mkdir()
+            for name in ('ci-impact.py', 'ci_risk.py'):
+                shutil.copyfile(HACK/name, root/'hack'/name)
+            (root/'.gitignore').write_text('/target/\n__pycache__/\n')
+            (root/'Cargo.toml').write_text('[package]\nname="roles-integration"\nversion="0.1.0"\nedition="2024"\n')
+            (root/'tests').mkdir()
+            (root/'.config').mkdir()
+            (root/'.config/nextest.toml').write_text('[profile.risk]\narchive.include=[]\n')
+            roles = ('regular', 'scale', 'measurement', 'child')
+            header = ''.join(f'[[risk_group]]\nid="group.{role}"\nowner_package="roles-integration"\n'
+                             f'namespace="{role}"\nrole="{role}"\n' for role in roles)
+            (root/'tests/suite.rs').write_text('/* rss-ci\n' + header + '*/\n' + r'''
+mod regular {
+    #[test]
+    fn parent() {
+        assert!(std::env::var_os("CI_MEASUREMENT").is_none());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child::run", "--nocapture"]).env("PARENT_INVOKED", "1").output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout).unwrap().contains("parent-only marker"));
+    }
+}
+mod child {
+    #[test] fn run() { assert!(std::env::var_os("PARENT_INVOKED").is_some()); println!("parent-only marker"); }
+    #[test] fn run_again() { panic!("child sibling must never run"); }
+}
+mod scale {
+    #[test] #[ignore] fn accepted_cost() { assert!(std::env::var_os("CI_MEASUREMENT").is_none()); }
+}
+mod measurement {
+    #[test] #[ignore] fn measure() {
+        std::fs::write(std::env::var("RSS_RECIPE_PROOF").unwrap(),
+                       std::env::var("CI_MEASUREMENT").unwrap()).unwrap();
+    }
+}
+''')
+            for args in (['cargo','generate-lockfile','--offline'], ['/usr/bin/git','init','-q'], ['/usr/bin/git','add','.'],
+                         ['/usr/bin/git','-c','user.name=CI','-c','user.email=ci@example.com','commit','-qm','roles']):
+                subprocess.run(args, cwd=root, check=True, capture_output=True)
+            artifacts = root/'proof-output'
+            env = dict(CI_BASE='HEAD', CI_HEAD='HEAD', CI_FULL='0', CI_FILTER='binary(=suite)',
+                       RSS_RECIPE_PROOF=str(root/'target/observed-recipe.json'),
+                       CI_MEASUREMENT='{"baseline":"ref","load":4,"configuration":"bounded"}',
+                       CARGO_TARGET_DIR=str(root/'target'))
+            with chdir(root), patch.object(pipeline,'ROOT',root), patch.object(pipeline,'ARTIFACTS',artifacts), patch.dict(os.environ,env):
+                plan = pipeline.selection(env['CI_MEASUREMENT'])
+                self.assertEqual(pipeline.build(plan), 0)
+                manifest = json.loads((artifacts/'build/manifest.json').read_text())
+                self.assertEqual(len(manifest['archives']), 1)
+                self.assertEqual(pipeline.execute(plan, 'providers'), 0)
+                result = json.loads((artifacts/'results/providers/result.json').read_text())
+                self.assertEqual(json.loads(Path(env['RSS_RECIPE_PROOF']).read_text()), json.loads(env['CI_MEASUREMENT']))
+                self.assertEqual({(b['role'], e['name'], e['status']) for b in result['batches'] for e in b['entries']},
+                                 {('regular', 'regular::parent', 'passed'), ('scale', 'scale::accepted_cost', 'passed'),
+                                  ('measurement', 'measurement::measure', 'passed')})
+                for scope, recipe, error in [('child', '', 'no runnable tests'),
+                                             ('regular', env['CI_MEASUREMENT'], 'no runnable measurement'),
+                                             ('measurement', '', 'no runnable tests')]:
+                    with patch.dict(os.environ, dict(CI_FILTER=f'binary(=suite) and test(/^{scope}::/)', CI_MEASUREMENT=recipe)):
+                        with self.assertRaisesRegex(ValueError, error):
+                            pipeline.build(pipeline.selection(recipe))
+
     def test_equivalent_feature_requests_have_one_execution_archive(self):
         group = dict(id='one', consumer='proof-integration', binary='suite', default=True,
                      features=[], selected=True)
@@ -214,7 +286,7 @@ class ConsumerProof(unittest.TestCase):
 
     def test_actual_binary_identity_and_role_conflicts(self):
         group = dict(id='one', consumer='sample', binary='first', namespace='', selected=True, role='regular',
-                     brokers=[], reason='regular-full', triggers=[], owner_package='sample')
+                     brokers=[], owns_containers=False, reason='regular-full', triggers=[], owner_package='sample')
         members = [group, group | {'id':'two'}, group | {'id':'three','binary':'second'}]
         available = {('sample', f'sample::{b}', 'same'):False for b in ('first','second')}
         plan = dict(requested='all()', risk_groups=members)

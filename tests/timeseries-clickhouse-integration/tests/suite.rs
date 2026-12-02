@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "timeseries-clickhouse.consumer"
 owner_package = "rss-timeseries-clickhouse"
+owns_containers = true
 */
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};

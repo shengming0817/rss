@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "ledger.messaging"
 owner_package = "rss-ledger-postgres"
+owns_containers = true
 no_default_features = true
 features = ["messaging"]
 inputs = ["src/messaging.rs"]

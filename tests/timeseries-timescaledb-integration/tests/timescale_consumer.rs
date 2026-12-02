@@ -2,10 +2,12 @@
 [[risk_group]]
 id = "timescale.shared-consumer"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "shared"
 [[risk_group]]
 id = "timescale.native-consumer"
 owner_package = "rss-timeseries-postgres"
+owns_containers = true
 namespace = "native"
 inputs = ["src/maintain/native.rs", "src/timescale/native.sql"]
 */

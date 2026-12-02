@@ -85,9 +85,20 @@ async fn child_and_cleanup_outcomes_are_both_preserved() -> anyhow::Result<()> {
             let output = tokio::time::timeout(
                 LAUNCHER_DEADLINE,
                 tokio::process::Command::new(std::env::var("CARGO_BIN_EXE_rss-test-launcher")?)
-                    .args(["--", "/bin/sh", "-c", &format!("exit {code}")])
+                    .args([
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        &format!(
+                            "test -z \"${{RSS_TEST_LAUNCH_RESULT+x}}\" || exit 99; exit {code}"
+                        ),
+                    ])
                     .env("PATH", directory.path())
                     .env("RSS_TEST_RUN_ID", "dual-outcome-proof")
+                    .env(
+                        "RSS_TEST_LAUNCH_RESULT",
+                        directory.path().join("receipt.json"),
+                    )
                     .kill_on_drop(true)
                     .output(),
             )

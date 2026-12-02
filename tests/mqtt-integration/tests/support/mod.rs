@@ -186,3 +186,28 @@ pub type SessionStoreFuture<'a, T> = std::pin::Pin<
 pub mod wire;
 
 pub mod proxy;
+
+pub(super) fn message(
+    id: &str,
+) -> anyhow::Result<rss_transactional_messaging::message::MessageEnvelope<Vec<u8>>> {
+    use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+    use rss_transactional_messaging::message::*;
+    Ok(MessageEnvelope::new(
+        MessageId::parse(id)?,
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                rss_request_context::TenantId::parse("f47ac10b-58cc-4372-a567-0e02b2c3d479")?,
+                Timepoint::try_from(1_i64)?,
+                MessagingDomain::parse("mqtt-integration")?,
+                MessageRoute::parse("created")?,
+                ContractIdentity::new(
+                    ContractId::parse("mqtt.created")?,
+                    ContractVersion::from_major(1)?,
+                    SchemaDigest::parse(&format!("sha256:{}", "a".repeat(64)))?,
+                ),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        b"durable-payload".to_vec(),
+    ))
+}

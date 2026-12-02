@@ -2,6 +2,7 @@
 [[risk_group]]
 id = "pg.consumers"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 */
 use anyhow::Context;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};

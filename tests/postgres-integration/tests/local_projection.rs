@@ -2,12 +2,14 @@
 [[risk_group]]
 id = "pg.projection.consumer"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "consumer"
 inputs = ["src/grants-consumer.sql"]
 
 [[risk_group]]
 id = "pg.outbox.partition-head"
 owner_package = "rss-transactional-messaging-postgres"
+owns_containers = true
 namespace = "partition_head"
 role = "scale"
 inputs = ["src/grants-consumer.sql"]
