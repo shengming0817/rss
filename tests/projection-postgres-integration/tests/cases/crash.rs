@@ -33,14 +33,28 @@ async fn kill_worker(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()
                 }
             }).await.context("child never staged its effect")?
         }.await;
-    if child.try_wait()?.is_none() {
+    let before_kill = child.try_wait()?;
+    if before_kill.is_none() {
         child.start_kill()?;
     }
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
         .context("child was not reaped")??;
     let pid = observed?;
-    ensure!(!status.success(), "child exited normally");
+    ensure!(
+        before_kill.is_none(),
+        "child exited before the parent killed it: {status}"
+    );
+    #[cfg(unix)]
+    ensure!(
+        std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL),
+        "expected SIGKILL, got {status}"
+    );
+    #[cfg(windows)]
+    ensure!(
+        status.code() == Some(1),
+        "unexpected TerminateProcess status {status}"
+    );
     barrier::wait_retired(&db.admin, pid).await?;
     let worker = f.worker(Write).await?;
     let c = f.control();

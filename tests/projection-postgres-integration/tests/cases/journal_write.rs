@@ -7,6 +7,18 @@ async fn caller_owns_visibility_order_and_skipped_positions() -> anyhow::Result<
     prove(async |db, f| {
         let source = f.scope.source();
         let c = f.control();
+        let other = SourceScope::new(
+            rss_request_context::TenantId::parse(pg::OTHER)?,
+            source.source(),
+        )?;
+        let mut denied = pg::begin(&db.writer, pg::TENANT).await?;
+        let err = append_in_transaction(&mut denied, &other, "foreign", b"x", &c)
+            .await
+            .err()
+            .context("foreign write succeeded")?;
+        assert_eq!(err.kind(), ErrorKind::ScopeMismatch);
+        denied.rollback().await?;
+        assert_eq!(f.store.high_water(&other, &c).await?, None);
         let mut aborted = pg::begin(&db.writer, pg::TENANT).await?;
         assert_eq!(
             append_in_transaction(&mut aborted, source, "aborted", b"x", &c).await?,

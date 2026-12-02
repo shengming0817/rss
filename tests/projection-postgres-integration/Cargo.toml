@@ -21,3 +21,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sy
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

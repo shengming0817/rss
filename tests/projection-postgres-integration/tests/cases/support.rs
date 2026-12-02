@@ -51,6 +51,13 @@ pub struct Fixture {
 pub async fn prove(
     run: impl AsyncFnOnce(&pg::Database, &Fixture) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    prove_start(GenerationStart::beginning(), ReplayBound::Live, run).await
+}
+pub async fn prove_start(
+    start: GenerationStart,
+    bound: ReplayBound,
+    run: impl AsyncFnOnce(&pg::Database, &Fixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     pg::prove_with(
         &[("rss_projection", rss_projection_postgres::MIGRATION_SQL)],
         async |db| {
@@ -58,13 +65,7 @@ pub async fn prove(
             let store = PgStore::new(db.writer.clone(), &ctx.control()).await?;
             let scope = scope()?;
             store
-                .initialize(
-                    &scope,
-                    &DEFINITION,
-                    GenerationStart::beginning(),
-                    ReplayBound::Live,
-                    &ctx.control(),
-                )
+                .initialize(&scope, &DEFINITION, start, bound, &ctx.control())
                 .await?;
             Ok(Fixture { ctx, store, scope })
         },
@@ -143,10 +144,13 @@ pub async fn durable(
     receipts: &[&str],
     effects: &[&str],
 ) -> anyhow::Result<()> {
-    let actual: (Option<i64>,Vec<String>,Vec<String>) = sqlx::query_as(
+    let sql =
         "SELECT position, ARRAY(SELECT event_id FROM rss_projection.receipts ORDER BY event_id),
-            ARRAY(SELECT id FROM public.business_changes ORDER BY id) FROM rss_projection.checkpoints")
-        .fetch_one(pool).await?;
+        ARRAY(SELECT id FROM public.business_changes ORDER BY id) FROM rss_projection.checkpoints
+        WHERE (tenant_id,source_id,projection_id,generation)=($1::uuid,'journal','model','gen')
+          AND (SELECT count(*) FROM rss_projection.checkpoints)=1";
+    let actual: (Option<i64>, Vec<String>, Vec<String>) =
+        sqlx::query_as(sql).bind(pg::TENANT).fetch_one(pool).await?;
     ensure!(
         actual.0 == position && actual.1 == receipts && actual.2 == effects,
         "durable state {actual:?}, expected {position:?}, {receipts:?}, {effects:?}"

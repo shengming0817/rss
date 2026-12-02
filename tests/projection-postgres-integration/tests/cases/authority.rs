@@ -63,3 +63,24 @@ async fn definition_epoch_and_expected_position_each_fence_writes() -> anyhow::R
     })
     .await
 }
+
+#[tokio::test]
+async fn runtime_admission_rejects_direct_component_writes() -> anyhow::Result<()> {
+    prove(async |db, f| {
+        sqlx::query("GRANT UPDATE(position) ON rss_projection.checkpoints TO proof_writer")
+            .execute(&db.admin)
+            .await?;
+        let c = f.control();
+        let error = PgStore::new(db.writer.clone(), &c)
+            .await
+            .err()
+            .context("runtime with direct checkpoint mutation was admitted")?;
+        assert_eq!(error.kind(), ErrorKind::StorageContract);
+        sqlx::query("REVOKE UPDATE(position) ON rss_projection.checkpoints FROM proof_writer")
+            .execute(&db.admin)
+            .await?;
+        PgStore::new(db.writer.clone(), &c).await?;
+        Ok(())
+    })
+    .await
+}

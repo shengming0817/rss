@@ -3567,6 +3567,7 @@ name = "projection-postgres-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "rss-examples",
  "rss-projection",
  "rss-projection-postgres",

@@ -163,3 +163,107 @@ async fn repeatable_read_host(
     let store = PgStore::new(pool.clone(), &f.control()).await?;
     Ok((pool, store))
 }
+
+struct HoldingWrite {
+    pid: std::sync::atomic::AtomicI32,
+    staged: Notify,
+    release: Notify,
+}
+struct WaitForRelease(Arc<HoldingWrite>);
+impl PgEffect for WaitForRelease {
+    type Item = Event;
+    async fn apply(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        scope: &ProjectionScope,
+        event: &Event,
+    ) -> Result<PgEffectOutcome, PgOperationError> {
+        if event.id() != "head" {
+            return Err(rejected(event));
+        }
+        Write.apply(tx, scope, event).await?;
+        let pid = tx
+            .with_connection(|conn| {
+                Box::pin(async {
+                    sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(conn)
+                        .await
+                })
+            })
+            .await?;
+        self.0.pid.store(pid, std::sync::atomic::Ordering::Release);
+        self.0.staged.notify_one();
+        self.0.release.notified().await;
+        Ok(PgEffectOutcome::Applied)
+    }
+}
+#[tokio::test]
+async fn takeover_waits_for_batch_and_survivor_obeys_replay_end() -> anyhow::Result<()> {
+    let bound = ReplayBound::Through(Some(Position::new(1)?));
+    prove_start(GenerationStart::beginning(), bound, batch_takeover).await
+}
+async fn batch_takeover(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
+    let c = f.control();
+    let gate = Arc::new(HoldingWrite {
+        pid: 0.into(),
+        staged: Notify::new(),
+        release: Notify::new(),
+    });
+    let old = f.worker(WaitForRelease(gate.clone())).await?;
+    let take = async {
+        gate.staged.notified().await;
+        let observe = async {
+            crate::barrier::waiting(
+                &db.admin,
+                gate.pid.load(std::sync::atomic::Ordering::Acquire),
+                None,
+            )
+            .await?;
+            durable(&db.admin, None, &[], &[]).await?;
+            gate.release.notify_one();
+            anyhow::Ok(())
+        };
+        let (claim, ()) = tokio::try_join!(
+            async { anyhow::Ok(f.store.takeover(&f.scope, &DEFINITION, &c).await?) },
+            observe
+        )?;
+        anyhow::Ok(claim)
+    };
+    let (old_results, claim) = tokio::try_join!(
+        async {
+            anyhow::Ok(
+                old.execute_batch(None, vec![f.event(0, "head")?], &c)
+                    .await?,
+            )
+        },
+        take
+    )?;
+    assert_eq!(old_results, [ApplyOutcome::Applied]);
+    let expected = Some(Position::new(0)?);
+    let last = f.event(1, "last")?;
+    let stale = old
+        .execute_batch(expected, vec![last.clone()], &c)
+        .await
+        .err()
+        .context("old epoch accepted a page")?;
+    assert_eq!(stale.kind(), ErrorKind::Fenced);
+    let current = f.store.projection(claim, Write)?;
+    let bad = current
+        .execute_batch(None, vec![last.clone()], &c)
+        .await
+        .err()
+        .context("stale expected position accepted")?;
+    assert_eq!(bad.kind(), ErrorKind::Fenced);
+    let beyond = current
+        .execute_batch(expected, vec![last.clone(), f.event(2, "beyond")?], &c)
+        .await
+        .err()
+        .context("accepted page beyond replay end")?;
+    assert_eq!(beyond.kind(), ErrorKind::OutOfOrder);
+    durable(&db.admin, Some(0), &["head"], &["head"]).await?;
+    assert_eq!(
+        current.execute_batch(expected, vec![last], &c).await?,
+        [ApplyOutcome::Applied]
+    );
+    durable(&db.admin, Some(1), &["head", "last"], &["head", "last"]).await
+}

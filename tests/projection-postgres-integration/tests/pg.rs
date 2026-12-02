@@ -64,7 +64,7 @@ owner_package = "rss-projection-postgres"
 role = "measurement"
 namespace = "cost::comparison"
 owns_containers = true
-test_inputs = ["tests/cases/cost.rs"]
+test_inputs = ["tests/cases/cost.rs", "compare_settlement.py"]
 inputs = ["src/execution/batch.rs"]
 */
 #[path = "cases/ack_loss.rs"]
