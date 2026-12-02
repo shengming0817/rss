@@ -12,6 +12,9 @@ WITH reachable AS (
  UNION ALL SELECT a.grantee,a.is_grantable FROM funcs p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
 )
 SELECT current_setting('server_version_num')::integer BETWEEN 170006 AND 179999
+ AND NOT EXISTS (SELECT FROM pg_inherits i JOIN pg_class parent ON parent.oid=i.inhparent JOIN pg_class child ON child.oid=i.inhrelid
+                 WHERE parent.relnamespace='rss_timeseries'::regnamespace AND parent.relkind IN ('r','p')
+                   AND NOT (parent.relname='samples' AND child.relispartition AND child.relnamespace=parent.relnamespace))
  AND session_user=current_user
  AND has_schema_privilege(current_user,'rss_timeseries','USAGE')
  AND (SELECT count(*)=11 FROM relations WHERE NOT relispartition)

@@ -119,7 +119,7 @@ The injected monotonic Clock shares the caller Deadline domain. One absolute bud
 covers acquire, lock, statements, decoding and settlement, with server statement/lock
 watchdogs. PostgreSQL provides persisted UTC receipt timestamps. `close(deadline)`
 closes the adopted pool (including its clones) and waits for borrowers within budget;
-the host owns worker/task shutdown. The `integration` feature can simulate loss of a successful commit acknowledgement.
+the host owns worker/task shutdown.
 
 ## Query and cursor contract
 
@@ -149,11 +149,27 @@ provider still owns the truth of durable admission.
 
 ## Proof and examples
 
+Run the mixed-write measurement on each revision using the same harness, host and workload.
+The first concurrent wave enters the writer while all runtime connections are held. The
+JSON result reports committed samples per second, elapsed time, small-write p99, sampled
+process RSS and effective limits. For example, substitute the accepted baseline SHA and host:
+
+```sh
+export CI_MEASUREMENT='{"baseline":"<sha>","load":{"pairs":64,"large_samples":256,"concurrency":8},"configuration":{"host":"<host>","connections":2,"prepare_batches":4,"hold_ms":100}}'
+python3 tests/timeseries-postgres-integration/compare_writes.py --candidate HEAD --harness HEAD \
+  --output .local-ci-runs/write-comparison.json
+```
+
+The comparison extracts both committed workspaces, overlays the pinned test harness on each,
+checks external dependency pins, and records both library revisions, the harness revision and results.
+Optional `configuration.prepare_bytes` overrides the adapter's minimum preparation budget.
+A run accepts at most 262,144 samples. Ordinary test runs skip this measurement.
+
 The public consumers exercise plain PostgreSQL and the shared and native TimescaleDB profiles.
 `crates/examples` provides `timeseries-install` and `timeseries-pg`; fixture input arrives
 on stdin and includes the host's cursor secret. `hack/timeseries-package-proof.py`
-runs isolated core/PG consumers with explicit `--source` or exact `--artifacts DIR
---revision SHA`, optionally `--scenario core|pg`. Artifact proof is not actual publication.
+runs isolated consumers with explicit `--source` or exact `--artifacts DIR
+--revision SHA`, with repeatable `--scenario` choices including `pg`, `timescale-shared` and `timescale-native`. Artifact proof is not actual publication.
 
 ref: launchbadge/sqlx sqlx-core/src/transaction.rs@v0.9.0
 ref: PostgreSQL 17 declarative partitioning and row security

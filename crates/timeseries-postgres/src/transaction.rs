@@ -121,7 +121,6 @@ impl<C: Clock> PgStore<C> {
             .remaining(self.clock.now())
             .ok_or(Error::Deadline)?;
         let mutation = mode == Mode::Write;
-        let fault = if mutation { self.take_fault() } else { 0 };
         #[allow(clippy::disallowed_methods)]
         // reason: capture the executor watchdog once alongside the injected clock.
         let end = tokio::time::Instant::now()
@@ -156,7 +155,6 @@ impl<C: Clock> PgStore<C> {
 
                     if tx.commit().await.is_err() { return Ok(Outcome::Unknown); }
                     lease.settled=true;
-                    if fault==2 { return Ok(Outcome::Unknown); }
                     Ok(Outcome::Accepted(value))
                 }
                 result=> {
@@ -172,11 +170,4 @@ impl<C: Clock> PgStore<C> {
             Err(_) => Err(Error::Deadline),
         }
     }
-}
-/// One-shot deterministic faults around real database settlement, only for integration fixtures.
-#[cfg(feature = "integration")]
-#[derive(Clone, Copy, Debug)]
-#[repr(u8)]
-pub enum Fault {
-    CommitAckLost = 2,
 }
