@@ -150,8 +150,20 @@ async fn authorized_member(db: &Db) -> Result<()> {
     let goal = OutboxMessage::new(current, &PendingMessage::new(message(id, TENANT, None)?));
     check_member_receipt(db, &p, &goal).await
 }
-async fn authorize_member(db: &Db, bound: ExecutionBinding, id: &str) -> Result<()> {
+async fn owner_at_epoch(
+    db: &Db,
+    bound: ExecutionBinding,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
     let mut tx = db.owner.begin().await?;
+    sqlx::query("SELECT set_config('rss.execution_epoch',$1,true)")
+        .bind(bound.epoch().get().to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+async fn authorize_member(db: &Db, bound: ExecutionBinding, id: &str) -> Result<()> {
+    let mut tx = owner_at_epoch(db, bound).await?;
     sqlx::query("INSERT INTO rss_transactional_messaging.dr_plans(tenant_id,operation_id,request_digest,lineage,epoch,kind,evidence)
         VALUES($1::uuid,'00000000-0000-0000-0000-000000002891',$2,$3,$4,'broker','{}')")
         .bind(TENANT).bind([7u8;32].as_slice()).bind(bound.storage().lineage().as_slice()).bind(bound.epoch().get()).execute(&mut *tx).await?;
@@ -173,7 +185,9 @@ async fn check_member_receipt(
     let (outcome, original, _) = attempt.into_parts();
     assert_eq!(outcome.status(), Status::CommitUnknown);
     assert!(p.resolve(&original, deadline()?).await?.is_none());
-    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=retry_after WHERE message_id=$1 AND status='publishing'").bind(&id).execute(&db.owner).await?;
+    let mut tx = owner_at_epoch(db, goal.binding).await?;
+    sqlx::query("UPDATE rss_transactional_messaging.dr_members SET lease_until=retry_after WHERE message_id=$1 AND status='publishing'").bind(&id).execute(&mut *tx).await?;
+    tx.commit().await?;
     let (fresh, attempt) = one(p, goal.binding).await?;
     assert_eq!(fresh, id);
     assert_eq!(attempt.into_parts().0.status(), Status::Committed);
