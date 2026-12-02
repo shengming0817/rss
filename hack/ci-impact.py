@@ -52,8 +52,9 @@ ROOT_DOCS = {
 
 
 class SelectionError(Exception):
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, path: str | None = None) -> None:
         self.reason = reason
+        self.path = path
 
 
 def query(command: list[str], *, phase: str, cwd=None, env=None) -> subprocess.CompletedProcess[bytes]:
@@ -493,7 +494,6 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
     explicit = {key: [(path, 'workspace-input') for _, path in changes
                       if ci_risk.hits(path, group['workspace_inputs'])]
                 for key, group in groups.items()}
-    named = {path for matches in explicit.values() for path, _ in matches}
     inputs = {}
     fixtures = {path for _, path in changes if path.startswith('tests/fixtures/')}
     check_fixture_aliases(root, revision, fixtures)
@@ -506,9 +506,9 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
         else:
             package = owner(path, roots)
             if package is None:
-                if path in named:
-                    continue
-                raise SelectionError('unowned-deletion' if status == 'D' else 'unknown-path')
+                # A positive declaration identifies one reader. Without a Cargo owner,
+                # the set of other readers is unknown, so keep the workspace fallback.
+                raise SelectionError('unowned-deletion' if status == 'D' else 'unknown-path', path)
             inputs.setdefault(package, []).append((path, '', status))
     for package in seeds:
         inputs.setdefault(package, []).extend((path, '', status) for status, path in changes
@@ -614,6 +614,8 @@ def select(root, base, head):
                 return selection(False, packages, ['package-change'], decisions(groups, evidence))
         except SelectionError as error:
             paths = [p for _, p in changes if is_global(p)] if error.reason == 'global-input' else []
+            if error.path:
+                paths.append(error.path)
             evidence = {key: [dict(changed_input=path, side='range', affected_consumer=g['consumer'],
                                    reason=error.reason, compiled_input='') for path in paths]
                         for key, g in groups.items()}

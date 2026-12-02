@@ -47,7 +47,7 @@
 - T2 风险组在 Cargo test target 入口文件头声明。以 `/* rss-ci` 独占一行开始、`*/` 结束，中间使用 TOML 的 `[[risk_group]]`。组身份由生产 `owner_package`、风险 `id` 和实际 consumer/profile 共同确定。默认选整个 binary、常规角色和 consumer 的默认 features。可用 `namespace` 限定 Rust 模块，用 `features` / `no_default_features` 指定独立构建。完整函数名由归档的 nextest 发现。
 - `inputs` 是相对于生产 owner 的已知私有路径，`test_inputs` 是相对于 consumer 的测试模块路径。目录以斜杠结尾。公共接口、schema、事务或未映射输入按两侧实际 Cargo 消费关系扩大。共享 fixture 按 Git 两侧读者和 rustc dep-info 选择，缺证据时扩大到相关目标。显式共享 broker 由 `brokers` 声明。
 - `role` 可取 regular、scale、measurement、child。常规 full 运行 regular；规模专项由 `scale_inputs`（owner 相对路径）、`workspace_inputs`（跨包路径）、测试变更、相关未知影响或显式选择触发。owner 内已证实独立的路径可在专项声明的 `scale_excludes` 中列出。用 `make ci CI_PART=tests CI_FILTER='binary(=local_projection) and test(/^partition_head::/)'` 复跑 Outbox 专项。measurement 必须显式筛选，并通过 `CI_MEASUREMENT` 提供含 baseline、load 和 configuration 的 JSON；child 由父测试启动。
-- plan 记录选中或跳过的原因，build manifest 记录 SHA、独立归档、Cargo 参数、实际 features、平台和执行入口。选中组零匹配、角色冲突或制品身份错误均阻断执行。部署及产品 T3 仍归产品。
+- plan 记录选中或跳过的原因，build manifest 记录 SHA、独立归档、Cargo 参数、实际 features、平台和执行入口。选中组零匹配、角色冲突或制品身份错误均阻断执行。每批覆盖率仅接纳 nextest 实际运行测试时产生的 raw profile；列举和 fixture launcher 的计数单独处置。部署及产品 T3 仍归产品。
 - 成员 manifest 归所属包。新增 workspace 成员及专用锁记录时选择新增包；共享依赖声明或锁定解析改变时纳入实际受影响的已有包。
   独立消费验证由对应能力持有。共享 fixture 按变更前后引用它的测试包选择。
 - 仅修改选包器、其回归测试和已识别文档时，运行 CI 脚本测试，Cargo 选包为空；混合提交按其余变更选择包。

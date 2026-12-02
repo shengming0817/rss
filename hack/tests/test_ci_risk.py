@@ -95,7 +95,7 @@ class ConsumerProof(unittest.TestCase):
             def command(*args):
                 return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True).stdout.strip()
             def commit():
-                command('/usr/bin/git','add','Cargo.toml','Cargo.lock','engine','shared','proof-integration','other-integration','hack','.config','.gitignore')
+                command('/usr/bin/git','add','Cargo.toml','Cargo.lock','engine','shared','proof-integration','other-integration','support','hack','.config','.gitignore')
                 command('/usr/bin/git','-c','user.name=CI','-c','user.email=ci@example.com','commit','-qm','fixture')
                 return command('/usr/bin/git','rev-parse','HEAD')
             def group(id, options=''):
@@ -116,15 +116,18 @@ class ConsumerProof(unittest.TestCase):
             # The workspace's existing T1 compiler partition also works on this miniature fixture.
             (root/'engine/tests').mkdir()
             (root/'engine/tests/consumer.rs').write_text('#[test] fn public_api() {let _=engine::value();}\n')
+            (root/'support').mkdir()
+            unowned = root/'support/shared.rs'
+            unowned.write_text('pub const VALUE:u32=0;\n')
             targets=root/'proof-integration/tests'
             source=targets/'dr.rs'
             source.write_text(group('dr','inputs=["src/private.rs"]\n')+
                               'pub const VALUE:u32=0; #[test] fn own() {let _=VALUE;}\n')
             (targets/'secondary.rs').write_text(group('secondary')+
                 '#[path="dr.rs"] mod reused; #[test] fn reader(){assert_eq!(reused::VALUE,0);}\n')
-            (targets/'extra.rs').write_text(group('external','role="scale"\nworkspace_inputs=["shared/src/lib.rs"]\n')+
+            (targets/'extra.rs').write_text(group('external','role="scale"\nworkspace_inputs=["shared/src/lib.rs","support/shared.rs"]\n')+
                 '#[path="../../shared/src/lib.rs"] mod shared; #[test] fn reader(){assert_eq!(shared::VALUE,0);}\n')
-            (root/'other-integration/tests/suite.rs').write_text(group('other')+'#[test] fn own() {let _=engine::value();}\n')
+            (root/'other-integration/tests/suite.rs').write_text(group('other')+'#[path="../../support/shared.rs"] mod raw; #[test] fn own() {let _=engine::value(); assert_eq!(raw::VALUE,0);}\n')
             command('cargo','generate-lockfile','--offline')
             command('/usr/bin/git','init','-q')
             base=commit()
@@ -147,6 +150,57 @@ class ConsumerProof(unittest.TestCase):
                     tests=[t for b in compiled['groups']['providers'] for t in b['tests']]
                     self.assertIn('proof-integration::'+expected, {t['binary'] for t in tests})
                     self.assertNotEqual(pipeline.execute(plan,'providers'),0)
+
+                unowned.write_text('pub const VALUE:u32=1;\n')
+                with patch.dict(os.environ,dict(CI_HEAD=commit(),CI_BASE=base)):
+                    plan=pipeline.selection()
+                self.assertTrue(plan['full'])
+                for g in plan['risk_groups']:
+                    self.assertTrue(g['selected'])
+                    self.assertIn('support/shared.rs', {e['changed_input'] for e in g['triggers']})
+                rejected = subprocess.run(['cargo','test','--locked','-p','other-integration','--test','suite'],
+                                          cwd=root,capture_output=True,text=True)
+                self.assertEqual(rejected.returncode,101)
+                self.assertIn('own ... FAILED',rejected.stdout)
+
+    def test_discovery_profiles_cannot_satisfy_an_execution_batch(self):
+        """A successful _exit bypasses LLVM's atexit flush; listing still exits normally."""
+        from contextlib import chdir
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for d in ('hack', '.config', 'engine/src', 'engine/tests', 'postgres-integration/tests'):
+                (root/d).mkdir(parents=True)
+            for f in ('ci-impact.py','ci_risk.py'):
+                shutil.copyfile(HACK/f, root/'hack'/f)
+            shutil.copyfile(HACK.parent/'.config/nextest.toml', root/'.config/nextest.toml')
+            (root/'.gitignore').write_text('/target/\n__pycache__/\n')
+            (root/'Cargo.toml').write_text('[workspace]\nmembers=["engine","postgres-integration"]\nresolver="2"\n')
+            (root/'engine/Cargo.toml').write_text('[package]\nname="engine"\nversion="0.0.1"\nedition="2024"\n')
+            (root/'engine/src/lib.rs').write_text('pub fn value()->u32 {7}\n')
+            (root/'engine/tests/consumer.rs').write_text('#[test] fn check() {assert_eq!(engine::value(),7)}\n')
+            (root/'postgres-integration/Cargo.toml').write_text('[package]\nname="postgres-integration"\nversion="0.0.1"\nedition="2024"\n[dev-dependencies]\nengine={path="../engine"}\n')
+            cases = root/'postgres-integration/tests'
+            (cases/'consumers.rs').write_text('/* rss-ci\n[[risk_group]]\nid="child"\nowner_package="engine"\nrole="child"\n*/\n#[test] #[ignore] fn child() {}\n')
+            (cases/'local_projection.rs').write_text('/* rss-ci\n[[risk_group]]\nid="execution"\nowner_package="engine"\n*/\n'
+                'unsafe extern "C" {fn _exit(n:i32)->!;}\n#[test] fn actual() {\n'
+                'assert_eq!(engine::value(),7); if std::env::var_os("RSS_PROBE_NO_FLUSH").is_some(){unsafe{_exit(0)}} }\n')
+            for cmd in (['cargo','generate-lockfile','--offline'], ['/usr/bin/git','init','-q'], ['/usr/bin/git','add','.'],
+                        ['/usr/bin/git','-c','user.name=CI','-c','user.email=ci@example.com','commit','-qm','coverage fixture']):
+                subprocess.run(cmd,cwd=root,check=True,capture_output=True)
+            artifacts=root/'ci-output'
+            env=dict(CI_FULL='1', CI_BASE='HEAD', CI_HEAD='HEAD', CI_FILTER='all()', CARGO_TARGET_DIR=str(root/'target'))
+            with chdir(root), patch.object(pipeline,'ROOT',root), patch.object(pipeline,'ARTIFACTS',artifacts), patch.dict(os.environ,env):
+                plan=pipeline.selection()
+                self.assertEqual(pipeline.build(plan),0)
+                for lane in pipeline.GROUPS:
+                    self.assertEqual(pipeline.execute(plan,lane),0)
+                self.assertEqual(pipeline.coverage(plan),0)
+                with patch.dict(os.environ, {'RSS_PROBE_NO_FLUSH':'1'}):
+                    self.assertEqual(pipeline.execute(plan,'providers'),0)
+                result=json.loads((artifacts/'results/providers/result.json').read_text())
+                self.assertEqual(result['batches'][0]['profiles'],{})
+                self.assertNotEqual(pipeline.coverage(plan),0)
+
 
     def test_equivalent_feature_requests_have_one_execution_archive(self):
         group = dict(id='one', consumer='proof-integration', binary='suite', default=True,

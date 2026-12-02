@@ -334,11 +334,11 @@ def generated_output(path):
     if not path.is_relative_to(ARTIFACTS):
         return False
     name = path.relative_to(ARTIFACTS).as_posix()
-    if name in ('plan.json', 'measurement.json', 'build/manifest.json', 'build/rss-test-launcher'):
+    if name in ('plan.json', 'measurement.json', 'semver/result.json', 'build/manifest.json', 'build/rss-test-launcher'):
         return True
     return bool(re.fullmatch(r'build/(?:workspace|(?:amqp|kafka|providers)-risk-\d+)\.tar\.zst|'
                              r'build/(?:objects/[^/]+|profiles/[^/]+\.profraw)|'
-                             r'results/[^/]+/(?:result\.json|fixture[^/]*\.json|fixture-metrics/[^/]+\.jsonl|'
+                             r'results/[^/]+/(?:result\.json|fixture[^/]*\.json|fixture-metrics\.incomplete|fixture-metrics/[^/]+\.jsonl|'
                              r'profiles/\d+/[^/]+\.profraw)|coverage/.+', name))
 
 
@@ -520,12 +520,16 @@ def run_group(group, bundle, manifest, manifest_digest):
             phase = 'test-run'
             batch_profiles = profiles / str(i)
             batch_profiles.mkdir()
-            env['LLVM_PROFILE_FILE'] = str(batch_profiles / '%p-%m.profraw')
+            # The launcher and nextest's internal discovery run outside the test wrapper.
+            env['LLVM_PROFILE_FILE'] = str(bundle / 'auxiliary-%p-%m.profraw')
+            env['RSS_TEST_PROFILE_FILE'] = str(batch_profiles / '%p-%m.profraw')
             outcome = dict(archive=batch['archive'], exit=None, fixture=None, profiles={})
             outcomes.append(outcome)
             command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file',
                        str(bundle / (batch['archive'] + '.tar.zst')), '--workspace-remap', str(ROOT),
                        '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
+            if manifest['plan']['coverage']:
+                command += ['-P', 'rss-coverage']
             if batch['ignored']:
                 command += ['--run-ignored', 'only']
             if group != 'unit':
