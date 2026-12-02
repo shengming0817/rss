@@ -60,6 +60,17 @@ schema 变更必须停流并重新准入，空发现不重新扫描 catalog。�
 
 `python3 hack/reconcile-package-proof.py --source` 验证独立源码 consumer 的解析与运行，包括 core-only、默认 PostgreSQL 和消息组合。candidate workflow 验证同提交上传 artifact 的 hash 与版本。
 
+独立消费脚本的 messaging 场景编译公开组合接口，并在启用该 feature 的候选上运行默认 PG 示例。组件 T2 的 `reconcile_messaging` 入口用消息 runtime、真实 Outbox 和原事务验证提交与回滚。
+
+同环境复跑扫描测量时，对两个 revision 使用同一份测试载体、相同参数和独立构建目录。以下示例在固定目标数下测量热点前缀之后的首次有效领取。设置 `BASELINE` 为用于对照的完整提交 SHA。
+
+```sh
+CI_MEASUREMENT="{\"baseline\":\"$BASELINE\",\"load\":{\"layout\":\"hot-miss\",\"prefix\":128,\"independent\":1,\"calls_per_worker\":32},\"configuration\":{\"pg_version_num\":170006,\"pool_connections\":4,\"workers\":2,\"claim_limit\":1,\"scan_budget\":16}}" \
+  NEXTEST_SUCCESS_OUTPUT=immediate make ci CI_PART=tests CI_FILTER='binary(=reconcile_measurement)'
+```
+
+`future` 将前缀放到未来，可设置零个或一个到期目标。`hot-hit` 和 `hot-miss` 让前缀等待同一已占资源，分别把独立目标的到期时间排在热点之前和之后。调整独立目标数可跨越到期样本阈值。输出含领取调用、空页、有效领取、首次领取时间和独立集群在测量期间插入的 WAL 字节；业务写入、预置数据及安装均在计时开始前完成。
+
 ref: launchbadge/sqlx `sqlx-core/src/transaction.rs@v0.9.0`；PostgreSQL 16 explicit-locking；固定历史 `5b63e10` 的 0041/0044/0084 仅提取通用 claim/wake 不变量。
 
 

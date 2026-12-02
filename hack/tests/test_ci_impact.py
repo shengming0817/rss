@@ -790,7 +790,7 @@ pub use cases::shared::Original;
             "crates/projection-postgres/src/lib.rs": {"observation-postgres", "projection-postgres"},
             "crates/transactional-messaging-postgres/migrations/install.sql": {
                 "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres",
-                "identity-postgres", "audit-postgres", "ledger-postgres"},
+                "identity-postgres", "audit-postgres", "ledger-postgres", "reconcile-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/outbox_wire.rs": {"mqtt"},
@@ -828,6 +828,31 @@ pub use cases::shared::Original;
                             for key, rows in events.items()))
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
+
+    def test_reconcile_profiles_and_private_test_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {k: g for k, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["consumer"] == "reconcile-postgres-integration"}
+        message_sql = "crates/transactional-messaging-postgres/migrations/install.sql"
+        install = "crates/reconcile-postgres/migrations/install.sql"
+        example = "crates/examples/src/reconcile.rs"
+        scan = "tests/reconcile-postgres-integration/tests/base/scan.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (message_sql, install, example, scan)],
+                            facts, groups, set(), events, old=False)
+
+        def selected(path, binary=None):
+            return {(groups[k]["id"], tuple(groups[k]["features"])) for k, rows in events.items()
+                    if (binary is None or groups[k]["binary"] == binary)
+                    and any(e["changed_input"] == path for e in rows)}
+
+        self.assertEqual(selected(message_sql), {("reconcile-postgres.messaging", ("messaging",))})
+        self.assertEqual(selected(example), {("reconcile-postgres.consumer", ())})
+        self.assertEqual(selected(scan, "reconcile_pg"), {("reconcile-postgres.scan", ())})
+        self.assertEqual(selected(install), {(g["id"], tuple(g["features"])) for g in groups.values()})
 
     def test_timeseries_provider_inputs_cover_their_actual_risks(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
