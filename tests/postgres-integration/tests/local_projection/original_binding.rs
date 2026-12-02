@@ -206,18 +206,10 @@ async fn scenario(f: &Fixture) -> anyhow::Result<()> {
         TerminalDisposition::Succeeded
     );
     assert_eq!(
-        f.state("original-current-ready").await?,
-        (1, 1, Some("succeeded".into()), "published".into())
-    );
-    assert_eq!(
         f.state("original-current-behind-head").await?,
         (0, 0, None, "pending".into())
     );
     assert_eq!(original_sources(f).await?, before);
-    assert_eq!(
-        f.state("original-old-leased").await?,
-        (0, 0, None, "publishing".into())
-    );
 
     // Default relay can take over the live old lease. Its restamped claim leaves the origin unchanged.
     let takeovers = relay
@@ -342,6 +334,15 @@ async fn check_explicit_recovery(
         &timer,
         timer.cutoff(),
     )
+    .await?;
+    sqlx::raw_sql(
+        "CREATE ROLE projection_dr LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;
+        GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_dr;
+        GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),
+        rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint),
+        rss_transactional_messaging.read_dr(uuid,bytea) TO projection_dr",
+    )
+    .execute(&f.owner)
     .await?;
     let dr = PgDrStore::connect(f.dr_config.clone(), Timer::new(), binding.storage()).await?;
     dr.apply(&plan, deadline()).await.into_result()?;

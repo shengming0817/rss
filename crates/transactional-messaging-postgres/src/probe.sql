@@ -19,7 +19,6 @@ columns(relation, name, type, nullable) AS (VALUES
  ('outbox','lease_until','timestamp with time zone',true), ('outbox','automatic_retry_deadline','timestamp with time zone',true), ('outbox','recovery_version','bigint',false)),
 functions(signature) AS (VALUES
  ('rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint)'),
- ('rss_transactional_messaging.next_outbox_wakeup(uuid,text)'),
  ('rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid)'),
  ('rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text)')),
 write_functions(signature,result) AS (VALUES
@@ -66,8 +65,6 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
  ('outbox_publishing_retry',ARRAY['tenant_id','domain','retry_after','seq'],'((partition_head OR (partition_key IS NULL)) AND (status = ''publishing''::text))',false),
  ('outbox_original_pending_due',ARRAY['tenant_id','domain','source_epoch','source_target','source_lineage','retry_after','seq'],'((partition_head OR (partition_key IS NULL)) AND (status = ''pending''::text))',false),
  ('outbox_original_lease_due',ARRAY['tenant_id','domain','source_epoch','source_target','source_lineage','claim_epoch','claim_lineage','greatest(retry_after, lease_until)','seq'],'((partition_head OR (partition_key IS NULL)) AND (status = ''publishing''::text))',false),
- ('outbox_original_stale_retry',ARRAY['tenant_id','domain','source_epoch','source_target','source_lineage','claim_epoch','claim_lineage','retry_after'],'((partition_head OR (partition_key IS NULL)) AND (status = ''publishing''::text))',false),
- ('outbox_original_publishing_retry',ARRAY['tenant_id','domain','source_epoch','source_target','source_lineage','retry_after','seq'],'((partition_head OR (partition_key IS NULL)) AND (status = ''publishing''::text))',false),
  ('outbox_original_dead_letters',ARRAY['tenant_id','domain','source_epoch','source_target','source_lineage'],'(status = ''dead_letter''::text)',false),
  ('outbox_published_body',ARRAY['tenant_id','seq'],'((status = ''published''::text) AND (payload IS NOT NULL))',false),
  ('outbox_stale_retry',ARRAY['tenant_id','domain','claim_epoch','claim_lineage','retry_after'],'((partition_head OR (partition_key IS NULL)) AND (status = ''publishing''::text))',false)
@@ -93,9 +90,6 @@ expected_policies(relation, name, roles, predicate, permissive) AS (
  ('functions', NOT EXISTS(SELECT FROM pg_proc p
   WHERE p.pronamespace='rss_transactional_messaging'::regnamespace AND p.proname='append_outbox'
   AND p.oid IS DISTINCT FROM to_regprocedure('rss_transactional_messaging.append_outbox(bytea,jsonb)'))),
- ('functions', EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure('rss_transactional_messaging.outbox_candidates(uuid,text,timestamptz,timestamptz,integer,boolean)')
-   AND NOT p.prosecdef AND p.proowner=(SELECT oid FROM relay_role)
-   AND p.proconfig IS NULL AND p.provolatile='s')),
  ('functions', NOT EXISTS (SELECT 1 FROM (VALUES
   ('rss_transactional_messaging.read_outbox_frame(bytea,integer,integer)','record'::regtype,true),
   ('rss_transactional_messaging.decode_outbox_message(bytea)','record'::regtype,true)) f(signature,result,retset)

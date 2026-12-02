@@ -375,7 +375,7 @@ async fn run(
             ("UTF8".into(), "on".into())
         }
     );
-    sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_dr LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
+    sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
     if let Some(binary) = candidate {
         let mut input =
             testkit::example_process::pg_input(&pg, &params.username, &tenant().to_string());
@@ -394,10 +394,6 @@ async fn run(
         sqlx::raw_sql("GRANT SELECT ON public.effect_a TO projection_worker; GRANT SELECT,INSERT ON public.effect_b TO projection_worker").execute(&owner).await?;
     }
     fence_fixture::provision(&owner).await?;
-    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_dr;
-        GRANT EXECUTE ON FUNCTION rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint),
-        rss_transactional_messaging.read_dr(uuid,bytea) TO projection_dr")
-        .execute(&owner).await?;
     let config = |user| -> anyhow::Result<PgConfig> {
         Ok(PgConfig::new(
             &params.host,

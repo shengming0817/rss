@@ -278,10 +278,6 @@ CREATE INDEX outbox_original_pending_due ON rss_transactional_messaging.outbox(t
  WHERE (partition_head OR partition_key IS NULL) AND status='pending';
 CREATE INDEX outbox_original_lease_due ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,claim_epoch,claim_lineage,greatest(retry_after,lease_until),seq)
  WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
-CREATE INDEX outbox_original_stale_retry ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,claim_epoch,claim_lineage,retry_after)
- WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
-CREATE INDEX outbox_original_publishing_retry ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage,retry_after,seq)
- WHERE (partition_head OR partition_key IS NULL) AND status='publishing';
 CREATE INDEX outbox_original_dead_letters ON rss_transactional_messaging.outbox(tenant_id,domain,source_epoch,source_target,source_lineage)
  WHERE status='dead_letter';
 CREATE INDEX outbox_published_body ON rss_transactional_messaging.outbox(tenant_id,seq)
@@ -673,11 +669,9 @@ LANGUAGE sql STABLE AS $f$
    AND (SELECT true FROM current_dr d WHERE d.outbox_seq=src.seq
     OR (d.partition_key=src.partition_key AND d.partition_seq<src.partition_seq) LIMIT 1) IS NULL
  ), leases AS NOT MATERIALIZED (
+  -- A source still in its original binding can only have an ordinary lease from that binding.
   SELECT src.claim_epoch,src.claim_lineage FROM rss_transactional_messaging.outbox src
-  WHERE src.tenant_id=p_tenant AND src.domain=p_domain AND (src.partition_head OR src.partition_key IS NULL)
-   AND (NOT p_original OR (src.source_epoch,src.source_target,src.source_lineage)=(
-    nullif(current_setting('rss.execution_epoch',true),'')::bigint,
-    decode(current_setting('rss.storage_target',true),'hex'),decode(current_setting('rss.storage_lineage',true),'hex')))
+  WHERE NOT p_original AND src.tenant_id=p_tenant AND src.domain=p_domain AND (src.partition_head OR src.partition_key IS NULL)
    AND src.status='publishing'
  ), generations(epoch,lineage) AS (
   -- Seek distinct lease generations, even when a single generation has many leases.
@@ -735,10 +729,7 @@ LANGUAGE sql STABLE AS $f$
  -- inconclusive, the normal bounded cursor inspects headers with conservative pacing.
  WITH RECURSIVE probe(max_generations) AS (VALUES (5)), leases AS NOT MATERIALIZED (
   SELECT claim_epoch,claim_lineage,retry_after FROM rss_transactional_messaging.outbox
-  WHERE tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
-    AND (NOT p_original OR (source_epoch,source_target,source_lineage)=(
-    nullif(current_setting('rss.execution_epoch',true),'')::bigint,
-    decode(current_setting('rss.storage_target',true),'hex'),decode(current_setting('rss.storage_lineage',true),'hex')))
+  WHERE NOT p_original AND tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
  ), binding AS (
   SELECT nullif(current_setting('rss.execution_epoch',true),'')::bigint AS epoch,decode(current_setting('rss.storage_lineage',true),'hex') AS lineage
  ), generations(epoch,lineage,first_retry,step) AS (
@@ -785,10 +776,7 @@ LANGUAGE sql STABLE AS $f$
   (SELECT seq,NULL::uuid,retry_after,2,
     (claim_epoch,claim_lineage) IS DISTINCT FROM (nullif(current_setting('rss.execution_epoch',true),'')::bigint,decode(current_setting('rss.storage_lineage',true),'hex')),partition_key,partition_seq
    FROM rss_transactional_messaging.outbox
-   WHERE tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
-    AND (NOT p_original OR (source_epoch,source_target,source_lineage)=(
-    nullif(current_setting('rss.execution_epoch',true),'')::bigint,
-    decode(current_setting('rss.storage_target',true),'hex'),decode(current_setting('rss.storage_lineage',true),'hex')))
+   WHERE NOT p_original AND tenant_id=p_tenant AND domain=p_domain AND (partition_head OR partition_key IS NULL) AND status='publishing'
     AND (SELECT due OR uncertain FROM history)
     AND (retry_after,seq)>(p_at,CASE WHEN p_lane<2 AND p_seq>0 THEN p_seq-1 ELSE p_seq END)
     AND retry_after<=p_through ORDER BY retry_after,seq LIMIT p_take)

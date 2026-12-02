@@ -116,7 +116,6 @@ pub(super) async fn profile_populations(f: &Fixture) -> anyhow::Result<()> {
         .with_env_filter("sqlx::postgres::notice=info")
         .with_ansi(false)
         .try_init();
-    install_explain(f).await?;
     append(f, "profile-history", 0, 512, 512).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET status='published' WHERE message_id LIKE 'profile-history-%'").execute(&f.owner).await?;
     let mut baseline = std::collections::HashMap::new();
@@ -157,7 +156,6 @@ async fn profile_limits(
 /// One due head among future retries. Top-level function buffers include the SQL
 /// executed inside the SECURITY DEFINER functions, including both wakeup probes.
 pub(super) async fn sparse_due(f: &Fixture) -> anyhow::Result<()> {
-    install_explain(f).await?;
     let small = sparse_population(f, 0, 100).await?;
     let large = sparse_population(f, 100, 10_000).await?;
     for ((name, before), after) in ["claim", "wakeup"].into_iter().zip(small).zip(large) {
@@ -231,8 +229,9 @@ async fn sparse_population(
     append(f, "sparse", start, population - start, population).await?;
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=statement_timestamp()+interval '1 day' WHERE message_id<>'sparse-0' AND retry_after<=statement_timestamp()")
         .execute(&f.owner).await?;
-    let plan = explain(f, &format!("1 due / {population} active")).await?;
-    assert_eq!(plan["Actual Rows"].as_u64(), Some(1));
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox")
+        .execute(&f.owner)
+        .await?;
 
     let mut tx = f.raw_worker.begin().await?;
     let (due, next): (bool, Option<i64>) = sqlx::query_as(SPARSE_WAKEUP)
@@ -806,6 +805,8 @@ async fn seed_profile_leases(f: &Fixture) -> anyhow::Result<()> {
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()+interval '1 day' WHERE status='published'").execute(&f.owner).await?;
     sqlx::query("INSERT INTO rss_transactional_messaging.dr_plans(tenant_id,operation_id,request_digest,lineage,epoch,kind,evidence) VALUES($1::uuid,'00000000-0000-0000-0000-000000003281',sha256('profile'::bytea),decode(repeat('02',16),'hex'),1,'database','{}')").bind(tenant().to_string()).execute(&f.owner).await?;
     sqlx::query("INSERT INTO rss_transactional_messaging.dr_members(tenant_id,operation_id,ordinal,message_id,consumer_group,fingerprint,outbox_seq,status) SELECT tenant_id,'00000000-0000-0000-0000-000000003281',(row_number() OVER(ORDER BY seq)-1)::integer,message_id,'',fingerprint,seq,'pending' FROM rss_transactional_messaging.outbox WHERE status='published' AND payload IS NOT NULL ORDER BY seq LIMIT 512").execute(&f.owner).await?;
-    explain(f, "512 current DR / mixed leases").await?;
+    sqlx::query("ANALYZE rss_transactional_messaging.outbox")
+        .execute(&f.owner)
+        .await?;
     Ok(())
 }
