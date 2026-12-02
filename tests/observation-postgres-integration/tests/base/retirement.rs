@@ -79,14 +79,8 @@ async fn maintenance_counts_candidates_and_resumes_after_an_interrupted_page() -
 async fn reclaim_windows(db: &pg::Database) -> anyhow::Result<()> {
     let store = store(db).await?;
     let s = scope(pg::TENANT, "windows", "old")?;
-    activate(&store, &s, None).await?;
-    let input = snapshot(&s, "retained", 1152)?;
-    let received = store
-        .receive(&input, deadline())
-        .await?
-        .record()
-        .received_at();
-    seed_released_prefix(db, &s).await?;
+    let (input, received) = seed_target(db, &store, &s).await?;
+    let controls = seed_controls(&store).await?;
     let maintenance = maintenance(db).await?;
     let window = ScanWindow::new(None, 64)?;
     let cutoff = eligible(db).await?;
@@ -95,7 +89,8 @@ async fn reclaim_windows(db: &pg::Database) -> anyhow::Result<()> {
     verify_grants(db, &s, cutoff, window).await?;
     let w = protected_windows(&maintenance, &s, cutoff, received).await?;
     interrupt_release(db, &store, &maintenance, &input, cutoff, w).await?;
-    release_once(&maintenance, &input, cutoff, w).await?;
+    release_once(db, &maintenance, &input, cutoff, w).await?;
+    verify_controls(db, &store, &controls).await?;
     verify_expired(&store, &input).await?;
     Ok(maintenance.close(deadline()).await?)
 }
@@ -236,7 +231,7 @@ async fn interrupt_release(
     assert_eq!(
         pg::count(
             &db.admin,
-            "SELECT expired_through FROM rss_observation.journals"
+            "SELECT expired_through FROM rss_observation.journals WHERE tenant_id='f47ac10b-58cc-4372-a567-0e02b2c3d479'"
         )
         .await?,
         0
@@ -244,38 +239,51 @@ async fn interrupt_release(
     Ok(())
 }
 async fn release_once(
+    db: &pg::Database,
     maintenance: &PgMaintenance<TestClock>,
     input: &VerifiedBatch,
     cutoff: i64,
     w: ScanWindow,
 ) -> anyhow::Result<()> {
     let s = input.scope();
-    let page = maintenance
-        .reclaim(grant(s, cutoff, 1)?, w, deadline())
+    let competitor = PgMaintenance::new(db.reader().await?, TestClock, deadline()).await?;
+    let mut lock = db.admin.begin().await?;
+    sqlx::query("SELECT 1 FROM rss_observation.journals WHERE tenant_id=$1::uuid FOR UPDATE")
+        .bind(pg::TENANT)
+        .execute(&mut *lock)
         .await?;
+    let pid = barrier::pid(&mut lock).await?;
+    let first_grant = grant(s, cutoff, 1)?;
+    let race = async {
+        let first = barrier::waiting(&db.admin, pid, None).await?;
+        let unlock = async {
+            barrier::waiting(&db.admin, first, None).await?;
+            lock.rollback().await?;
+            anyhow::Ok(())
+        };
+        let second_grant = grant(s, cutoff, 1)?;
+        let (page, ()) = tokio::try_join!(
+            async { anyhow::Ok(competitor.reclaim(second_grant, w, deadline()).await?) },
+            unlock
+        )?;
+        anyhow::Ok(page)
+    };
+    let (page, other) = tokio::try_join!(
+        async { anyhow::Ok(maintenance.reclaim(first_grant, w, deadline()).await?) },
+        race
+    )?;
+    for result in [&page, &other] {
+        assert_eq!(
+            (result.scanned, result.last_examined, result.finished),
+            (1024, Some(1152), false)
+        );
+    }
+    assert_eq!(page.reclaimed + other.reclaimed, 1);
     assert_eq!(
-        (
-            page.scanned,
-            page.reclaimed,
-            page.released_bytes,
-            page.last_examined,
-            page.finished
-        ),
-        (
-            1024,
-            1,
-            input.batch().encode().len() as u64,
-            Some(1152),
-            false
-        )
+        page.released_bytes + other.released_bytes,
+        input.batch().encode().len() as u64
     );
-    let retry = maintenance
-        .reclaim(grant(s, cutoff, 1)?, w, deadline())
-        .await?;
-    assert_eq!(
-        (retry.scanned, retry.reclaimed, retry.released_bytes),
-        (1024, 0, 0)
-    );
+    competitor.close(deadline()).await?;
     let tail = maintenance
         .reclaim(
             grant(s, cutoff, 1)?,
@@ -319,4 +327,59 @@ async fn seed_released_prefix(db: &pg::Database, s: &Scope) -> anyhow::Result<()
           SELECT $1::uuid,$2,n::text,n,sha256(convert_to(n::text,'utf8')),1,false FROM generate_series(0,1151) n")
             .bind(pg::TENANT).bind(s.encode()?).execute(&db.admin).await?;
     Ok(())
+}
+
+async fn seed_controls(store: &PgStore<TestClock>) -> anyhow::Result<Vec<VerifiedBatch>> {
+    let mut controls = Vec::new();
+    for tenant in [pg::TENANT, pg::OTHER] {
+        let stream = scope(tenant, "untouched", "old")?;
+        activate(store, &stream, None).await?;
+        let batch = snapshot(&stream, "retained", 1152)?;
+        store.receive(&batch, deadline()).await?;
+        controls.push(batch);
+    }
+    Ok(controls)
+}
+async fn verify_controls(
+    db: &pg::Database,
+    store: &PgStore<TestClock>,
+    controls: &[VerifiedBatch],
+) -> anyhow::Result<()> {
+    for batch in controls {
+        let LookupOutcome::Found(receipt) = store
+            .lookup(&read(batch.scope())?, batch.batch().id(), deadline())
+            .await?
+        else {
+            anyhow::bail!("neighbor receipt was reclaimed")
+        };
+        assert_eq!(receipt.fingerprint, batch.fingerprint());
+    }
+    for (tenant, floor) in [(pg::TENANT, 1_i64), (pg::OTHER, 0)] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT expired_through FROM rss_observation.journals WHERE tenant_id=$1::uuid"
+            )
+            .bind(tenant)
+            .fetch_one(&db.admin)
+            .await?,
+            floor
+        );
+    }
+    Ok(())
+}
+
+async fn seed_target(
+    db: &pg::Database,
+    store: &PgStore<TestClock>,
+    s: &Scope,
+) -> anyhow::Result<(VerifiedBatch, u64)> {
+    activate(store, s, None).await?;
+    let input = snapshot(s, "retained", 1152)?;
+    let received = store
+        .receive(&input, deadline())
+        .await?
+        .record()
+        .received_at();
+    seed_released_prefix(db, s).await?;
+    Ok((input, received))
 }

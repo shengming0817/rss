@@ -35,16 +35,7 @@ async fn measure_windows(db: &pg::Database) -> anyhow::Result<()> {
             .await?;
         for mode in ["force_custom_plan", "force_generic_plan"] {
             let plans = measure(db, &old, mode, history - 4).await?;
-            for (sort, table, window) in [
-                ("ORDER BY sequence_key", "batches", 4),
-                ("ORDER BY activation_revision DESC", "streams", 1),
-            ] {
-                let query = plans
-                    .iter()
-                    .find(|p| p["Query Text"].as_str().is_some_and(|q| q.contains(sort)))
-                    .with_context(|| format!("missing measured {table} query"))?;
-                plan::bounded(&query["Plan"], table, window)?;
-            }
+            check_windows(&plans)?;
         }
     }
     maint.close(deadline()).await?;
@@ -100,4 +91,29 @@ async fn measure(
                 .context("invalid nested plan")
         })
         .collect()
+}
+
+fn limited_relation(node: &Value, table: &str, limited: bool) -> bool {
+    let limited = limited || node["Node Type"] == "Limit";
+    (limited && node["Relation Name"] == table)
+        || node["Plans"].as_array().is_some_and(|children| {
+            children
+                .iter()
+                .any(|child| limited_relation(child, table, limited))
+        })
+}
+
+fn check_windows(plans: &[Value]) -> anyhow::Result<()> {
+    for (table, window) in [("batches", 4), ("streams", 1)] {
+        let windows: Vec<_> = plans
+            .iter()
+            .map(|p| &p["Plan"])
+            .filter(|p| limited_relation(p, table, false))
+            .collect();
+        anyhow::ensure!(!windows.is_empty(), "missing bounded {table} scan");
+        for plan in windows {
+            plan::bounded(plan, table, window)?;
+        }
+    }
+    Ok(())
 }

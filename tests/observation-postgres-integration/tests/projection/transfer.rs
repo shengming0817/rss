@@ -1,7 +1,9 @@
 use super::*;
 use anyhow::{Context, ensure};
 use futures::future::try_join_all;
-use rss_projection::Source;
+use rss_observation_postgres::{LocalPages, PgSource, VerifiedObservation};
+use rss_projection::{Control, Event, EventWith, Source, SourceScope};
+use rss_projection_postgres::{PgStore as ProjectionStore, PgTransaction};
 use serde_json::{Value, json};
 use tokio::process::Command;
 pub async fn container(db: &pg::Database) -> anyhow::Result<String> {
@@ -40,8 +42,8 @@ async fn rss(measure: bool) -> anyhow::Result<Option<u64>> {
     }
     Ok(None)
 }
-pub async fn seed(db: &pg::Database, shape: &str) -> anyhow::Result<u64> {
-    let store = store(db).await?;
+pub async fn seed(pool: sqlx::PgPool, shape: &str) -> anyhow::Result<u64> {
+    let store = PgStore::new(pool, TestClock, deadline()).await?;
     let s = scope(pg::TENANT, "transfer", "one")?;
     activate(&store, &s, None).await?;
     let rows = match shape {
@@ -61,12 +63,13 @@ pub struct Sample {
     pub source_bytes: u64,
     pub resolve_bytes: u64,
     pub logical: u64,
+    pub transaction_bytes: u64,
     pub rss: [Option<u64>; 3],
     pub elapsed: Duration,
 }
 impl Sample {
     pub fn json(&self) -> Value {
-        json!({"source_wire_bytes":self.source_bytes,"resolver_wire_bytes":self.resolve_bytes,"logical_body_bytes":self.logical,"rss_kib_before_held_released":self.rss,"elapsed_us":self.elapsed.as_micros()})
+        json!({"source_wire_bytes":self.source_bytes,"resolver_wire_bytes":self.resolve_bytes,"effect_transaction_wire_bytes":self.transaction_bytes,"logical_body_bytes":self.logical,"rss_kib_before_held_released":self.rss,"elapsed_us":self.elapsed.as_micros()})
     }
 }
 pub async fn sample(
@@ -83,86 +86,134 @@ pub async fn sample(
         pg::TENANT,
         Batch::MAX_ENCODED_BYTES,
     )?;
-    let pg = rss_projection_postgres::PgStore::new(db.writer.clone(), &c).await?;
+    let scope = src.scope().clone();
+    let pg = ProjectionStore::new(db.writer.clone(), &c).await?;
     let initial = rss(measure).await?;
     let before = transmitted(id).await?;
     let start = TestClock.now();
-    let (loaded, held, logical, elapsed) = match mode {
-        "reference" => {
-            let items = try_join_all((0..pages).map(|_| async {
-                anyhow::Ok(events(src.read(src.scope(), None, page(2)?, &c).await?)?)
-            }))
-            .await?;
-            let read_time = TestClock.now() - start;
-            let loaded = transmitted(id).await?;
-            let held = rss(measure).await?;
-            let resolve_start = TestClock.now();
-            let bytes = reference_bytes(&src, &items, &c).await?;
-            (
-                loaded,
-                held,
-                bytes,
-                read_time + (TestClock.now() - resolve_start),
-            )
-        }
-        "local" => {
-            let src = Arc::new(src.into_local());
-            let items = try_join_all((0..pages).map(|_| async {
-                anyhow::Ok(events(src.read(src.scope(), None, page(2)?, &c).await?)?)
-            }))
-            .await?;
-            let read_time = TestClock.now() - start;
-            let loaded = transmitted(id).await?;
-            let held = rss(measure).await?;
-            let resolve_start = TestClock.now();
-            let bytes = local_bytes(&src, &pg, &items, &c).await?;
-            (
-                loaded,
-                held,
-                bytes,
-                read_time + (TestClock.now() - resolve_start),
-            )
-        }
-        _ => anyhow::bail!("unsupported resolution mode"),
-    };
+    let pages = resident_pages(src, mode, pages, &c).await?;
+    let read_time = TestClock.now() - start;
+    let loaded = transmitted(id).await?;
+    let held = rss(measure).await?;
+    let mut logical = 0;
+    let mut resolve_bytes = 0;
+    let mut elapsed = read_time;
+    for page in pages {
+        let (bodies, bytes, duration) = resolve_page(&pg, &scope, &c, id.to_owned(), page).await?;
+        logical += bodies;
+        resolve_bytes += bytes;
+        elapsed += duration;
+    }
     let after = transmitted(id).await?;
     Ok(Sample {
         source_bytes: loaded.checked_sub(before).context("server counter reset")?,
-        resolve_bytes: after.checked_sub(loaded).context("server counter reset")?,
+        resolve_bytes,
+        transaction_bytes: after
+            .checked_sub(loaded)
+            .and_then(|n| n.checked_sub(resolve_bytes))
+            .context("server counter reset")?,
         logical,
         rss: [initial, held, rss(measure).await?],
         elapsed,
     })
 }
 
-async fn reference_bytes(
-    src: &rss_observation_postgres::PgSource<TestClock>,
-    items: &[Vec<rss_projection::Event>],
-    c: &rss_projection::Control<'_, Budget>,
-) -> anyhow::Result<u64> {
-    let mut bytes = 0;
-    for item in items.iter().flatten() {
-        bytes += src.resolve(item, c).await?.record().batch().encode().len() as u64;
-    }
-    Ok(bytes)
+// Both consumers resolve the same page inside one effect transaction.
+enum ResidentPage {
+    Reference(Arc<PgSource<TestClock>>, Vec<Event>),
+    Local(
+        Arc<PgSource<TestClock, LocalPages>>,
+        Vec<EventWith<VerifiedObservation>>,
+    ),
 }
 
-async fn local_bytes(
-    src: &Arc<rss_observation_postgres::PgSource<TestClock, rss_observation_postgres::LocalPages>>,
-    pg: &rss_projection_postgres::PgStore,
-    items: &[Vec<rss_projection::EventWith<rss_observation_postgres::VerifiedObservation>>],
-    c: &rss_projection::Control<'_, Budget>,
-) -> anyhow::Result<u64> {
-    let mut bytes = 0;
-    for item in items.iter().flatten() {
-        let item = item.clone();
-        let resolve = src.clone();
-        let record = pg
-            .local_tx(src.scope(), c, move |tx| {
-                Box::pin(async move { Ok(resolve.resolve_in_transaction(tx, &item).await) })
-            })
-            .await??;
-        bytes += record.record().batch().encode().len() as u64;
+async fn resident_pages(
+    src: PgSource<TestClock>,
+    mode: &str,
+    count: usize,
+    c: &Control<'_, Budget>,
+) -> anyhow::Result<Vec<ResidentPage>> {
+    match mode {
+        "reference" => {
+            let src = Arc::new(src);
+            try_join_all((0..count).map(|_| async {
+                Ok(ResidentPage::Reference(
+                    src.clone(),
+                    events(src.read(src.scope(), None, page(2)?, c).await?)?,
+                ))
+            }))
+            .await
+        }
+        "local" => {
+            let src = Arc::new(src.into_local());
+            try_join_all((0..count).map(|_| async {
+                Ok(ResidentPage::Local(
+                    src.clone(),
+                    events(src.read(src.scope(), None, page(2)?, c).await?)?,
+                ))
+            }))
+            .await
+        }
+        _ => anyhow::bail!("unsupported resolution mode {mode}"),
     }
-    Ok(bytes)
+}
+
+async fn resolve_page(
+    pg: &ProjectionStore,
+    scope: &SourceScope,
+    c: &Control<'_, Budget>,
+    id: String,
+    page: ResidentPage,
+) -> anyhow::Result<(u64, u64, Duration)> {
+    pg.local_tx(scope, c, move |tx| {
+        Box::pin(async move {
+            let work = async {
+                let before = transmitted(&id).await?;
+                let start = TestClock.now();
+                let logical = page.resolve(tx).await?;
+                let duration = TestClock.now() - start;
+                let bytes = transmitted(&id)
+                    .await?
+                    .checked_sub(before)
+                    .context("server counter reset")?;
+                Ok((logical, bytes, duration))
+            }
+            .await;
+            Ok(work)
+        })
+    })
+    .await?
+}
+
+impl ResidentPage {
+    async fn resolve(self, tx: &mut PgTransaction<'_>) -> anyhow::Result<u64> {
+        let mut bytes = 0;
+        match self {
+            Self::Reference(src, events) => {
+                let timer = Budget::default();
+                let c = timer.control();
+                for item in events {
+                    bytes += src
+                        .resolve(&item, &c)
+                        .await?
+                        .record()
+                        .batch()
+                        .encode()
+                        .len() as u64;
+                }
+            }
+            Self::Local(src, events) => {
+                for item in events {
+                    bytes += src
+                        .resolve_in_transaction(tx, &item)
+                        .await?
+                        .record()
+                        .batch()
+                        .encode()
+                        .len() as u64;
+                }
+            }
+        }
+        Ok(bytes)
+    }
 }

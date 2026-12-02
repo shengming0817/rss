@@ -33,7 +33,13 @@ owner_package = "rss-observation-postgres"
 namespace = "measurement"
 owns_containers = true
 role = "measurement"
-test_inputs = ["tests/projection/measurement.rs","tests/projection/transfer.rs"]
+test_inputs = ["tests/projection/measurement.rs","tests/projection/transfer.rs","tests/projection/measurement_worker.rs"]
+[[risk_group]]
+id = "observation-postgres.measurement-worker"
+owner_package = "rss-observation-postgres"
+namespace = "measurement_worker"
+owns_containers = false
+role = "child"
 */
 pub const SCHEMAS: &[(&str, &str)] = &[
     SCHEMA,
@@ -42,6 +48,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
 
 mod body_access;
 mod measurement;
+mod measurement_worker;
 #[path = "../../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../support/mod.rs"]

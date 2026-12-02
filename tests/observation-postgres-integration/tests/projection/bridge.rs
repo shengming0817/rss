@@ -36,11 +36,13 @@ impl PgEffect for Facts {
                 }
             })?;
         let id = record.record().batch().id().as_str().to_owned();
+        let received = record.record().received_at() as i64;
         let first = item.as_ref().position().get() == 1;
         tx.with_connection(move |conn| {
             Box::pin(async move {
-                sqlx::query("INSERT INTO public.business_changes(id) VALUES($1)")
+                sqlx::query("INSERT INTO public.business_changes(id,received_at) VALUES($1,$2)")
                     .bind(id)
+                    .bind(received)
                     .execute(&mut *conn)
                     .await?;
                 if first {

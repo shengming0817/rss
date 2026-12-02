@@ -211,16 +211,3 @@ async fn lost_ack_reads_back_committed_batch_on_a_new_connection() -> anyhow::Re
     })
     .await
 }
-
-async fn block_commit(
-    db: &pg::Database,
-) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
-    sqlx::raw_sql("CREATE FUNCTION public.hold_batch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(3466); RETURN NEW; END $$;
-          CREATE CONSTRAINT TRIGGER wait_batch AFTER INSERT ON rss_observation.batches DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.hold_batch()").execute(&db.admin).await?;
-    let mut gate = db.admin.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(3466)")
-        .execute(&mut *gate)
-        .await?;
-    let gate_pid = barrier::pid(&mut gate).await?;
-    Ok((gate, gate_pid))
-}

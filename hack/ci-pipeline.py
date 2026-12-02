@@ -319,7 +319,7 @@ def risk_ref(group):
     return (group['owner_package'], group['id'])
 
 
-def archived_tests(plan, members, args, dep_info, available, decisions, *, env=None):
+def archived_tests(plan, members, args, dep_info, available, decisions, *, env=None, known_sources=None):
     permitted = available if plan['requested'] == 'all()' else inventory(args, plan['requested'], env=env)
     targets = {(g['consumer'], g['binary']) for g in plan['risk_groups']}
     rows, matched = [], set()
@@ -353,7 +353,7 @@ def archived_tests(plan, members, args, dep_info, available, decisions, *, env=N
             raise ValueError(f"selected risk group {g['id']} has zero runnable entries")
     # Narrow only when every requested reader was found in the candidate's compiled binaries.
     readers = {e['compiled_input'] for g in members for e in g['triggers'] if e['compiled_input']}
-    known = bool(readers) and readers <= set().union(*dep_info.values())
+    known = readers <= (set().union(*dep_info.values()) if known_sources is None else known_sources)
     include = set()
     for group in members:
         if not group['selected']:
@@ -431,6 +431,8 @@ def build(plan):
         old.unlink()
     groups = {g: [] for g in GROUPS}
     archives, supplemental = {}, {}
+    built_archives = []
+    consumer_sources = {}
     for key, flags, members in archive_specs(plan):
         archive = bundle / f'{key}.tar.zst'
         archive_profile = ['-P', 'risk'] if members else []
@@ -460,6 +462,11 @@ def build(plan):
         for group in members:
             if group['selected'] and group['owner_package'] not in built_owners:
                 raise ValueError(f"{group['id']}: owner missing from actual compiled profile")
+        built_archives.append((key, archive, flags, members, deps, features))
+        if members:
+            consumer_sources.setdefault(members[0]['consumer'], set()).update(set().union(*deps.values()))
+    # Compare readers across this consumer's independently compiled profiles.
+    for key, archive, flags, members, deps, features in built_archives:
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
             extracted = Path(directory)
             run(['cargo', 'nextest', 'list', '--archive-file', str(archive), '--extract-to', str(extracted),
@@ -471,7 +478,8 @@ def build(plan):
             listing_env = env | {'LLVM_PROFILE_FILE': str(extracted / 'list-%p-%m.profraw')}
             available = inventory(args, env=listing_env)
             decisions = []
-            rows = archived_tests(plan, members, args, deps, available, decisions, env=listing_env)
+            rows = archived_tests(plan, members, args, deps, available, decisions, env=listing_env,
+                                  known_sources=consumer_sources.get(members[0]['consumer']) if members else None)
             all_names = {}
             for _, binary, name in available:
                 all_names.setdefault(binary, set()).add(name)

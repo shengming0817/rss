@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 #[tokio::test]
 #[ignore = "explicit matched workload and baseline"]
 async fn resident_pages_and_resolver_transfer() -> anyhow::Result<()> {
@@ -46,7 +47,13 @@ async fn run(
                 == db.writer.options().get_max_connections(),
         "configuration differs from live database"
     );
-    let bytes = transfer::seed(db, shape).await?;
+    seed_in_child(db, shape).await?;
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), sum(octet_length(raw))::bigint FROM rss_observation.batches",
+    )
+    .fetch_one(&db.admin)
+    .await?;
+    let bytes = u64::try_from(rows.1)?;
     let id = transfer::container(db).await?;
     let sample = transfer::sample(db, &id, mode, pages, true).await?;
     ensure!(
@@ -56,8 +63,14 @@ async fn run(
             && sample.rss.iter().all(Option::is_some),
         "incomplete workload or observation"
     );
-    let result =
-        json!({"parameters":params,"page_bytes":Batch::MAX_ENCODED_BYTES,"result":sample.json()});
+    let revision = tokio::process::Command::new("/usr/bin/git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .await?;
+    ensure!(revision.status.success(), "missing measurement revision");
+    let revision = String::from_utf8(revision.stdout)?;
+    let result = json!({"revision":revision.trim(),"workload":"same-tenant-resident-prefix-v1","rows_per_page":rows.0,
+        "parameters":params,"page_bytes":Batch::MAX_ENCODED_BYTES,"result":sample.json()});
     if let Some(artifacts) = std::env::var_os("CI_ARTIFACTS") {
         let directory = std::path::PathBuf::from(artifacts).join("results/providers");
         std::fs::create_dir_all(&directory)?;
@@ -68,4 +81,37 @@ async fn run(
     }
     println!("{result}");
     Ok(())
+}
+
+async fn seed_in_child(db: &pg::Database, shape: &str) -> anyhow::Result<()> {
+    let input = testkit::example_process::pg_input(&db.tls, "proof_writer", pg::TENANT);
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "measurement_worker::seed",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let seed = async {
+        let mut stdin = child.stdin.take().context("missing seed stdin")?;
+        stdin
+            .write_all(&serde_json::to_vec(&(input, shape))?)
+            .await?;
+        drop(stdin);
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .context("seed process timed out")??;
+        ensure!(status.success(), "seed exited with {status}");
+        Ok(())
+    }
+    .await;
+    if child.try_wait()?.is_none() {
+        tokio::time::timeout(Duration::from_secs(5), child.kill())
+            .await
+            .context("reaping seed")??;
+    }
+    seed
 }

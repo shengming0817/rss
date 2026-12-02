@@ -2,7 +2,7 @@ use super::*;
 #[tokio::test]
 async fn local_recheck_does_not_transfer_a_second_body() -> anyhow::Result<()> {
     pg::prove(SCHEMAS, async |db| {
-        let bytes = transfer::seed(db, "mixed").await?;
+        let bytes = transfer::seed(db.writer.clone(), "mixed").await?;
         let id = transfer::container(db).await?;
         let reference = transfer::sample(db, &id, "reference", 1, false).await?;
         let local = transfer::sample(db, &id, "local", 1, false).await?;

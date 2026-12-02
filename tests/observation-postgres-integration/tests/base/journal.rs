@@ -28,25 +28,33 @@ async fn final_allocation_drains_admission_and_rollback_reopens_the_slot() -> an
             1
         );
         allocator.rollback().await?;
-        let mut admitted = db.admin.begin().await?;
-        sqlx::query("SELECT 1 FROM rss_observation.admissions FOR SHARE")
-            .execute(&mut *admitted)
-            .await?;
-        let pid = barrier::pid(&mut admitted).await?;
+        let admitted = scope(pg::TENANT, "independent", "one")?;
+        activate(&store, &admitted, None).await?;
+        let pending = report(&admitted, "in-flight", 1, Body::Partial(vec![]))?;
+        let (gate, gate_pid) = block_commit(db).await?;
         let final_batch = snapshot(&s, "last", 2)?;
-        let cancel = async {
-            let writer = barrier::waiting(&db.admin, pid, None).await?;
-            anyhow::ensure!(
-                sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
-                    .bind(writer)
-                    .fetch_one(&db.admin)
-                    .await?
-            );
-            anyhow::Ok(())
+        let race = async {
+            let partial_pid = barrier::waiting(&db.admin, gate_pid, Some("COMMIT")).await?;
+            let cancel = async {
+                let writer = barrier::waiting(&db.admin, partial_pid, None).await?;
+                anyhow::ensure!(
+                    sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                        .bind(writer)
+                        .fetch_one(&db.admin)
+                        .await?
+                );
+                anyhow::Ok(())
+            };
+            let (out, ()) = tokio::try_join!(
+                async { anyhow::Ok(store.receive(&final_batch, deadline()).await) },
+                cancel
+            )?;
+            gate.rollback().await?;
+            anyhow::Ok(out)
         };
-        let (out, ()) = tokio::try_join!(
-            async { anyhow::Ok(store.receive(&final_batch, deadline()).await) },
-            cancel
+        let (_, out) = tokio::try_join!(
+            async { anyhow::Ok(store.receive(&pending, deadline()).await?) },
+            race
         )?;
         assert_eq!(
             out.err()
@@ -68,7 +76,12 @@ async fn final_allocation_drains_admission_and_rollback_reopens_the_slot() -> an
                 .await?,
             LookupOutcome::NotFound
         ));
-        admitted.rollback().await?;
+        assert!(matches!(
+            store
+                .lookup(&read(&admitted)?, pending.batch().id(), deadline())
+                .await?,
+            LookupOutcome::Found(_)
+        ));
         store.receive(&final_batch, deadline()).await?;
         assert_eq!(
             pg::count(

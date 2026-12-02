@@ -853,6 +853,25 @@ pub use cases::shared::Original;
                     and (role is None or groups[k]["role"] == role)
                     and any(r["changed_input"] == path for r in rows)}
 
+        # A change to this declared module also probes the other profile archives.
+        # A positive rustc reader in base excludes source and projection at execution.
+        pipeline_spec = importlib.util.spec_from_file_location("pipeline", RSS_ROOT / "hack/ci-pipeline.py")
+        pipeline = importlib.util.module_from_spec(pipeline_spec)
+        pipeline_spec.loader.exec_module(pipeline)
+        selected = []
+        for key, group in groups.items():
+            triggers = [e for e in events.get(key, []) if e["changed_input"] == receipt]
+            selected.append(group | {"triggers": triggers, "selected": bool(triggers) and group["role"] in ("regular","scale"),
+                                     "reason": "input-match"})
+        plan = {"requested": "all()", "risk_groups": selected}
+        runnable = []
+        for binary in ("base", "source", "projection"):
+            members = [g for g in selected if g["binary"] == binary]
+            inventory = {(g["consumer"], g["consumer"]+"::"+binary, g["namespace"]+"::proof"): False for g in members}
+            deps = {binary: {members[0]["source"]} | ({receipt} if binary=="base" else set())}
+            rows = pipeline.archived_tests(plan, members, [], deps, inventory, [], known_sources={receipt})
+            runnable.extend((r["binary"], r["name"]) for r in rows)
+        self.assertEqual(runnable, [("observation-postgres-integration::base","receipt::proof")])
         self.assertEqual(matched(receipt, "base"), {"receipt"})
         self.assertEqual(matched(bridge, "source"), set())
         self.assertEqual(matched(bridge, "base"), set())

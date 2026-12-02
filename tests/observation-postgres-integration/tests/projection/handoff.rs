@@ -72,10 +72,37 @@ async fn check_mid_page_change(
     kind: rss_projection::ErrorKind,
     change_row: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
+    let report = run_mid_page(db, change_row).await?;
+    let error = report
+        .into_result()
+        .err()
+        .context("operation unexpectedly succeeded")?;
+    assert_eq!(error.kind(), kind);
+    assert_eq!(
+        error.diagnostic().map(|d| (d.phase(), d.position())),
+        Some((Phase::Restore, Some(Position::new(2)?)))
+    );
+    assert_unsettled(db).await
+}
+
+async fn prepare_facts(
+    db: &pg::Database,
+    bridge: &Bridge,
+    c: &rss_projection::Control<'_, Budget>,
+) -> anyhow::Result<()> {
+    sqlx::query("ALTER TABLE public.business_changes ADD COLUMN received_at bigint NOT NULL")
+        .execute(&db.admin)
+        .await?;
+    bridge.initialize(c).await
+}
+async fn run_mid_page(
+    db: &pg::Database,
+    change_row: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<rss_projection::Report> {
     let time = Budget::default();
     let c = time.control();
     let bridge = Bridge::open(db.writer.clone(), &c).await?;
-    bridge.initialize(&c).await?;
+    prepare_facts(db, &bridge, &c).await?;
     let mut gate = staged_gate(db).await?;
     let pid = barrier::pid(&mut gate).await?;
     let change = async {
@@ -92,16 +119,55 @@ async fn check_mid_page_change(
         },
         change
     )?;
-    let error = report
-        .into_result()
-        .err()
-        .context("operation unexpectedly succeeded")?;
-    assert_eq!(error.kind(), kind);
-    assert_eq!(
-        error.diagnostic().map(|d| (d.phase(), d.position())),
-        Some((Phase::Restore, Some(Position::new(2)?)))
-    );
-    assert_unsettled(db).await
+    Ok(report)
+}
+#[tokio::test]
+async fn valid_receipt_change_reaches_the_second_effect() -> anyhow::Result<()> {
+    pg::prove(SCHEMAS, async |db| {
+        let store = store(db).await?;
+        let stream = scope(pg::TENANT, "metadata", "one")?;
+        activate(&store, &stream, None).await?;
+        store
+            .receive(&snapshot(&stream, "first", 0)?, deadline())
+            .await?;
+        let delta = report(
+            &stream,
+            "second",
+            1,
+            Body::Delta {
+                baseline: Id::new("first")?,
+                previous: 0,
+                changes: vec![],
+            },
+        )?;
+        let current = i64::try_from(
+            store
+                .receive(&delta, deadline())
+                .await?
+                .record()
+                .received_at(),
+        )? + 1;
+        let report = run_mid_page(db, async {
+            sqlx::query("UPDATE rss_observation.batches SET received_at=$1 WHERE log_position=2")
+                .bind(current)
+                .execute(&db.admin)
+                .await?;
+            Ok(())
+        })
+        .await?
+        .into_result()?;
+        assert_eq!(report.position, Some(Position::new(2)?));
+        assert_eq!(
+            pg::count(
+                &db.admin,
+                "SELECT received_at FROM public.business_changes WHERE id='second'"
+            )
+            .await?,
+            current
+        );
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -199,7 +265,7 @@ async fn killed_worker_replays_exact_journal_identities() -> anyhow::Result<()> 
         let time = Budget::default();
         let c = time.control();
         let bridge = Bridge::open(db.writer.clone(), &c).await?;
-        bridge.initialize(&c).await?;
+        prepare_facts(db, &bridge, &c).await?;
         let expected = events(
             bridge
                 .source
@@ -219,17 +285,19 @@ async fn killed_worker_replays_exact_journal_identities() -> anyhow::Result<()> 
             .kill_on_drop(true)
             .spawn()?;
         let input = testkit::example_process::pg_input(&db.tls, "proof_writer", pg::TENANT);
-        let mut stdin = child.stdin.take().context("missing worker stdin")?;
-        stdin.write_all(&serde_json::to_vec(&input)?).await?;
-        drop(stdin);
-        let worker = barrier::waiting(&db.admin, pid, None).await?;
-        child.start_kill()?;
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), child.wait())
-                .await??
-                .signal(),
-            Some(9)
-        );
+        let waiting = async {
+            let mut stdin = child.stdin.take().context("missing worker stdin")?;
+            stdin.write_all(&serde_json::to_vec(&input)?).await?;
+            drop(stdin);
+            tokio::select! {
+                result = child.wait() => anyhow::bail!("worker exited before staging its first fact: {}", result?),
+                result = barrier::waiting(&db.admin,pid,None) => result,
+            }
+        }.await;
+        if child.try_wait()?.is_none() { child.start_kill()?; }
+        let status=tokio::time::timeout(Duration::from_secs(5),child.wait()).await.context("reaping projection worker")??;
+        let worker=waiting.with_context(|| format!("stage failed, reaped worker with {status}"))?;
+        assert_eq!(status.signal(),Some(9));
         gate.rollback().await?;
         barrier::wait_retired(&db.admin, worker).await?;
         assert_unsettled(db).await?;

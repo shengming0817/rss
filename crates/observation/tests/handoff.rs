@@ -103,16 +103,6 @@ fn retirement_requires_the_exact_scope_and_activation_revision() -> anyhow::Resu
             }
         }
     }
-    let scope = |tenant| -> anyhow::Result<Scope> {
-        Ok(Scope::new(
-            TenantId::parse(tenant)?,
-            Id::new("object")?,
-            Registration::new("r")?,
-            Id::new("source")?,
-            Id::new("facts")?,
-            Epoch::new("e")?,
-        ))
-    };
     let target = scope("00000000-0000-0000-0000-000000000001")?;
     let other = scope("00000000-0000-0000-0000-000000000002")?;
     let authority = Permitted(target.clone(), 4);
@@ -122,6 +112,51 @@ fn retirement_requires_the_exact_scope_and_activation_revision() -> anyhow::Resu
     for (stream, revision) in [(other, 4), (target, 3)] {
         assert_eq!(
             RetirementGrant::verify(&authority, stream, revision)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::Unauthorized)
+        );
+    }
+    Ok(())
+}
+
+fn scope(tenant: &str) -> anyhow::Result<Scope> {
+    Ok(Scope::new(
+        TenantId::parse(tenant)?,
+        Id::new("object")?,
+        Registration::new("r")?,
+        Id::new("source")?,
+        Id::new("facts")?,
+        Epoch::new("e")?,
+    ))
+}
+
+#[test]
+fn maintenance_requires_the_authorized_scope_and_both_bounds() -> anyhow::Result<()> {
+    struct Permit(Scope, i64, i64);
+    impl Authority for Permit {
+        fn authorize(&self, request: Access<'_>) -> Result<(), Error> {
+            match request {
+                Access::Maintain {
+                    scope,
+                    cutoff,
+                    release_through,
+                } if scope == &self.0 && (cutoff, release_through) == (self.1, self.2) => Ok(()),
+                _ => Err(ErrorKind::Unauthorized.into()),
+            }
+        }
+    }
+    let target = scope("00000000-0000-0000-0000-000000000001")?;
+    let other = scope("00000000-0000-0000-0000-000000000002")?;
+    let auth = Permit(target.clone(), 100, 5);
+    let grant = MaintenanceGrant::verify(&auth, target.clone(), 100, 5)?;
+    assert_eq!(
+        (grant.scope(), grant.cutoff(), grant.release_through()),
+        (&target, 100, 5)
+    );
+    for (s, age, pos) in [(other, 100, 5), (target.clone(), 101, 5), (target, 100, 6)] {
+        assert_eq!(
+            MaintenanceGrant::verify(&auth, s, age, pos)
                 .err()
                 .map(|e| e.kind()),
             Some(ErrorKind::Unauthorized)
