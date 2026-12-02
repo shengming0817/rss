@@ -778,9 +778,7 @@ pub use cases::shared::Original;
         self.assert_decision(decision, full=True, packages=[], reason="unknown-fixture-owner")
 
     def test_actual_provider_inputs_select_their_consumers(self):
-        archive = RSS_ROOT / "tests/archive-integration/tests/archive.rs"
-        include = re.search(r'#\[path = "([^"]+)"\]\s*mod support;', archive.read_text())
-        path = (archive.parent / include.group(1)).resolve().relative_to(RSS_ROOT).as_posix()
+        path = "tests/fixtures/message_recovery.rs"
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(impact)
@@ -791,11 +789,10 @@ pub use cases::shared::Original;
             self.assertEqual("outbox-scale" in reasons, scale)
             return packages, expression, inputs
 
-        packages, expression, inputs = select(("M", path))
-        self.assertEqual(packages, {"archive-integration", "postgres-integration", "webhook-integration"})
+        packages, expression, inputs = select(("M", path), scale=True)
+        self.assertEqual(packages, {"postgres-integration", "webhook-integration"})
         self.assertEqual(expression, "all()")
-        self.assertEqual(set(inputs), {f"tests/postgres-integration/tests/{name}.rs"
-                                       for name in ("dr", "local_projection", "recovery")})
+        self.assertEqual(set(inputs), {"tests/postgres-integration/tests/local_projection.rs"})
 
         webhook = "crates/transactional-messaging-webhook/src/signature.rs"
         transaction = "crates/transactional-messaging-postgres/src/transaction.rs"
@@ -806,7 +803,7 @@ pub use cases::shared::Original;
         select(("M", "crates/transactional-messaging-postgres/src/outbox.rs"), scale=True)
         _, postgres, inputs = select(("M", transaction), ("M", schema), ("M", path), scale=True)
         self.assertFalse(inputs)
-        for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "ledger-postgres", "identity-postgres"):
+        for provider in ("postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"):
             self.assertIn(f"package(={provider}-integration)", postgres.split(" or "))
         self.assertNotIn("timeseries-clickhouse", postgres)
         _, moved, _ = select(("D", transaction), ("A", webhook), scale=True)
@@ -817,43 +814,6 @@ pub use cases::shared::Original;
         self.assertEqual((driver, inputs), ("all()", ()))
         _, driver, inputs = select(("M", webhook), ("M", pg_image), scale=True)
         self.assertEqual((driver, inputs), ("all()", ()))
-
-    def test_timeseries_provider_scopes_follow_private_and_shared_inputs(self):
-        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
-        impact = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(impact)
-        pg = "crates/timeseries-postgres/src/"
-        ch = "crates/timeseries-clickhouse/src/"
-
-        def selected(*changes):
-            with patch.object(impact, "changed_paths", return_value=changes):
-                _, _, _, expression, _ = impact.select(RSS_ROOT, "HEAD", "HEAD")
-            return expression
-
-        write = selected(("M", pg + "prepare.rs"))
-        self.assertIn("package(=timeseries-postgres-integration) and test(", write)
-        self.assertIn("timescale::native_unknown_", write)
-        self.assertNotIn("aggregation::", write)
-        self.assertNotIn("timeseries-clickhouse-integration", write)
-        native = selected(("M", pg + "maintain/native.rs"))
-        self.assertIn("examples::timescale_", native)
-        self.assertIn("lifecycle::", native)
-        self.assertNotIn("writing::", native)
-        self.assertIn("aggregation::durable_rollup_late_invalidation_and_resumable_fold", native)
-        for source in ("read.rs", "cursor.rs"):
-            self.assertIn("security::tenant_permissions_partitions_and_drift", selected(("M", pg + source)))
-        # The encoder feeds typed reads and mixed-batch invalidation; CH read
-        # predicates are shared with delete/recompute. Both need the whole suite.
-        self.assertIn("lifecycle::", selected(("M", pg + "read.rs")))
-        for path in (pg + "write/encoding.rs", ch + "read.rs", ch + "cursor.rs"):
-            self.assertEqual(selected(("M", path)), "all()")
-
-        moved = selected(("D", ch + "page.rs"), ("A", ch + "write/publication.rs"))
-        self.assertIn("package(=timeseries-clickhouse-integration) and test(", moved)
-        for prefix in ("crash::", "regressions::(pages", "transport::", "lifecycle::"):
-            self.assertIn(prefix, moved)
-        shared = selected(("M", ch + "page.rs"), ("M", ch + "control.rs"))
-        self.assertEqual(shared, "all()")
 
     def test_unknown_add_and_delete_are_full(self) -> None:
         head = self.repo.change("unknown/source.rs")

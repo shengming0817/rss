@@ -20,8 +20,7 @@ mod transaction;
 pub use control::Control;
 pub use error::{AdmissionViolation, Error};
 pub use repository::{ReadLimit, StagedAppend, Window};
-#[cfg(feature = "integration")]
-pub use transaction::PgFault;
+
 pub use transaction::{Committed, LedgerTransaction, PgLedger};
 /// Fresh V1 schema. Execute externally under a dedicated non-superuser, non-BYPASSRLS owner.
 pub const MIGRATION_SQL: &str = include_str!("../migrations/install.sql");

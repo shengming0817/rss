@@ -20,8 +20,6 @@ pub enum EffectIsolation {
 #[derive(Clone)]
 pub struct PgStore {
     pub(crate) pool: PgPool,
-    #[cfg(feature = "integration")]
-    pub(crate) fault: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) identity: Arc<()>,
 }
 impl PgStore {
@@ -47,8 +45,6 @@ impl PgStore {
         Ok(Self {
             pool,
             identity: Arc::new(()),
-            #[cfg(feature = "integration")]
-            fault: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
     }
     /// Close admission immediately, then drain within the supplied cancellation/deadline.
@@ -189,8 +185,6 @@ impl PgStore {
             }
         }
         .map_err(|e| sql_error(e, Phase::Begin))?;
-        #[cfg(feature = "integration")]
-        let fault = self.fault.swap(0, std::sync::atomic::Ordering::SeqCst);
         let check = || control.check();
         let result = async {
             control.check()?;
@@ -211,10 +205,6 @@ impl PgStore {
         .await;
         match result {
             Ok(value) => {
-                #[cfg(feature = "integration")]
-                if fault == PgFault::CommitPending as u8 {
-                    std::future::pending::<()>().await;
-                }
                 tx.commit().await.map_err(|e| {
                     evidence(
                         e,
@@ -222,19 +212,11 @@ impl PgStore {
                         Phase::Commit,
                     )
                 })?;
-                #[cfg(feature = "integration")]
-                if fault == PgFault::CommitUnknownAfterAck as u8 {
-                    return Err(Error::new(mode.settlement_error(ErrorKind::CommitUnknown)));
-                }
                 lease.quarantine = false;
                 Ok(value)
             }
             Err(error) => {
                 progress.store(2, std::sync::atomic::Ordering::SeqCst);
-                #[cfg(feature = "integration")]
-                if fault == PgFault::RollbackPending as u8 {
-                    std::future::pending::<()>().await;
-                }
                 tx.rollback().await.map_err(|e| {
                     evidence(
                         e,
@@ -242,10 +224,6 @@ impl PgStore {
                         Phase::Rollback,
                     )
                 })?;
-                #[cfg(feature = "integration")]
-                if fault == PgFault::RollbackFailedAfterAck as u8 {
-                    return Err(Error::new(mode.settlement_error(ErrorKind::RollbackFailed)));
-                }
                 lease.quarantine = false;
                 // An acknowledged rollback establishes the original operation failure.
                 progress.store(3, std::sync::atomic::Ordering::SeqCst);
@@ -253,27 +231,8 @@ impl PgStore {
             }
         }
     }
-    /// Inject one settlement fault into the next transaction on this handle and its clones.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_fault(&self, fault: PgFault) {
-        self.fault
-            .store(fault as u8, std::sync::atomic::Ordering::SeqCst);
-    }
 }
-/// Integration-only settlement faults; never enabled by default.
-#[cfg(feature = "integration")]
-#[derive(Debug, Clone, Copy)]
-#[repr(u8)]
-pub enum PgFault {
-    /// Commit completes but its acknowledgment is hidden from the caller.
-    CommitUnknownAfterAck = 1,
-    /// Commit remains pending until interrupted, exercising connection quarantine.
-    CommitPending = 2,
-    /// Rollback completes but its acknowledgment is hidden.
-    RollbackFailedAfterAck = 3,
-    /// Rollback remains pending until interrupted, exercising settlement classification.
-    RollbackPending = 4,
-}
+
 #[derive(Clone, Copy)]
 enum TransactionMode {
     ReadOnly,

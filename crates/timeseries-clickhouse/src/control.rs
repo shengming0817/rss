@@ -42,8 +42,6 @@ pub(crate) async fn invalidate(
         if changed != digests.len() as u64 {
             return Err(Error::Invariant);
         }
-        #[cfg(feature = "integration")]
-        crate::measurement::record(|m| m.updated += changed);
     }
     bump(c, s).await
 }
@@ -66,8 +64,6 @@ async fn invalidation_targets(
         .fetch_all(c)
         .await
         .map_err(sql_error)?;
-    #[cfg(feature = "integration")]
-    crate::measurement::record(|m| m.candidates += rows.len());
     if rows.len() > max as usize {
         return Err(Error::BudgetExceeded);
     }
@@ -105,11 +101,6 @@ pub(crate) async fn namespace_has_fences(
         .fetch_one(c)
         .await
         .map_err(sql_error)?;
-    #[cfg(feature = "integration")]
-    crate::measurement::record(|m| {
-        m.namespace_counts += 1;
-        m.namespace_fence_rows += count as usize;
-    });
     has_fences(count, max)
 }
 pub(crate) async fn fences(c: &mut PgConnection, s: &Scope, max: u32) -> Result<Vec<Fence>, Error> {
@@ -118,8 +109,6 @@ pub(crate) async fn fences(c: &mut PgConnection, s: &Scope, max: u32) -> Result<
     if rows.len() > max as usize {
         return Err(Error::BudgetExceeded);
     }
-    #[cfg(feature = "integration")]
-    crate::measurement::record(|m| m.aggregate_fence_rows += rows.len());
     rows.into_iter().map(fence).collect()
 }
 fn fence(r: sqlx::postgres::PgRow) -> Result<Fence, Error> {
@@ -182,8 +171,6 @@ pub(crate) async fn visible_fences(
         remaining = remaining.checked_sub(size).ok_or(Error::BudgetExceeded)?;
         result.push(fence(row)?);
     }
-    #[cfg(feature = "integration")]
-    crate::measurement::record(|m| m.aggregate_fence_rows += result.len());
     Ok(result)
 }
 

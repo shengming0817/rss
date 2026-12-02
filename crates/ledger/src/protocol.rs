@@ -56,8 +56,6 @@ impl Authenticator {
     }
     /// Authenticate one entry; this alone says nothing about its position in a complete chain.
     pub fn verify(&self, entry: &Entry) -> Result<(), Error> {
-        #[cfg(feature = "integration")]
-        tracing::trace!(target: "batch_cost::verify", "verify");
         self.mac(entry)?
             .verify_slice(entry.tag().as_bytes())
             .map_err(|_| Error::Authentication)
@@ -176,8 +174,6 @@ impl ChainAppender<'_> {
             EncodingVersion::V1,
             self.auth.key_id.clone(),
         );
-        #[cfg(feature = "integration")]
-        tracing::trace!(target: "batch_cost::sign", "sign");
         entry.tag = AuthenticationTag::new(self.auth.mac(&entry)?.finalize().into_bytes().into());
         self.tail = Some((sequence, entry.tag()));
         Ok(entry)

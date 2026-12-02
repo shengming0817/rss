@@ -116,8 +116,6 @@ fn field(emit: &mut impl FnMut(&[u8]) -> Result<(), Error>, bytes: &[u8]) -> Res
 /// The returned value is not source authentication, ledger authentication, or durable-commit
 /// evidence. With the ledger feature, use an authenticated window for verified reads.
 pub fn decode_untrusted(bytes: &[u8]) -> Result<DecodedAuditV1, Error> {
-    #[cfg(feature = "integration")]
-    tracing::trace!(target: "read_cost::decode", "decode");
     let parsed = parse(bytes)?;
     let context = EventContext::new(
         parsed.coordinates,

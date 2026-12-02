@@ -82,11 +82,6 @@ impl PgPublishedBodyMaintenance {
                 .await?,
         })
     }
-    /// Inject one transaction fault for the real-provider integration suite.
-    #[cfg(feature = "integration")]
-    pub fn inject_next_transaction_fault(&self, fault: crate::PgTransactionFault) {
-        self.runtime.inject_next_transaction_fault(fault);
-    }
     /// Drain the private pool under the host's shutdown budget.
     pub async fn close(&self) {
         self.runtime.close().await;

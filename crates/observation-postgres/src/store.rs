@@ -1,6 +1,6 @@
 use crate::{
     probe,
-    transaction::{Fault, Lease, Progress, Stage, runtime_budget, sql_error, watchdog, within},
+    transaction::{Lease, Progress, Stage, runtime_budget, sql_error, watchdog, within},
 };
 use rss_observation::{
     Batch, Clock, Decision, Error, ErrorKind, Id, LifecycleGrant, LookupOutcome, ObservationStore,
@@ -8,42 +8,18 @@ use rss_observation::{
 };
 use rss_request_context::{Deadline, TenantId};
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgRow};
-#[cfg(feature = "integration")]
-use std::sync::Mutex;
+
 /// Adopted, dedicated pool. The host configures TLS/authentication before construction.
 /// Dropping an operation quarantines its unconfirmed transaction. Close stops pool admission.
 pub struct PgStore<C> {
     pool: PgPool,
     pub(crate) clock: C,
-    #[cfg(feature = "integration")]
-    fault: Mutex<Option<Fault>>,
 }
 impl<C: Clock> PgStore<C> {
     /// Adopt a dedicated pool after validating the PostgreSQL storage contract.
     /// The host configures TLS and credentials and supplies a clock sharing the Deadline domain.
     /// Admission is bounded, executes no migrations and quarantines unconfirmed probe transactions.
     pub async fn new(pool: PgPool, clock: C, deadline: Deadline) -> Result<Self, Error> {
-        Self::admit(pool, clock, deadline, None).await
-    }
-    /// Integration-only admission fault; only RollbackPending is valid for this boundary.
-    #[cfg(feature = "integration")]
-    pub async fn new_with_fault(
-        pool: PgPool,
-        clock: C,
-        deadline: Deadline,
-        fault: crate::Fault,
-    ) -> Result<Self, Error> {
-        if !matches!(&fault, Fault::RollbackPending(_)) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        Self::admit(pool, clock, deadline, Some(fault)).await
-    }
-    async fn admit(
-        pool: PgPool,
-        clock: C,
-        deadline: Deadline,
-        _fault: Option<Fault>,
-    ) -> Result<Self, Error> {
         let progress = Progress::new();
         within(&clock, deadline, &progress, async {
             let mut lease = Lease {
@@ -67,10 +43,6 @@ impl<C: Clock> PgStore<C> {
             }
             .await;
             progress.set(Stage::Rollback);
-            #[cfg(feature = "integration")]
-            if let Some(Fault::RollbackPending(entered)) = _fault {
-                Fault::hold_rollback(entered).await;
-            }
             tx.rollback()
                 .await
                 .map_err(|e| Error::provider(ErrorKind::RollbackFailed, e))?;
@@ -81,8 +53,6 @@ impl<C: Clock> PgStore<C> {
         Ok(Self {
             pool,
             clock,
-            #[cfg(feature = "integration")]
-            fault: Mutex::default(),
         })
     }
     /// Close pool admission immediately and await borrowers within the original deadline.
@@ -96,35 +66,7 @@ impl<C: Clock> PgStore<C> {
     pub fn is_closed(&self) -> bool {
         self.pool.is_closed()
     }
-    #[cfg(feature = "integration")]
-    /// Inject one fault into the next eligible fixture operation on this handle.
-    /// Readback deliberately uses a clean transaction. Admission faults use new_with_fault instead.
-    pub fn inject_next_fault(&self, fault: crate::Fault) {
-        *self
-            .fault
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
-    }
-    /// Arm a pending rollback and observe when that transaction has actually entered rollback.
-    #[cfg(feature = "integration")]
-    pub fn inject_pending_rollback(&self) -> futures::channel::oneshot::Receiver<()> {
-        let (entered, waiting) = futures::channel::oneshot::channel();
-        self.inject_next_fault(Fault::RollbackPending(Some(entered)));
-        waiting
-    }
-    pub(crate) fn take_fault(&self) -> Option<Fault> {
-        #[cfg(feature = "integration")]
-        {
-            self.fault
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-        }
-        #[cfg(not(feature = "integration"))]
-        {
-            None
-        }
-    }
+    
     async fn setup(
         &self,
         connection: &mut PgConnection,
@@ -140,7 +82,6 @@ impl<C: Clock> PgStore<C> {
         &self,
         tenant: TenantId,
         deadline: Deadline,
-        fault: Option<Fault>,
         operation: F,
     ) -> Result<T, E>
     where
@@ -167,7 +108,6 @@ impl<C: Clock> PgStore<C> {
             &progress,
             self.transact_inner(
                 tenant,
-                fault,
                 &progress,
                 &budget,
                 |connection, progress, _| operation(connection, progress),
@@ -179,7 +119,6 @@ impl<C: Clock> PgStore<C> {
     pub(crate) async fn transact_inner<T, E, F, B>(
         &self,
         tenant: TenantId,
-        _fault: Option<Fault>,
         progress: &Progress,
         budget: &B,
         operation: F,
@@ -195,8 +134,6 @@ impl<C: Clock> PgStore<C> {
             ) -> futures::future::BoxFuture<'a, Result<T, E>>
             + Send,
     {
-        #[cfg(feature = "integration")]
-        let fault = _fault;
         budget()?;
         let mut lease = Lease {
             connection: self.pool.acquire().await.map_err(sql_error)?,
@@ -210,52 +147,26 @@ impl<C: Clock> PgStore<C> {
             .map_err(sql_error)?;
         let result = async {
             self.setup(&mut tx, tenant, budget()?).await?;
-            #[cfg(feature = "integration")]
-            crate::transaction::watchdog_fault(&mut tx, fault.as_ref()).await?;
             budget()?;
             let result = operation(&mut tx, progress, budget).await;
             budget()?;
-            #[cfg(feature = "integration")]
-            let result =
-                crate::transaction::after_write_fault(&mut tx, fault.as_ref(), result).await;
             result
         }
         .await;
-        #[cfg(feature = "integration")]
-        let result = Fault::before_settlement(fault.as_ref(), result);
         match result {
             Ok(value) => {
                 progress.set(Stage::Effects);
-                #[cfg(feature = "integration")]
-                if matches!(fault, Some(Fault::CommitPending)) {
-                    std::future::pending::<()>().await;
-                }
                 tx.commit()
                     .await
                     .map_err(|e| Error::provider(ErrorKind::CommitUnknown, e))?;
-                #[cfg(feature = "integration")]
-                if matches!(
-                    fault,
-                    Some(Fault::CommitAckLost | Fault::CommitAckAndReadLost)
-                ) {
-                    return Err(Error::new(ErrorKind::CommitUnknown).into());
-                }
                 lease.settled = true;
                 Ok(value)
             }
             Err(error) => {
                 progress.set(Stage::Rollback);
-                #[cfg(feature = "integration")]
-                if let Some(Fault::RollbackPending(entered)) = fault {
-                    Fault::hold_rollback(entered).await;
-                }
                 tx.rollback()
                     .await
                     .map_err(|e| Error::provider(ErrorKind::RollbackFailed, e))?;
-                #[cfg(feature = "integration")]
-                if matches!(fault, Some(Fault::RollbackAckLost)) {
-                    return Err(Error::new(ErrorKind::RollbackFailed).into());
-                }
                 lease.settled = true;
                 // The original failure is now backed by an acknowledged rollback.
                 progress.set(Stage::Waiting);
@@ -267,12 +178,11 @@ impl<C: Clock> PgStore<C> {
         &self,
         input: &VerifiedBatch,
         deadline: Deadline,
-        fault: Option<Fault>,
     ) -> Result<ReceiveOutcome, Error> {
         let input_scope = input.scope().clone();
         let batch = input.batch().clone();
         let fingerprint = input.fingerprint();
-        self.transact(input.scope().tenant(),deadline,fault,move |connection,progress|Box::pin(async move{
+        self.transact(input.scope().tenant(),deadline,move |connection,progress|Box::pin(async move{
             if let Some(outcome)=read(connection,&input_scope,batch.id()).await?.retry(&batch, &fingerprint)? {return Ok(outcome);}
             let row=sqlx::query("SELECT state,policy FROM rss_observation.lock_stream($1)").bind(input_scope.encode()?).fetch_one(&mut *connection).await.map_err(sql_error)?;
             // A concurrent exact retry may have committed while we waited for the stream lock.
@@ -301,15 +211,12 @@ impl<C: Clock> ObservationStore for PgStore<C> {
         let scope = grant.scope().encode()?;
         let policy = policy.encode()?;
         let initial = State::initial().encode()?;
-        let fault = self.take_fault();
-        let readback_lost = fault.as_ref().is_some_and(Fault::hides_readback);
         let encoded_scope = scope.clone();
         let encoded_policy = policy.clone();
         let result: Result<u64, Error> = self
             .transact(
                 grant.scope().tenant(),
                 deadline,
-                fault,
                 move |connection, progress| {
                     Box::pin(async move {
                         progress.set(Stage::Effects);
@@ -329,8 +236,8 @@ impl<C: Clock> ObservationStore for PgStore<C> {
             )
             .await;
         match result {
-            Err(error) if error.kind() == ErrorKind::CommitUnknown && !readback_lost => {
-                let found=self.transact(grant.scope().tenant(),deadline,None,move |connection,_|Box::pin(async move {
+            Err(error) if error.kind() == ErrorKind::CommitUnknown => {
+                let found=self.transact(grant.scope().tenant(),deadline,move |connection,_|Box::pin(async move {
                     let revision:Option<String>=sqlx::query_scalar("SELECT activation_revision::text FROM rss_observation.streams WHERE tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid AND scope=$1 AND activation_previous IS NOT DISTINCT FROM $2::numeric AND policy::jsonb=$3::jsonb")
                         .bind(scope).bind(expected.map(|n|n.to_string())).bind(policy).fetch_optional(connection).await.map_err(sql_error)?;
                     revision.map(|r|r.parse::<u64>().map_err(|_|Error::new(ErrorKind::Invariant))).transpose()
@@ -354,7 +261,6 @@ impl<C: Clock> ObservationStore for PgStore<C> {
         self.transact(
             grant.scope().tenant(),
             deadline,
-            self.take_fault(),
             move |connection, progress| {
                 Box::pin(async move {
                     progress.set(Stage::Effects);
@@ -376,9 +282,7 @@ impl<C: Clock> ObservationStore for PgStore<C> {
         input: &VerifiedBatch,
         deadline: Deadline,
     ) -> Result<ReceiveOutcome, Error> {
-        let fault = self.take_fault();
-        let readback_lost = fault.as_ref().is_some_and(Fault::hides_readback);
-        match self.receive_once(input, deadline, fault).await {
+        match self.receive_once(input, deadline).await {
             // A retry may have seen Missing before it queued behind the original
             // receive and a concurrent retirement. Recheck the durable identity.
             Err(error)
@@ -387,16 +291,12 @@ impl<C: Clock> ObservationStore for PgStore<C> {
                     ErrorKind::CommitUnknown | ErrorKind::StaleEpoch
                 ) =>
             {
-                if readback_lost {
-                    return Err(error);
-                }
                 let scope = input.scope().clone();
                 let id = input.batch().id().clone();
                 let found = self
                     .transact(
                         input.scope().tenant(),
                         deadline,
-                        None,
                         move |connection, _| {
                             Box::pin(async move { read(connection, &scope, &id).await })
                         },
@@ -427,7 +327,6 @@ impl<C: Clock> ObservationStore for PgStore<C> {
         self.transact(
             grant.scope().tenant(),
             deadline,
-            self.take_fault(),
             move |connection, _| {
                 Box::pin(async move {
                     let row: Option<(Vec<u8>, i64, Option<String>, bool)> = sqlx::query_as(
@@ -461,7 +360,7 @@ impl<C: Clock> ObservationStore for PgStore<C> {
     }
     async fn state(&self, grant: &ReadGrant, deadline: Deadline) -> Result<State, Error> {
         let scope = grant.scope().encode()?;
-        self.transact(grant.scope().tenant(),deadline,None,move |connection,_|Box::pin(async move{
+        self.transact(grant.scope().tenant(),deadline,move |connection,_|Box::pin(async move{
             let raw:Option<String>=sqlx::query_scalar("SELECT state FROM rss_observation.streams WHERE scope=$1 AND tenant_id=nullif(current_setting('rss.tenant_id',true),'')::uuid").bind(scope).fetch_optional(connection).await.map_err(sql_error)?;
             durable(State::decode(&raw.ok_or(ErrorKind::UnknownStream)?))
         })).await
@@ -545,9 +444,7 @@ pub(crate) fn restore(row: PgRow, scope: &Scope, id: &Id) -> Result<(Record, [u8
             verified,
         ))
     };
-    #[cfg(all(feature = "projection", feature = "integration"))]
-    let result = crate::read_profile::measure(restore);
-    #[cfg(not(all(feature = "projection", feature = "integration")))]
+    
     let result = restore();
     result.map_err(|e| Error::provider(ErrorKind::Invariant, e))
 }

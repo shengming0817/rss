@@ -107,7 +107,6 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
                 self.store
                     .transact_inner(
                         self.grant.tenant(),
-                        self.store.take_fault(),
                         &progress,
                         &budget,
                         |connection, _, budget| operation(connection, budget),
@@ -164,10 +163,6 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
                     .fetch_optional(connection)
                     .await
                     .map_err(sql_error)?;
-                #[cfg(feature = "integration")]
-                if let Some(row) = &row {
-                    crate::read_profile::row(row);
-                }
                 resolve_row(row, &event)
             })
         })
@@ -220,8 +215,6 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
                 let mut remaining = limit.payload_bytes() as usize;
                 while let Some(row) = rows.try_next().await.map_err(sql_error)? {
                     budget()?;
-                    #[cfg(feature = "integration")]
-                    crate::read_profile::row(&row);
                     let floor: i64 = row.try_get("expired_through").map_err(sql_error)?;
                     if after.map_or(0, |p| p.get() as i64) < floor {
                         return Err(expired(position(floor)?));
@@ -260,8 +253,6 @@ impl<C: Clock, M: Send + Sync> PgSource<C, M> {
                 Ok(ReadPage::Events(events))
             })
         });
-        #[cfg(feature = "integration")]
-        let operation = crate::read_profile::page(operation);
         operation.await
     }
 }

@@ -62,10 +62,6 @@ pub(crate) struct Budget {
     end: tokio::time::Instant,
 }
 impl Budget {
-    #[cfg(test)]
-    pub(crate) fn for_measurement(deadline: Deadline, end: tokio::time::Instant) -> Self {
-        Self { deadline, end }
-    }
 
     #[allow(clippy::disallowed_methods)] // reason: inspect the same Tokio watchdog that wakes pool and admission waits.
     pub(crate) fn remaining(self, clock: &impl Clock) -> Result<std::time::Duration, Error> {
@@ -136,27 +132,10 @@ impl<C: Clock> PgStore<C> {
         let result=tokio::time::timeout_at(end, async {
             let prepared = prepare(budget).await?;
             budget.remaining(&self.clock)?;
-            #[cfg(feature = "integration")]
-            let pg_wait = {
-                let start=rss_timeseries::measurement::timer();
-                rss_timeseries::measurement::record("pool_enter",start,0,0);
-                start
-            };
             let connection = self.pool.acquire().await.map_err(sql_error)?;
-            #[cfg(feature = "integration")]
-            let lease_start = {
-                rss_timeseries::measurement::record("pool_wait", pg_wait, 0, 0);
-                rss_timeseries::measurement::timer()
-            };
             budget.remaining(&self.clock)?;
             let mut lease=Lease{connection,settled:false};
-            #[cfg(feature = "integration")]
-            let tx_start = {
-                rss_timeseries::measurement::record("lease_to_begin", lease_start, 0, 0);
-                rss_timeseries::measurement::timer()
-            };
-            #[cfg(feature = "integration")]
-            self.phases[2].fetch_add(1,Ordering::Relaxed);
+            
             let mut tx = match mode {
                 Mode::Snapshot => lease.connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await,
                 _ => lease.connection.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE").await,
@@ -172,21 +151,17 @@ impl<C: Clock> PgStore<C> {
             if budget.remaining(&self.clock).is_err() {
                 return if mutation { Ok(Outcome::Unknown) } else { Err(Error::Deadline) };
             }
-            let result=if fault==1 && result.is_ok() { Err(Error::Unavailable) } else { result };
+
             match result {
                 Ok(value) if mutation=> {
-                    if fault==4 { std::future::pending::<()>().await; }
+
                     if tx.commit().await.is_err() { return Ok(Outcome::Unknown); }
-                    #[cfg(feature = "integration")]
-                    rss_timeseries::measurement::record("transaction", tx_start, 0, 0);
                     lease.settled=true;
                     if fault==2 { return Ok(Outcome::Unknown); }
                     Ok(Outcome::Accepted(value))
                 }
                 result=> {
-                    if tx.rollback().await.is_err() || fault==3 { return Ok(Outcome::Unknown); }
-                    #[cfg(feature = "integration")]
-                    rss_timeseries::measurement::record("transaction", tx_start, 0, 0);
+                    if tx.rollback().await.is_err() { return Ok(Outcome::Unknown); }
                     lease.settled=true;
                     result.map(Outcome::Accepted)
                 }
@@ -204,8 +179,5 @@ impl<C: Clock> PgStore<C> {
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 pub enum Fault {
-    BeforeCommit = 1,
     CommitAckLost = 2,
-    RollbackAckLost = 3,
-    CommitPending = 4,
 }

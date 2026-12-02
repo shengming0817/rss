@@ -50,13 +50,9 @@ struct Waiter {
     bypassed: bool,
     granted: Arc<AtomicBool>,
     ready: oneshot::Sender<Granted>,
-    #[cfg(feature = "integration")]
-    session: rss_timeseries::measurement::Session,
 }
 
 struct Granted {
-    #[cfg(feature = "integration")]
-    at: Option<rss_timeseries::measurement::Started>,
 }
 
 pub(crate) struct Permit {
@@ -65,8 +61,6 @@ pub(crate) struct Permit {
     queued: Option<(u64, Arc<AtomicBool>)>,
     capacity: Capacity,
     weight: u32,
-    #[cfg(feature = "integration")]
-    session: rss_timeseries::measurement::Session,
 }
 
 type Wake = Vec<(oneshot::Sender<Granted>, Granted)>;
@@ -95,19 +89,10 @@ impl Capacity {
     fn grant(
         state: &mut State,
         weight: u32,
-        #[cfg(feature = "integration")] session: rss_timeseries::measurement::Session,
     ) -> Granted {
         state.slots -= 1;
         state.bytes -= weight;
-        #[cfg(feature = "integration")]
-        session.update(|r| {
-            r.granted_batches += 1;
-            r.reserved_bytes += weight as usize;
-            r.peak_reserved_bytes = r.peak_reserved_bytes.max(r.reserved_bytes);
-        });
         Granted {
-            #[cfg(feature = "integration")]
-            at: session.capacity(state.slots, state.bytes, state.waiting.len()),
         }
     }
     // At most one fitting successor may pass a byte-blocked head. A cancellation
@@ -137,8 +122,6 @@ impl Capacity {
                 let grant = Self::grant(
                     state,
                     waiter.weight,
-                    #[cfg(feature = "integration")]
-                    waiter.session,
                 );
                 waiter.granted.store(true, Ordering::Relaxed);
                 grants.push((waiter.ready, grant));
@@ -152,12 +135,7 @@ impl Capacity {
             .await
     }
     async fn acquire_weight(&self, weight: u32) -> Result<Permit, Error> {
-        #[cfg(feature = "integration")]
-        let start = rss_timeseries::measurement::timer();
-        #[cfg(feature = "integration")]
-        let queued_at;
-        #[cfg(feature = "integration")]
-        let session = rss_timeseries::measurement::Session::detailed();
+        
         let (mut permit, received) = {
             let mut state = self.lock();
             if state.closed {
@@ -176,20 +154,14 @@ impl Capacity {
                     _ => false,
                 };
             if immediate {
-                #[cfg(feature = "integration")]
-                rss_timeseries::measurement::record("permit_wait", start, weight as usize, 0);
                 Self::grant(
                     &mut state,
                     weight,
-                    #[cfg(feature = "integration")]
-                    session,
                 );
                 return Ok(Permit {
                     capacity: self.clone(),
                     weight,
                     queued: None,
-                    #[cfg(feature = "integration")]
-                    session,
                 });
             }
             if state.waiting.len() >= state.max_waiters as usize {
@@ -207,32 +179,19 @@ impl Capacity {
                     bypassed: false,
                     ready,
                     granted: granted.clone(),
-                    #[cfg(feature = "integration")]
-                    session,
                 },
             );
-            #[cfg(feature = "integration")]
-            {
-                queued_at = session.capacity(state.slots, state.bytes, state.waiting.len());
-            }
             (
                 Permit {
                     capacity: self.clone(),
                     weight,
                     queued: Some((id, granted)),
-                    #[cfg(feature = "integration")]
-                    session,
                 },
                 rx,
             )
         };
         let _grant = received.await.map_err(|_| Error::Unavailable)?;
         permit.queued = None;
-        #[cfg(feature = "integration")]
-        {
-            session.preparation_wait(weight, queued_at, _grant.at);
-            rss_timeseries::measurement::record("permit_wait", start, weight as usize, 0);
-        }
         Ok(permit)
     }
 
@@ -240,14 +199,6 @@ impl Capacity {
         let waiting = {
             let mut state = self.lock();
             state.closed = true;
-            #[cfg(feature = "integration")]
-            if !state.waiting.is_empty() {
-                rss_timeseries::measurement::Session::detailed().capacity(
-                    state.slots,
-                    state.bytes,
-                    0,
-                );
-            }
             (
                 std::mem::take(&mut state.waiting),
                 std::mem::take(&mut state.weights),
@@ -256,11 +207,6 @@ impl Capacity {
         drop(waiting);
     }
 
-    #[cfg(feature = "integration")]
-    pub(crate) fn available(&self) -> (usize, usize) {
-        let state = self.lock();
-        (state.slots as usize, state.bytes as usize)
-    }
 }
 
 impl Drop for Permit {
@@ -280,9 +226,6 @@ impl Drop for Permit {
                     .is_some_and(|(first, _)| first == id);
                 removed = state.waiting.remove(id);
                 state.weights.set(*id, None);
-                #[cfg(feature = "integration")]
-                self.session
-                    .capacity(state.slots, state.bytes, state.waiting.len());
                 if !was_head {
                     drop(state);
                     drop(removed);
@@ -292,15 +235,6 @@ impl Drop for Permit {
                 removed = None;
                 state.slots += 1;
                 state.bytes += self.weight;
-                #[cfg(feature = "integration")]
-                {
-                    self.session.update(|r| {
-                        r.reserved_bytes -= self.weight as usize;
-                        r.granted_batches -= 1;
-                    });
-                    self.session
-                        .capacity(state.slots, state.bytes, state.waiting.len());
-                }
             }
             Capacity::dispatch(&mut state)
         };

@@ -22,7 +22,7 @@ schema 变更必须停流并重新准入，空发现不重新扫描 catalog。�
 构造时的准入失败发生在 claim/业务回调前。若 claim SQL 或行转换失败，整批事务回滚，不返回部分成功 claim；
 提交或回滚结果未知仍按原结算类别处理。worker 对 `StorageContract`、`Invariant` 和 `InvalidInput`
 扫描错误直接返回，不热重试，也不自动跳过、删除或隔离目标。外部 owner 修复数据及规范约束后，
-消费方重新构造所需 store 并重启 worker；正常邻接目标和后续扫描的恢复由真实 PG suite 验证。
+消费方重新构造所需 store 并重启 worker。
 
 计数耗尽是明确限制：schema 允许 `epoch=i64::MAX`，下一次批量 claim 的自增溢出返回
 `InvalidInput`，整批回滚并阻断该 scope 的 worker，其他租户的独立 scope 仍可执行。
@@ -56,7 +56,7 @@ schema 变更必须停流并重新准入，空发现不重新扫描 catalog。�
 
 ## 验证
 
-`cargo test -p rss-reconcile`；真实 provider 运行 `make ci CI_PART=tests CI_FILTER='package(=reconcile-postgres-integration)'`（Docker、PostgreSQL TLS fixture）。该 suite 包含真实 COMMIT/ROLLBACK I/O 期间终止 backend、关闭取消/超时的行为证明，以及由父测试启动并 kill 的 worker 子进程；子测试单独标记 ignored，不代表恢复场景跳过。
+`cargo test -p rss-reconcile`；真实 provider 运行 `make ci CI_PART=tests CI_FILTER='package(=reconcile-postgres-integration)'`（Docker、PostgreSQL TLS fixture）。
 
 `python3 hack/reconcile-package-proof.py --source` 验证独立源码 consumer 的解析与运行，包括 core-only、默认 PostgreSQL 和消息组合。candidate workflow 验证同提交上传 artifact 的 hash 与版本。
 

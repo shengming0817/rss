@@ -167,9 +167,7 @@ application role grants and read-model migrations remain separate.
 
 ## Evidence and sources
 
-T2 lives in `projection-postgres-integration`: concurrent append, stale epoch, duplicate/conflict,
-RLS/ACL, replay, commit ACK loss, transaction timeout and real worker-process kill/recovery.
-`integration` exposes settlement faults only; defaults are empty. Package artifacts are consumed
+The public consumer runs with a restricted PostgreSQL login. Package artifacts are consumed
 outside the workspace by `hack/projection-package-proof.py`.
 
 ref: baseline/pre-community-core-20260902 adapters/postgres/src/projection_worker/checkpoint.rs@5b63e10
