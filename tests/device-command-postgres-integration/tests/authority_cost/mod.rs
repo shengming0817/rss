@@ -75,7 +75,6 @@ async fn takeover_under_fixed_load() -> Result<()> {
         !loads.is_empty() && loads.len() <= 6 && loads.iter().all(|n| (0..=1024).contains(n)),
         "expected 1..6 loads of 0..1024 active commands"
     );
-    let mut samples = Vec::new();
     run(async |db| {
         let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
             .fetch_one(&db.owner)
@@ -97,42 +96,12 @@ async fn takeover_under_fixed_load() -> Result<()> {
                     "active": n, "contended": contended, "result": metrics,
                 });
                 println!("{sample}");
-                samples.push(sample);
             }
         }
         caller.runtime.close().await;
         Ok(())
     })
-    .await?;
-    if let Some(dir) = std::env::var_os("CI_ARTIFACTS") {
-        let root = std::process::Command::new("/usr/bin/git")
-            .args(["rev-parse", "--show-toplevel"])
-            .output()?;
-        ensure!(root.status.success(), "cannot resolve measurement checkout");
-        let root = std::path::Path::new(std::str::from_utf8(&root.stdout)?.trim());
-        let dir = root.join(dir);
-        let manifest: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("build/manifest.json"))?)?;
-        let candidate = manifest["plan"]["sha"]
-            .as_str()
-            .context("missing archive revision")?;
-        let receipts = root.join(".local-ci-runs/device-command-authority");
-        std::fs::create_dir_all(&receipts)?;
-        let run_id = std::env::var("RSS_TEST_RUN_ID")?;
-        ensure!(
-            run_id.starts_with("rss-")
-                && run_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid launcher run ID"
-        );
-        let target = receipts.join(format!("{candidate}-{run_id}.json"));
-        let data = json!({"candidate":candidate,"samples":samples});
-        let file = std::fs::File::create_new(&target)?;
-        serde_json::to_writer_pretty(file, &data)?;
-        println!("authority measurement receipt {}", target.display());
-    }
-    Ok(())
+    .await
 }
 
 async fn sample(

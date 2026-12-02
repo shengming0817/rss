@@ -140,14 +140,16 @@ command counts and supersession page size explicitly. For PostgreSQL 17.6 and pa
 
 ```sh
 export CI_MEASUREMENT='{"baseline":"<40-hex-comparison-commit>","load":{"active":[0,1,64,65,256,1024]},"configuration":{"pg_version_num":170006,"page_size":64}}'
-NEXTEST_SUCCESS_OUTPUT=immediate make ci CI_PART=tests \
-  CI_FILTER='package(=device-command-postgres-integration) and test(=authority_cost::takeover_under_fixed_load)'
+python3 tests/device-command-postgres-integration/compare_authority.py --ci \
+  --output .local-ci-runs/authority-ci-01
 ```
 
-Each successful CI invocation saves the candidate SHA and per-load samples in a new
-`.local-ci-runs/device-command-authority/<candidate>-<launcher-run-id>.json` under the checkout.
-This receipt survives rerunning the same CI artifact directory. To measure a revision that
-predates this harness, set the same `CI_MEASUREMENT` as above and run:
+This runs the explicit `make ci CI_PART=tests` measurement on the current checkout. The
+exporter verifies the successful provider verdict against the exact build manifest, then
+saves both and a `measurement.json` containing the candidate, archive digest, executed
+binary and test name, Cargo arguments, resolved features, target platforms and samples.
+
+To measure a revision that predates this harness, use the same `CI_MEASUREMENT` and run:
 
 ```sh
 python3 tests/device-command-postgres-integration/compare_authority.py \
@@ -155,5 +157,6 @@ python3 tests/device-command-postgres-integration/compare_authority.py \
 ```
 
 Choose a new output directory. The comparison runs the candidate's test code with each
-revision's production libraries and external dependency pins on the same host, validates every
+revision's production libraries. It fetches dependencies under each original lockfile,
+checks external versions and checksums after overlaying the harness, and runs both revisions on the same host. It validates every
 requested sample and retains separate baseline and candidate JSON and process logs.
