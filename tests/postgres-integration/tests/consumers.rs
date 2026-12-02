@@ -76,10 +76,13 @@ async fn with_postgres(
 #[tokio::test]
 async fn provider_consumer() -> anyhow::Result<()> {
     with_postgres("provider-consumer", async |fixture, network, owner| {
-    sqlx::raw_sql("GRANT SELECT,INSERT,UPDATE,DELETE ON rss_transactional_messaging.inbox TO tmsg_runtime; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),rss_transactional_messaging.next_outbox_wakeup(uuid,text),rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO tmsg_runtime;").execute(owner).await?;
-        let broker = tokio::time::timeout(Duration::from_secs(300), testkit::rabbitmq_tls(
-            examples::ROUTE, testkit::NetworkAttachment { network: network.name(), dns_name: "example-broker" },
-        )).await.context("RabbitMQ fixture preparation timed out")??;
+        let broker = tokio::time::timeout(Duration::from_secs(300), async {
+            sqlx::raw_sql("GRANT SELECT,INSERT,UPDATE,DELETE ON rss_transactional_messaging.inbox TO tmsg_runtime; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),rss_transactional_messaging.next_outbox_wakeup(uuid,text),rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO tmsg_runtime;").execute(owner).await?;
+            testkit::rabbitmq_tls(
+                examples::ROUTE,
+                testkit::NetworkAttachment { network: network.name(), dns_name: "example-broker" },
+            ).await
+        }).await.context("provider fixture preparation timed out")??;
         tokio::time::timeout(Duration::from_secs(180), examples::run(fixture, &broker, owner))
             .await.context("provider consumer behavior timed out")?
     }).await
