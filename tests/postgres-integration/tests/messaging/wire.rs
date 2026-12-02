@@ -26,21 +26,30 @@ async fn scenario(db: &Db) -> Result<()> {
     .bind(&vector["frames"])
     .fetch_one(&db.writer)
     .await?;
+    append_and_replay(db, &bytes).await?;
+    verify_claim(db, &bytes, &vector).await
+}
+
+async fn append_and_replay(db: &Db, bytes: &[u8]) -> Result<()> {
     let mut tx = db.writer.begin().await?;
     prepare(&mut tx, "sql-wire", "ключ").await?;
-    assert_eq!(append(&mut tx, &bytes, None).await?, "inserted");
+    assert_eq!(append(&mut tx, bytes, None).await?, "inserted");
     tx.commit().await?;
     let mut tx = db.writer.begin().await?;
     prepare(&mut tx, "sql-wire", "ключ").await?;
     assert_eq!(
-        append(&mut tx, &bytes, Some("transport-only")).await?,
+        append(&mut tx, bytes, Some("transport-only")).await?,
         "already_present"
     );
-    let mut drift = bytes.clone();
+    let mut drift = bytes.to_vec();
     *drift.last_mut().context("missing payload")? ^= 1;
     assert_eq!(append(&mut tx, &drift, None).await?, "conflict");
     tx.rollback().await?;
-    let mut malformed = bytes.clone();
+    reject_malformed_replay(db, bytes).await
+}
+
+async fn reject_malformed_replay(db: &Db, bytes: &[u8]) -> Result<()> {
+    let mut malformed = bytes.to_vec();
     malformed.push(0);
     let mut tx = db.writer.begin().await?;
     prepare(&mut tx, "sql-wire", "ключ").await?;
@@ -53,6 +62,10 @@ async fn scenario(db: &Db) -> Result<()> {
         Some("22023")
     );
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn verify_claim(db: &Db, bytes: &[u8], vector: &serde_json::Value) -> Result<()> {
     let stored:String=sqlx::query_scalar("SELECT encode(fingerprint,'hex') FROM rss_transactional_messaging.outbox WHERE message_id='wire-complete'").fetch_one(&db.writer).await?;
     assert_eq!(Some(stored.as_str()), vector["sha256"].as_str());
     let bound = binding(1)?;

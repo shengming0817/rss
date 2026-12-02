@@ -47,11 +47,15 @@ async fn scenario(db: &Db) -> Result<()> {
         .context("SQL decoder accepted an oversized key")?;
     assert_eq!(sqlstate(&err).as_deref(), Some("22023"));
     tx.rollback().await?;
+    settlement_group_limits(db, &valid, &long).await
+}
+
+async fn settlement_group_limits(db: &Db, valid: &str, long: &str) -> Result<()> {
     let mut conn = db.worker.acquire().await?;
     let (seq,token,until):(i64,String,i64)=sqlx::query_as("SELECT seq,lease_token::text,(extract(epoch FROM lease_until)*1000000)::bigint FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,1,60000)")
             .bind(TENANT).fetch_one(&mut *conn).await?;
     // A valid group reaches the receipt check; invalid groups fail at the UTF-8 boundary.
-    for (group, expected) in [(&valid, "PZ005"), (&long, "22023")] {
+    for (group, expected) in [(valid, "PZ005"), (long, "22023")] {
         let err = local_settlement(&mut conn, seq, &token, until, group)
             .await
             .err()

@@ -14,7 +14,13 @@ async fn scenario(db: &Db) -> Result<()> {
     for bound in [first, second] {
         seed(db, "shared", None, bound).await?;
     }
-    for bound in [first, second] {
+    seed_inbox(db, [first, second]).await?;
+    visible_rows(db, [first, second]).await?;
+    role_permissions(db).await
+}
+
+async fn seed_inbox(db: &Db, tenants: [ExecutionBinding; 2]) -> Result<()> {
+    for bound in tenants {
         let mut tx = db.worker.begin().await?;
         sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
             .bind(bound.tenant().to_string())
@@ -25,29 +31,34 @@ async fn scenario(db: &Db) -> Result<()> {
             .bind(bound.tenant().to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
     }
-    for pool in [&db.writer, &db.worker] {
-        for bound in [first, second] {
+    Ok(())
+}
+
+async fn visible_rows(db: &Db, tenants: [ExecutionBinding; 2]) -> Result<()> {
+    const OUTBOX: &str =
+        "SELECT tenant_id::text FROM rss_transactional_messaging.outbox WHERE message_id='shared'";
+    const INBOX: &str =
+        "SELECT tenant_id::text FROM rss_transactional_messaging.inbox WHERE message_id='shared'";
+    for (pool, query) in [
+        (&db.writer, OUTBOX),
+        (&db.worker, OUTBOX),
+        (&db.worker, INBOX),
+    ] {
+        for bound in tenants {
             let mut tx = pool.begin().await?;
             sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
                 .bind(bound.tenant().to_string())
                 .execute(&mut *tx)
                 .await?;
-            let visible:Vec<String>=sqlx::query_scalar("SELECT tenant_id::text FROM rss_transactional_messaging.outbox WHERE message_id='shared'").fetch_all(&mut *tx).await?;
+            let visible: Vec<String> = sqlx::query_scalar(query).fetch_all(&mut *tx).await?;
             assert_eq!(visible, [bound.tenant().to_string()]);
             tx.rollback().await?;
         }
     }
-    for bound in [first, second] {
-        let mut tx = db.worker.begin().await?;
-        sqlx::query("SELECT set_config('rss.tenant_id',$1,true)")
-            .bind(bound.tenant().to_string())
-            .execute(&mut *tx)
-            .await?;
-        let visible: Vec<String> = sqlx::query_scalar("SELECT tenant_id::text FROM rss_transactional_messaging.inbox WHERE message_id='shared'")
-            .fetch_all(&mut *tx).await?;
-        assert_eq!(visible, [bound.tenant().to_string()]);
-        tx.rollback().await?;
-    }
+    Ok(())
+}
+
+async fn role_permissions(db: &Db) -> Result<()> {
     let claim =
         "SELECT seq FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,1,10000)";
     let mismatch = sqlx::query(claim)
@@ -75,14 +86,12 @@ async fn scenario(db: &Db) -> Result<()> {
     );
     let producer_access:bool = sqlx::query_scalar("SELECT has_function_privilege(current_user,'rss_transactional_messaging.append_outbox(bytea,jsonb)','EXECUTE')").fetch_one(&db.worker).await?;
     assert!(!producer_access);
-    let error = sqlx::query(
-        "SELECT seq FROM rss_transactional_messaging.claim_outbox($1::uuid,'orders',1,1,10000)",
-    )
-    .bind(TENANT)
-    .fetch_all(&db.writer)
-    .await
-    .err()
-    .context("producer could claim")?;
+    let error = sqlx::query(claim)
+        .bind(TENANT)
+        .fetch_all(&db.writer)
+        .await
+        .err()
+        .context("producer could claim")?;
     assert_eq!(
         error.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("42501")

@@ -25,43 +25,11 @@ async fn scenario(db: &Db) -> Result<()> {
         budget()?,
     )?
     .with_scan_budget(PgOutboxScanBudget::new(1)?);
-    let mut held = db.owner.begin().await?;
-    sqlx::query(
-        "SELECT seq FROM rss_transactional_messaging.outbox WHERE message_id='hot-head' FOR UPDATE",
-    )
-    .fetch_one(&mut *held)
-    .await?;
-    let mut lock = Some(held);
-    for expected in ["cold", "hot-head", "hot-tail"] {
-        let mut found = None;
-        for _ in 0..8 {
-            let batch = store
-                .claim_partition_heads(bound, NonZeroUsize::MIN, deadline()?)
-                .await
-                .into_result()?;
-            if batch.is_empty() {
-                assert_ne!(
-                    batch.scan_progress(),
-                    OutboxScanProgress::Complete,
-                    "unsettled eligible work was lost"
-                );
-            } else {
-                found = batch.into_iter().next();
-                break;
-            }
-        }
-        let claim = found.context("eligible head starved")?;
-        assert_eq!(
-            PgOutboxStore::<()>::message(&claim).message_id().as_str(),
-            expected
-        );
-        store
-            .settle(claim, OutboxSettlement::Published(()), deadline()?)
-            .await
-            .into_result()?;
-        if expected == "cold" {
-            lock.take().context("missing held head")?.rollback().await?;
-        }
+    let held = lock_hot_head(db).await?;
+    publish_next(&store, bound, "cold").await?;
+    held.rollback().await?;
+    for expected in ["hot-head", "hot-tail"] {
+        publish_next(&store, bound, expected).await?;
     }
     let final_batch = store
         .claim_partition_heads(bound, NonZeroUsize::MIN, deadline()?)
@@ -76,4 +44,48 @@ async fn scenario(db: &Db) -> Result<()> {
     assert_eq!(published, 3);
     runtime.close().await;
     Ok(())
+}
+
+async fn publish_next(
+    store: &PgOutboxStore<()>,
+    bound: rss_transactional_messaging::fence::ExecutionBinding,
+    expected: &str,
+) -> Result<()> {
+    let mut found = None;
+    for _ in 0..8 {
+        let batch = store
+            .claim_partition_heads(bound, NonZeroUsize::MIN, deadline()?)
+            .await
+            .into_result()?;
+        if batch.is_empty() {
+            assert_ne!(
+                batch.scan_progress(),
+                OutboxScanProgress::Complete,
+                "unsettled eligible work was lost"
+            );
+        } else {
+            found = batch.into_iter().next();
+            break;
+        }
+    }
+    let claim = found.context("eligible head starved")?;
+    assert_eq!(
+        PgOutboxStore::<()>::message(&claim).message_id().as_str(),
+        expected
+    );
+    store
+        .settle(claim, OutboxSettlement::Published(()), deadline()?)
+        .await
+        .into_result()?;
+    Ok(())
+}
+
+async fn lock_hot_head(db: &Db) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut held = db.owner.begin().await?;
+    sqlx::query(
+        "SELECT seq FROM rss_transactional_messaging.outbox WHERE message_id='hot-head' FOR UPDATE",
+    )
+    .fetch_one(&mut *held)
+    .await?;
+    Ok(held)
 }

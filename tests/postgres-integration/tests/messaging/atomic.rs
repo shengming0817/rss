@@ -112,6 +112,10 @@ async fn rollback_and_reject(db: &Db) -> Result<()> {
     assert_eq!(outcome.status(), Status::InfrastructureTransient);
     assert!(cleanup.is_none());
     assert_eq!(state(db, "callback").await?, (0, None, "pending".into()));
+    reject_after_retry(db, bound).await
+}
+
+async fn reject_after_retry(db: &Db, bound: ExecutionBinding) -> Result<()> {
     sqlx::query("UPDATE rss_transactional_messaging.outbox SET retry_after=clock_timestamp() WHERE message_id='callback'").execute(&db.owner).await?;
     let rejected = projection(
         db,
@@ -136,65 +140,78 @@ async fn leases(db: &Db, id: &str) -> Result<(i64, i64)> {
     Ok(sqlx::query_as("SELECT (extract(epoch FROM o.lease_until)*1000000)::bigint,(extract(epoch FROM i.lease_until)*1000000)::bigint
         FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.message_id=$1").bind(id).fetch_one(&db.owner).await?)
 }
-#[tokio::test]
-async fn in_flight_effect_requires_both_live_leases() -> Result<()> {
-    run(Encoding::Utf8, renew_and_lose).await
-}
-
 const EXPIRE_OUTBOX: &str = "UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id=$1";
 const EXPIRE_INBOX: &str = "UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id=$1";
 
-async fn renew_and_lose(db: &Db) -> Result<()> {
+#[tokio::test]
+async fn in_flight_effect_renews_both_leases() -> Result<()> {
+    run(Encoding::Utf8, async |db| {
+        observe_lease(db, None, Status::Committed).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn expired_source_rolls_back_terminal_writes() -> Result<()> {
+    run(Encoding::Utf8, async |db| {
+        observe_lease(db, Some(EXPIRE_OUTBOX), Status::InfrastructureTransient).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn expired_inbox_fences_the_in_flight_effect() -> Result<()> {
+    run(Encoding::Utf8, async |db| {
+        observe_lease(db, Some(EXPIRE_INBOX), Status::Fenced).await
+    })
+    .await
+}
+
+async fn observe_lease(db: &Db, expiry: Option<&'static str>, expected: Status) -> Result<()> {
     let bound = binding(1)?;
+    let id = "in-flight";
     effect::table(db).await?;
-    for (id, expiry) in [
-        ("renew", None),
-        ("lost-outbox", Some(EXPIRE_OUTBOX)),
-        ("lost-inbox", Some(EXPIRE_INBOX)),
-    ] {
-        seed(db, id, None, bound).await?;
-        let gate = Arc::new(Gate::default());
-        let p = projection(
-            db,
-            bound,
-            Paused {
-                gate: gate.clone(),
-                stage: Stage::Apply,
-            },
-        )
-        .await?;
-        let observe = async {
-            if let Some(query) = expiry {
-                sqlx::query(query).bind(id).execute(&db.owner).await?;
-            } else {
-                let prior = leases(db, id).await?;
-                tokio::time::timeout(Duration::from_secs(8), async {
-                    loop {
-                        let now = leases(db, id).await?;
-                        if now.0 > prior.0 && now.1 > prior.1 {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await??;
-            }
-            gate.resume.notify_one();
-            Ok::<_, anyhow::Error>(())
-        };
-        let attempt = at_gate(&gate, one(&p, bound), observe).await?;
-        let status = attempt.into_parts().0.status();
-        if expiry.is_some() {
-            assert_eq!(status, Status::Fenced, "{id}");
-            assert_eq!(state(db, id).await?, (0, None, "publishing".into()));
+    seed(db, id, None, bound).await?;
+    let gate = Arc::new(Gate::default());
+    let p = projection(
+        db,
+        bound,
+        Paused {
+            gate: gate.clone(),
+            stage: Stage::Apply,
+        },
+    )
+    .await?;
+    let observe = async {
+        if let Some(query) = expiry {
+            sqlx::query(query).bind(id).execute(&db.owner).await?;
         } else {
-            assert_eq!(status, Status::Committed);
-            assert_eq!(
-                state(db, id).await?,
-                (1, Some("succeeded".into()), "published".into())
-            );
+            let prior = leases(db, id).await?;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let now = leases(db, id).await?;
+                    if now.0 > prior.0 && now.1 > prior.1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
         }
+        gate.resume.notify_one();
+        Ok::<_, anyhow::Error>(())
+    };
+    let attempt = at_gate(&gate, one(&p, bound), observe).await?;
+    let status = attempt.into_parts().0.status();
+    assert_eq!(status, expected);
+    if expiry.is_some() {
+        assert_eq!(state(db, id).await?, (0, None, "publishing".into()));
+    } else {
+        assert_eq!(
+            state(db, id).await?,
+            (1, Some("succeeded".into()), "published".into())
+        );
     }
     Ok(())
 }
@@ -217,6 +234,38 @@ async fn pending_commit(db: &Db) -> Result<()> {
     assert!(cleanup.is_none());
     assert!(p.resolve(&original, deadline()?).await?.is_none());
     assert_eq!(state(db, id).await?, (0, None, "publishing".into()));
+    assert_live_claim_blocks_replay(db, id, &p, bound).await?;
+    replay_after_expiry(db, id, &p, bound).await
+}
+
+async fn replay_after_expiry(
+    db: &Db,
+    id: &str,
+    p: &PgLocalProjection<Write, EphemeralKey>,
+    bound: ExecutionBinding,
+) -> Result<()> {
+    let mut tx = db.owner.begin().await?;
+    for query in [EXPIRE_OUTBOX, EXPIRE_INBOX] {
+        sqlx::query(query).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    assert_eq!(
+        one(p, bound).await?.1.into_parts().0.status(),
+        Status::Committed
+    );
+    assert_eq!(
+        state(db, id).await?,
+        (1, Some("succeeded".into()), "published".into())
+    );
+    Ok(())
+}
+
+async fn assert_live_claim_blocks_replay(
+    db: &Db,
+    id: &str,
+    p: &PgLocalProjection<Write, EphemeralKey>,
+    bound: ExecutionBinding,
+) -> Result<()> {
     let live:bool = sqlx::query_scalar("SELECT o.lease_until > clock_timestamp() AND i.lease_until > clock_timestamp()
         FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.message_id=$1")
         .bind(id).fetch_one(&db.owner).await?;
@@ -233,18 +282,5 @@ async fn pending_commit(db: &Db) -> Result<()> {
         .await?;
     tokio::pin!(stream);
     assert!(stream.next().await.is_none());
-    let mut tx = db.owner.begin().await?;
-    for query in [EXPIRE_OUTBOX, EXPIRE_INBOX] {
-        sqlx::query(query).bind(id).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    assert_eq!(
-        one(&p, bound).await?.1.into_parts().0.status(),
-        Status::Committed
-    );
-    assert_eq!(
-        state(db, id).await?,
-        (1, Some("succeeded".into()), "published".into())
-    );
     Ok(())
 }

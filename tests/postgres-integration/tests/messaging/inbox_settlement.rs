@@ -17,6 +17,10 @@ async fn stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated() -> 
     run(Encoding::Utf8, scenario).await
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "The stale token, replacement receipt and redelivery must use the same admitted message."
+)]
 async fn scenario(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     let runtime = db.runtime(bound).await?;

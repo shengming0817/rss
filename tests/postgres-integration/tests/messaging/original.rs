@@ -31,23 +31,7 @@ async fn boundary(
     let old = format!("{prefix}-old");
     let tail = format!("{prefix}-tail");
     let cold = format!("{prefix}-cold");
-    seed(db, &format!("{prefix}-dead"), None, prior).await?;
-    let relay = PgOutboxStore::<()>::new(
-        db.runtime(prior).await?,
-        MessagingDomain::parse("orders")?,
-        budget()?,
-    )?;
-    let dead = relay
-        .claim_partition_heads(prior, NonZeroUsize::MIN, deadline()?)
-        .await
-        .into_result()?
-        .into_iter()
-        .next()
-        .context("missing dead-letter seed")?;
-    relay
-        .settle(dead, OutboxSettlement::DeadLetter, deadline()?)
-        .await
-        .into_result()?;
+    seed_dead_letter(db, prefix, prior).await?;
     seed(db, &old, Some(prefix), prior).await?;
     select_binding(db, current).await?;
     let scoped = projection(db, current, Write(TerminalDisposition::Succeeded))
@@ -55,17 +39,17 @@ async fn boundary(
         .with_original_binding();
     let all = projection(db, current, Write(TerminalDisposition::Succeeded)).await?;
     seed(db, &tail, Some(prefix), current).await?;
-    assert!(!scoped.has_dead_letters(current, deadline()?).await?);
-    assert!(all.has_dead_letters(current, deadline()?).await?);
-    let idle = scoped.next_wakeup(current, deadline()?).await?;
-    assert!(!idle.due_now() && idle.next_deadline().is_none());
-    assert!(all.next_wakeup(current, deadline()?).await?.due_now());
+    check_wakeup_and_dead_letters(&scoped, &all, current).await?;
     seed(db, &cold, None, current).await?;
     for (p, id) in [(&scoped, &cold), (&all, &old), (&scoped, &tail)] {
         let (actual, attempt) = one(p, current).await?;
         assert_eq!(&actual, id);
         assert_eq!(attempt.into_parts().0.status(), Status::Committed);
     }
+    check_source_coordinates(db, &old, prior).await
+}
+
+async fn check_source_coordinates(db: &Db, old: &str, prior: ExecutionBinding) -> Result<()> {
     let coords:(i64,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT source_epoch,source_target,source_lineage FROM rss_transactional_messaging.outbox WHERE message_id=$1").bind(old).fetch_one(&db.owner).await?;
     assert_eq!(
         coords,
@@ -104,5 +88,39 @@ async fn scenario(db: &Db) -> Result<()> {
     ] {
         boundary(db, label, prior, current).await?;
     }
+    Ok(())
+}
+
+async fn seed_dead_letter(db: &Db, prefix: &str, prior: ExecutionBinding) -> Result<()> {
+    seed(db, &format!("{prefix}-dead"), None, prior).await?;
+    let relay = PgOutboxStore::<()>::new(
+        db.runtime(prior).await?,
+        MessagingDomain::parse("orders")?,
+        budget()?,
+    )?;
+    let dead = relay
+        .claim_partition_heads(prior, NonZeroUsize::MIN, deadline()?)
+        .await
+        .into_result()?
+        .into_iter()
+        .next()
+        .context("missing dead-letter seed")?;
+    relay
+        .settle(dead, OutboxSettlement::DeadLetter, deadline()?)
+        .await
+        .into_result()?;
+    Ok(())
+}
+
+async fn check_wakeup_and_dead_letters(
+    scoped: &PgLocalProjection<Write, EphemeralKey>,
+    all: &PgLocalProjection<Write, EphemeralKey>,
+    current: ExecutionBinding,
+) -> Result<()> {
+    assert!(!scoped.has_dead_letters(current, deadline()?).await?);
+    assert!(all.has_dead_letters(current, deadline()?).await?);
+    let idle = scoped.next_wakeup(current, deadline()?).await?;
+    assert!(!idle.due_now() && idle.next_deadline().is_none());
+    assert!(all.next_wakeup(current, deadline()?).await?.due_now());
     Ok(())
 }

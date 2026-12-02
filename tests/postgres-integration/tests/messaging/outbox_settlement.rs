@@ -22,6 +22,10 @@ async fn only_original_durable_attempt_confirms_unknown_settlement() -> Result<(
     run(Encoding::Utf8, uncertain_settlement).await
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Keep each ambiguous commit beside its matching and replacement readbacks."
+)]
 async fn uncertain_settlement(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     let runtime = db.runtime(bound).await?;
@@ -92,6 +96,10 @@ async fn replaced_claim_cannot_renew_or_settle_and_deadline_stays_frozen() -> Re
     run(Encoding::Utf8, replace_claim).await
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "The deadline and both displaced ownership tokens belong to one takeover."
+)]
 async fn replace_claim(db: &Db) -> Result<()> {
     let first = binding(1)?;
     seed(db, "takeover", None, first).await?;
@@ -142,15 +150,7 @@ async fn replace_claim(db: &Db) -> Result<()> {
         rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost
     );
     assert_eq!(before, ownership().await?);
-    let current = claim(&store, binding(2)?).await?;
-    assert_eq!(
-        PgOutboxStore::<()>::message(&current).message_id().as_str(),
-        "takeover"
-    );
-    store
-        .settle(current, OutboxSettlement::Published(()), deadline()?)
-        .await
-        .into_result()?;
+    publish_current(&store).await?;
     assert_eq!(read_deadline().await?, frozen);
     runtime.close().await;
     Ok(())
@@ -274,5 +274,18 @@ async fn allocator_contention(db: &Db) -> Result<()> {
         "successor"
     );
     runtime.close().await;
+    Ok(())
+}
+
+async fn publish_current(store: &PgOutboxStore<()>) -> Result<()> {
+    let current = claim(store, binding(2)?).await?;
+    assert_eq!(
+        PgOutboxStore::<()>::message(&current).message_id().as_str(),
+        "takeover"
+    );
+    store
+        .settle(current, OutboxSettlement::Published(()), deadline()?)
+        .await
+        .into_result()?;
     Ok(())
 }
