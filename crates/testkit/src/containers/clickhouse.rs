@@ -44,11 +44,18 @@ impl ClickHouseFixture {
                 out.len() <= 4 * 1024 * 1024,
                 "ClickHouse fixture output budget"
             );
-            anyhow::ensure!(
-                exec.exit_code().await? == Some(0),
-                "ClickHouse fixture SQL failed (stderr_bytes={})",
-                err.len()
-            );
+            if exec.exit_code().await? != Some(0) {
+                // A numeric server code identifies the category without exposing fixture SQL or credentials.
+                let detail = String::from_utf8_lossy(&err);
+                let code = detail
+                    .split_once("Code: ")
+                    .and_then(|(_, s)| s.split('.').next())
+                    .and_then(|s| s.parse::<u32>().ok());
+                anyhow::bail!(
+                    "ClickHouse fixture SQL failed (server_code={code:?}, stderr_bytes={})",
+                    err.len()
+                );
+            }
             Ok(String::from_utf8(out)?)
         })
         .await?

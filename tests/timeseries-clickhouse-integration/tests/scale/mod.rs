@@ -40,18 +40,17 @@ async fn verification_skips_unrelated_physical_history() -> anyhow::Result<()> {
         let small = verify(&f, &d, "cold", 1).await?;
         // Populate the same tenant/namespace in bounded blocks under the 1 GiB fixture limit.
         // The new batch's production verification SELECT must skip these unrelated revisions.
-        for block in 0..32 {
-            let start = 100 + block * 8192;
-            let insert = format!(
-                "INSERT INTO rss_ts_ch.raw
+        // Use a snapshot of the one valid row, separate time partitions and a single
+        // insert thread. Preparing noise must not repeatedly scan or merge the growing table.
+        f.ch.sql("CREATE TABLE default.history_seed ENGINE=Memory AS SELECT * FROM rss_ts_ch.raw WHERE revision=1").await?;
+        for partition in 1..=8 {
+            let time_base:i64=partition*2_592_000_000_000;
+            let insert=format!("INSERT INTO rss_ts_ch.raw
                 SELECT r.* REPLACE (concat('history-',toString(n.number)) AS sample_id,
-                    toInt64(1000000) AS revision,toInt64(n.number) AS observed_at)
-                FROM (SELECT * FROM rss_ts_ch.raw WHERE revision=1 AND sample_id='cold' LIMIT 1) r
-                CROSS JOIN numbers({start},8192) AS n SETTINGS max_threads=1"
-            );
-            f.ch.sql(&insert)
-                .await
-                .with_context(|| format!("prepare history block {block}"))?;
+                    toInt64(1000000) AS revision,toInt64({time_base}+n.number) AS observed_at)
+                FROM default.history_seed r CROSS JOIN numbers(32768) AS n
+                SETTINGS max_threads=1,max_insert_threads=1,max_block_size=2048");
+            f.ch.sql(&insert).await.with_context(||format!("prepare history partition {partition}"))?;
         }
         assert_eq!(
             f.ch.sql("SELECT count() FROM rss_ts_ch.raw WHERE revision=1000000")
