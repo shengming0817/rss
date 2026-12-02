@@ -53,44 +53,11 @@ impl BridgeNetwork {
 // Normal exclusive-fixture teardown releases address-pool capacity between serial tests.
 // The launcher retains the final label sweep for cancellation or any failed release.
 impl Drop for BridgeNetwork {
-    #[allow(clippy::disallowed_methods)]
-    // reason: a bounded destructor cannot depend on the test runtime still being alive.
     fn drop(&mut self) {
-        let result = (|| -> std::io::Result<()> {
-            let mut child = std::process::Command::new("docker")
-                .args(["network", "rm", "-f", &self.name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let status = match child.try_wait() {
-                    Ok(status) => status,
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(error);
-                    }
-                };
-                if let Some(status) = status {
-                    return if status.success() {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::other("Docker network removal failed"))
-                    };
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Docker network removal deadline elapsed",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        })();
-        if let Err(error) = result {
+        if self.name.is_empty() {
+            return;
+        }
+        if let Err(error) = remove_bridge(&self.name) {
             eprintln!(
                 "testkit: network release id={} failed: {error}; launcher will sweep",
                 self.name
@@ -98,7 +65,50 @@ impl Drop for BridgeNetwork {
         }
     }
 }
+impl BridgeNetwork {
+    fn remove(mut self) -> std::io::Result<()> {
+        remove_bridge(&std::mem::take(&mut self.name))
+    }
+}
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bounded destruction can run outside Tokio"
+)]
+fn remove_bridge(name: &str) -> std::io::Result<()> {
+    let mut child = std::process::Command::new("docker")
+        .args(["network", "rm", "-f", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        if let Some(status) = status {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("Docker network removal failed"))
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Docker network removal deadline elapsed",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 pub(super) const LAUNCHER_REQUIRED: &str = "fixture requires the Make launcher; from the workspace root run: make ci CI_PART=tests CI_FILTER='package(/-integration$/)'";
 
 /// Creates a unique bridge with bounded normal release and launcher-owned fallback cleanup.

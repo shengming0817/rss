@@ -22,6 +22,11 @@ async fn exercise(f: &Fixture) -> Result<()> {
     .execute(&f.owner)
     .await?;
     let oidc = issued(finish(&s, begin(f, &s, &provider).await?, "manager").await?);
+    sqlx::query("UPDATE identity_authority.sessions SET session_id=$2 WHERE session_id=$1")
+        .bind(oidc.view().id.as_uuid())
+        .bind(uuid::Uuid::from_u128(1))
+        .execute(&f.owner)
+        .await?;
     let scope = binding(f.key.tenant);
     let local = f.actor().await?.view().id;
     let id = f
@@ -44,18 +49,32 @@ async fn exercise(f: &Fixture) -> Result<()> {
         deadline(),
     )
     .await?;
-    let page = withdrawn
-        .list_sessions(f.actor().await?, None, 100, deadline())
-        .await?;
-    ensure!(
-        page.sessions.iter().any(|row| row.id == local)
-            && page.sessions.iter().all(|row| row.id != id)
-    );
+    visible_after_cursor(f, &withdrawn, local, id).await?;
     ensure!(matches!(
         withdrawn
             .inspect_session(scope, secret(&oidc), deadline())
             .await,
         Err(rss_identity_postgres::AuthorityError::Rejected)
     ));
+    Ok(())
+}
+
+async fn visible_after_cursor(
+    f: &Fixture,
+    withdrawn: &Authority,
+    local: rss_identity_core::SessionId,
+    id: rss_identity_core::SessionId,
+) -> Result<()> {
+    let first = withdrawn
+        .list_sessions(f.actor().await?, None, 1, deadline())
+        .await?;
+    ensure!(first.sessions.is_empty() && first.next_cursor == Some(id));
+    let page = withdrawn
+        .list_sessions(f.actor().await?, first.next_cursor, 100, deadline())
+        .await?;
+    ensure!(
+        page.sessions.iter().any(|row| row.id == local)
+            && page.sessions.iter().all(|row| row.id != id)
+    );
     Ok(())
 }

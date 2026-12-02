@@ -827,7 +827,7 @@ pub use cases::shared::Original;
             owner + 'src/transaction.rs': plain | ledger,
             owner + 'migrations/0001_authority.sql': plain | ledger,
             consumer + 'tests/cases/federation_scale.rs': {'identity.federation_scale'} | ledger,
-            consumer + 'tests/support/lock.rs': {'identity.sessions', 'identity.federation_batches'} | ledger,
+            consumer + 'tests/support/lock.rs': {'identity.sessions', 'identity.federation_batches', 'identity.receipts'} | ledger,
             'crates/identity-oidc/src/entra.rs': set(),
         }
         self.assertIn('identity.federation_scale', plain)

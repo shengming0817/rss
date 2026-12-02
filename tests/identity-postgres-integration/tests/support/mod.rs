@@ -83,24 +83,18 @@ pub struct Fixture {
     pub store: Authority,
     pub kdf: Arc<PasswordKdf>,
     actor_secret: SessionSecret,
-    pg: testkit::PgTlsFixture,
-    _network: testkit::BridgeNetwork,
+    pg: Arc<testkit::PgTlsFixture>,
 }
 impl Fixture {
     #[allow(
         clippy::cognitive_complexity,
         reason = "assemble service logins and Authority in dependency order"
     )]
-    async fn start(integrity: Integrity, oidc: Option<Arc<dyn UpstreamOidc>>) -> Result<Self> {
-        let network = testkit::bridge_network("identity-authority").await?;
-        let pg = testkit::postgres_tls(
-            testkit::NetworkAttachment {
-                network: network.name(),
-                dns_name: "identity-pg",
-            },
-            testkit::PgTlsServerIdentity::MatchingHost,
-        )
-        .await?;
+    async fn start(
+        pg: Arc<testkit::PgTlsFixture>,
+        integrity: Integrity,
+        oidc: Option<Arc<dyn UpstreamOidc>>,
+    ) -> Result<Self> {
         let params = pg.params();
         let options = PgConnectOptions::new()
             .host(&params.host)
@@ -182,16 +176,21 @@ impl Fixture {
             store,
             actor_secret: secret(&issued),
             pg,
-            _network: network,
         })
     }
     pub async fn actor(&self) -> Result<AuthenticatedSession> {
-        Ok(self
-            .store
+        self.actor_on(&self.store, deadline()).await
+    }
+    pub async fn actor_on(
+        &self,
+        issuer: &Authority,
+        cutoff: Deadline,
+    ) -> Result<AuthenticatedSession> {
+        Ok(issuer
             .inspect_session(
                 binding(self.key.tenant),
                 SessionSecret::parse(self.actor_secret.expose().into())?,
-                deadline(),
+                cutoff,
             )
             .await?)
     }
@@ -295,21 +294,61 @@ pub async fn run(
     // Leave room for explicit teardown before the integration nextest watchdog (120s).
     let end = tokio::time::Instant::from_std(rss_request_context::Clock::now(&TestClock))
         + Duration::from_secs(100);
-    let f = tokio::time::timeout_at(end, Box::pin(Fixture::start(integrity, oidc)))
-        .await
-        .context("Identity PG fixture preparation timed out")?
-        .context("Identity PG fixture preparation")?;
-    let result = tokio::time::timeout_at(end, Box::pin(case(&f)))
-        .await
-        .context("Identity PG behavior timed out")
-        .and_then(|r| r.context("Identity PG behavior"));
-    let cleanup = tokio::time::timeout(Duration::from_secs(15), async {
-        f.runtime.close().await;
-        f.owner.close().await;
+    use futures::FutureExt;
+    let (pg, network) = tokio::time::timeout_at(end, async {
+        let network = testkit::bridge_network("identity-authority").await?;
+        let pg = testkit::postgres_tls(
+            testkit::NetworkAttachment {
+                network: network.name(),
+                dns_name: "identity-pg",
+            },
+            testkit::PgTlsServerIdentity::MatchingHost,
+        )
+        .await?;
+
+        anyhow::Ok((Arc::new(pg), network))
     })
-    .await;
-    if cleanup.is_err() {
-        anyhow::bail!("Identity PG pool cleanup timed out; behavior: {result:?}");
+    .await
+    .context("Identity PG provider preparation timed out")??;
+    let scenario = async {
+        let f = tokio::time::timeout_at(end, Box::pin(Fixture::start(pg.clone(), integrity, oidc)))
+            .await
+            .context("Identity PG fixture preparation timed out")?
+            .context("Identity PG fixture preparation")?;
+        let result = tokio::time::timeout_at(end, Box::pin(case(&f)))
+            .await
+            .context("Identity PG behavior timed out")
+            .and_then(|r| r.context("Identity PG behavior"));
+        let pools = tokio::time::timeout(Duration::from_secs(3), async {
+            f.runtime.close().await;
+            f.owner.close().await;
+        })
+        .await;
+        if pools.is_err() {
+            anyhow::bail!("Identity PG pool cleanup timed out; scenario={result:?}");
+        }
+        result
+    };
+    let result = std::panic::AssertUnwindSafe(Box::pin(scenario))
+        .catch_unwind()
+        .await;
+    let pg = Arc::try_unwrap(pg)
+        .map_err(|_| anyhow::anyhow!("Identity PG fixture retained after scenario"))?;
+    let cleanup = tokio::time::timeout(Duration::from_secs(15), pg.remove_with_network(network))
+        .await
+        .context("Identity PG physical cleanup timed out")
+        .and_then(|r| r.context("Identity PG physical cleanup"));
+    let behavior = match result {
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                eprintln!("{error:#}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+        Ok(result) => result,
+    };
+    if let Err(error) = cleanup {
+        anyhow::bail!("{error:#}; scenario={behavior:?}");
     }
-    result
+    behavior
 }

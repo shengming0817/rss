@@ -62,10 +62,12 @@ async fn host_first(f: &Fixture, settlement: &str) -> Result<()> {
     sqlx::query("INSERT INTO public.host_effect VALUES(1)")
         .execute(&mut *tx)
         .await?;
-    let store = f.store.clone();
-    let revoke =
-        tokio::spawn(async move { store.revoke_current_session(revoker, deadline()).await });
-    waiting_backend(f, pid).await?;
+    let revoke = f.store.revoke_current_session(revoker, deadline());
+    tokio::pin!(revoke);
+    tokio::select! {
+        outcome=&mut revoke=>anyhow::bail!("revoke settled while host still held admission: {outcome:?}"),
+        observed=waiting_backend(f,pid)=>{observed?;}
+    }
     match settlement {
         "commit" => tx.commit().await?,
         "rollback" => tx.rollback().await?,
@@ -74,7 +76,7 @@ async fn host_first(f: &Fixture, settlement: &str) -> Result<()> {
             drop(c);
         }
     }
-    revoke.await??;
+    revoke.await?;
     ensure!(matches!(
         f.store
             .inspect_session(binding(f.key.tenant), secret(&issued), deadline())
@@ -94,26 +96,36 @@ async fn revoke_first(f: &Fixture) -> Result<()> {
     let pid = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(3459,1)")
         .fetch_one(&mut *gate)
         .await?;
-    let store = f.store.clone();
-    let revoke =
-        tokio::spawn(async move { store.revoke_current_session(revoker, deadline()).await });
-    let writer = waiting_backend(f, pid).await?;
-    let mut c = service_login::connect(f, RUNTIME).await?;
-    let mut tx = c.begin().await?;
-    service_login::fence(&mut tx, f.key.tenant).await?;
-    let (result, release) = tokio::join!(
-        f.store.recheck_authenticated_session_on(&mut tx, &actor),
+    tokio::try_join!(
         async {
-            waiting_backend(f, writer).await?;
-            gate.commit().await?;
+            f.store.revoke_current_session(revoker, deadline()).await?;
+            anyhow::Ok(())
+        },
+        async {
+            let writer = waiting_backend(f, pid).await?;
+            let mut c = service_login::connect(f, RUNTIME).await?;
+            let mut tx = c.begin().await?;
+            service_login::fence(&mut tx, f.key.tenant).await?;
+            let (result, ()) = tokio::try_join!(
+                async {
+                    anyhow::Ok(
+                        f.store
+                            .recheck_authenticated_session_on(&mut tx, &actor)
+                            .await,
+                    )
+                },
+                async {
+                    waiting_backend(f, writer).await?;
+                    gate.commit().await?;
+                    anyhow::Ok(())
+                }
+            )?;
+            ensure!(
+                matches!(result,Err(e) if e.kind()==rss_transactional_messaging::error::MessagingErrorKind::Conflict)
+            );
+            tx.rollback().await?;
             anyhow::Ok(())
         }
-    );
-    release?;
-    revoke.await??;
-    ensure!(
-        matches!(result,Err(e) if e.kind()==rss_transactional_messaging::error::MessagingErrorKind::Conflict)
-    );
-    tx.rollback().await?;
+    )?;
     Ok(())
 }

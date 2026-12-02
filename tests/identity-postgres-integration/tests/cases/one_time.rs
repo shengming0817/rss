@@ -66,6 +66,10 @@ async fn exercise(f: &Fixture, gate: &ExchangeGate) -> Result<()> {
     consume_in_host_transaction(f, &session, &context, grant.expose()).await
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "verify purpose, digest and replay across the same grant lifetime"
+)]
 async fn consume_in_host_transaction(
     f: &Fixture,
     session: &rss_identity_postgres::IssuedSession,
@@ -79,9 +83,12 @@ async fn consume_in_host_transaction(
         .inspect_session(scope, secret(session), deadline())
         .await?;
     let wrong = StepUpContext::new("fixture.other".into(), [7; 32]).map_err(anyhow::Error::msg)?;
+    let other_digest =
+        StepUpContext::new("fixture.change".into(), [8; 32]).map_err(anyhow::Error::msg)?;
     let mut c = service_login::connect(f, RUNTIME).await?;
     for (purpose, commit, accepted, effects) in [
         (&wrong, false, false, 0_i64),
+        (&other_digest, false, false, 0),
         (context, false, true, 0),
         (context, true, true, 1),
         (context, false, false, 1),
@@ -95,11 +102,15 @@ async fn consume_in_host_transaction(
             .store
             .consume_step_up_on(&mut tx, &proof, purpose, grant)
             .await;
-        ensure!(result.is_ok() == accepted);
         if accepted {
+            result?;
             sqlx::query("INSERT INTO public.host_effect VALUES(1)")
                 .execute(&mut *tx)
                 .await?;
+        } else {
+            ensure!(
+                matches!(result, Err(e) if e.kind()==rss_transactional_messaging::error::MessagingErrorKind::Conflict)
+            );
         }
         if commit {
             tx.commit().await?;
@@ -113,3 +124,6 @@ async fn consume_in_host_transaction(
     }
     Ok(())
 }
+
+#[path = "webauthn.rs"]
+mod webauthn;

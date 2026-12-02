@@ -21,6 +21,7 @@ use tracing_subscriber::{
 
 #[derive(Default)]
 struct Sql {
+    statements: AtomicUsize,
     scans: AtomicUsize,
     candidates: AtomicUsize,
     transactions: AtomicUsize,
@@ -29,7 +30,7 @@ struct Sql {
 struct Observer(Arc<Sql>);
 #[derive(Default)]
 struct Observed {
-    binding: bool,
+    commit: bool,
     scan: bool,
     rows: usize,
     write: bool,
@@ -40,19 +41,24 @@ impl Visit for Observed {
             self.rows = value as usize;
         }
     }
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    fn record_str(&mut self, field: &Field, value: &str) {
         if matches!(field.name(), "db.statement" | "summary") {
-            let sql = format!("{value:?}");
-            self.scan |= sql.contains("provider_id<=$3");
-            self.binding |= sql.contains("set_config('rss.storage_target'");
-            self.write |= sql.contains("identity_authority.tenants WHERE tenant_id=")
-                && sql.contains("FOR UPDATE");
+            let sql = value
+                .to_ascii_lowercase()
+                .replace(|c: char| c.is_ascii_whitespace() || c == '"', "");
+            self.scan |=
+                sql.contains("fromidentity_authority.providers") && sql.contains("provider_id<=$3");
+            self.commit |= sql.trim_end_matches(';') == "commit";
+            self.write |=
+                sql.contains("fromidentity_authority.tenants") && sql.contains("forupdate");
         }
     }
 }
 impl<S: Subscriber> Layer<S> for Observer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         if event.metadata().target() == "sqlx::query" {
+            self.0.statements.fetch_add(1, Ordering::Relaxed);
             let mut q = Observed::default();
             event.record(&mut q);
             if q.scan {
@@ -61,7 +67,7 @@ impl<S: Subscriber> Layer<S> for Observer {
             }
             self.0
                 .transactions
-                .fetch_add(usize::from(q.binding), Ordering::Relaxed);
+                .fetch_add(usize::from(q.commit), Ordering::Relaxed);
             self.0
                 .writes
                 .fetch_add(usize::from(q.write), Ordering::Relaxed);
@@ -127,6 +133,46 @@ async fn exercise(f: &Fixture, oidc: &ScriptedOidc) -> Result<()> {
         ensure!(
             observed == (pages, rows.len(), writes, 1 + pages + writes),
             "N={n} changed={changed:?} observations={observed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_lists_and_session_security_use_bounded_database_round_trips() -> Result<()> {
+    run(
+        rss_audit_postgres::Integrity::Plain,
+        Some(ScriptedOidc::new(true)),
+        read_cost,
+    )
+    .await
+}
+async fn read_cost(f: &Fixture) -> Result<()> {
+    let service = service(f);
+    let mut baseline = None;
+    let mut previous = 0;
+    for n in [1, 24, 1023] {
+        let rows = ids(n);
+        seed(f, &rows[previous..], false).await?;
+        previous = rows.len();
+        let list = Arc::new(Sql::default());
+        let providers = service
+            .list_providers(f.actor().await?, deadline())
+            .with_subscriber(tracing_subscriber::registry().with(Observer(list.clone())))
+            .await?;
+        let security = Arc::new(Sql::default());
+        let info = service
+            .current_session_security(f.actor().await?, deadline())
+            .with_subscriber(tracing_subscriber::registry().with(Observer(security.clone())))
+            .await?;
+        ensure!(providers.len() == rows.len() && info.eligible_step_up_providers.is_empty());
+        let cost = (
+            list.statements.load(Ordering::Relaxed),
+            security.statements.load(Ordering::Relaxed),
+        );
+        ensure!(
+            cost.0 > 0 && cost.1 > 0 && *baseline.get_or_insert(cost) == cost,
+            "N={n}: list/security queries={cost:?}, baseline={baseline:?}"
         );
     }
     Ok(())

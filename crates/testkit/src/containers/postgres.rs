@@ -43,6 +43,27 @@ pub struct PgTlsFixture {
 }
 
 impl PgTlsFixture {
+    /// Explicitly remove a dedicated server and its exclusive bridge and report both results.
+    /// testcontainers may block in Drop after a Docker error. A separate OS thread retains the
+    /// handles through removal so cancellation of the caller can return to the fixture launcher.
+    pub async fn remove_with_network(self, network: super::BridgeNetwork) -> Result<()> {
+        let handle = tokio::runtime::Handle::current();
+        let (done, completion) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("pg-fixture-removal".into())
+            .spawn(move || {
+                let container = handle.block_on(self._container.rm());
+                let bridge = network.remove();
+                let _ = done.send((container, bridge));
+            })?;
+        let (container, bridge) = completion.await?;
+        anyhow::ensure!(
+            container.is_ok() && bridge.is_ok(),
+            "PG fixture removal: container={container:?}, bridge={bridge:?}"
+        );
+        Ok(())
+    }
+
     pub fn params(&self) -> &PgConnParams {
         &self.params
     }

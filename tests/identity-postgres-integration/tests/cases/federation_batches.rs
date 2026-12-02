@@ -74,15 +74,20 @@ async fn edit_during_scan(f: &Fixture) -> Result<()> {
     let mut editor = f.owner.begin().await?;
     let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid() FROM identity_authority.tenants WHERE tenant_id=$1::uuid FOR UPDATE").bind(A).fetch_one(&mut *editor).await?;
     let s = service(f);
-    let worker = s.clone();
     let scope = binding(f.key.tenant);
-    let task =
-        tokio::spawn(async move { worker.reconcile_assurance_profiles(scope, deadline()).await });
-    waiting_backend(f, pid).await?;
-    sqlx::query("UPDATE identity_authority.providers SET config_version=3,revocation_epoch=3,assurance_profile=$2 WHERE provider_id=$1").bind(candidates[0]).bind([1u8;32].as_slice()).execute(&mut *editor).await?;
-    sqlx::query("INSERT INTO identity_authority.providers SELECT tenant_id,$2,1,1,true,settings,$3,1 FROM identity_authority.providers WHERE provider_id=$1").bind(candidates[0]).bind(Uuid::from_u128(1)).bind([0u8;32].as_slice()).execute(&mut *editor).await?;
-    editor.commit().await?;
-    task.await??;
+    tokio::try_join!(
+        async {
+            s.reconcile_assurance_profiles(scope, deadline()).await?;
+            anyhow::Ok(())
+        },
+        async {
+            waiting_backend(f, pid).await?;
+            sqlx::query("UPDATE identity_authority.providers SET config_version=3,revocation_epoch=3,assurance_profile=$2 WHERE provider_id=$1").bind(candidates[0]).bind([1u8;32].as_slice()).execute(&mut *editor).await?;
+            sqlx::query("INSERT INTO identity_authority.providers SELECT tenant_id,$2,1,1,true,settings,$3,1 FROM identity_authority.providers WHERE provider_id=$1").bind(candidates[0]).bind(Uuid::from_u128(1)).bind([0u8;32].as_slice()).execute(&mut *editor).await?;
+            editor.commit().await?;
+            anyhow::Ok(())
+        }
+    )?;
     let edited = (3, 3, vec![1; 32]);
     let synced = (2, 2, vec![1; 32]);
     ensure!(

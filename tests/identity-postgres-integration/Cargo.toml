@@ -14,7 +14,7 @@ rss-ledger-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
-futures.workspace = true
+futures = { workspace = true, features = ["std"] }
 rss-audit-postgres.workspace = true
 rss-identity-core.workspace = true
 rss-identity-postgres.workspace = true
@@ -24,11 +24,12 @@ rss-transactional-messaging-postgres = { workspace = true, features = ["integrat
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
+webauthn-authenticator-rs = { version = "=0.5.5", default-features = false, features = ["softpasskey"] }
 zeroize.workspace = true
 
 [[test]]

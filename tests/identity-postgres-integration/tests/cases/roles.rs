@@ -16,6 +16,7 @@ async fn dedicated_reader_and_combined_login_observe_tenant_grants() -> Result<(
 async fn exercise(f: &Fixture) -> Result<()> {
     seed_second_tenant(f).await?;
     configure_logins(f).await?;
+    seed_personnel(f).await?;
     for role in ["personnel", "combined"] {
         personnel_reads(f, role).await?;
     }
@@ -37,6 +38,50 @@ async fn configure_logins(f: &Fixture) -> Result<()> {
             StorageMismatch::UnsafeRole
         ))
     ));
+    let mut tx = owner.begin().await?;
+    sqlx::query("SET LOCAL SESSION AUTHORIZATION personnel")
+        .execute(&mut *tx)
+        .await?;
+    ensure!(matches!(
+        verify_personnel_connection(&mut tx).await,
+        Err(AuthorityError::StorageIncompatible(
+            StorageMismatch::UnsafeRole
+        ))
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+async fn seed_personnel(f: &Fixture) -> Result<()> {
+    use rss_identity_core::profile::{Extensions, LocalProfile};
+    let value = LocalProfile {
+        display_name: Some("Alex".into()),
+        username: None,
+        email: None,
+        extensions: Extensions::try_from(serde_json::json!({}))?,
+        max_age_seconds: 3600,
+    };
+    f.store
+        .update_local_profile(
+            f.actor().await?,
+            f.key,
+            ProfileChange {
+                operation_id: ProfileOperationId::now(),
+                expected_revision: 0,
+                value: Some(value),
+            },
+            deadline(),
+        )
+        .await?;
+    f.store
+        .login_local(
+            binding(f.key.tenant),
+            login("admin"),
+            password(),
+            source(),
+            None,
+            deadline(),
+        )
+        .await?;
     Ok(())
 }
 
@@ -55,7 +100,14 @@ async fn personnel_reads(f: &Fixture, role: &str) -> Result<()> {
     let page =
         read_personnel_facts_on(&mut tx, f.store.instance(), f.key.tenant, &subject, field())
             .await?;
-    ensure!(page.items.len() == 1 && page.items[0].principal == f.key.principal);
+    let [item] = page.items.as_slice() else {
+        anyhow::bail!("expected one personnel fact")
+    };
+    ensure!(
+        item.principal == f.key.principal
+            && item.status == ProfileStatus::Available
+            && item.value == Some(serde_json::json!("Alex"))
+    );
     ensure!(matches!(
         read_personnel_facts_on(
             &mut tx,

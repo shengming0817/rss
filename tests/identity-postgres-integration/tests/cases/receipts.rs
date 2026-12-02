@@ -256,3 +256,46 @@ async fn second_manager(
         .await?;
     Ok((alternate, other))
 }
+
+#[tokio::test]
+async fn receipt_clock_lock_rechecks_expiry_before_persisting_the_floor() -> Result<()> {
+    run(Integrity::Plain, None, receipt_wait).await
+}
+async fn receipt_wait(f: &Fixture) -> Result<()> {
+    let (clock, runtime, issuer) = crate::lock::ProofClock::issuer(f).await?;
+    let (cutoff, proof) = clock.proof(f, &issuer).await?;
+    let stale = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0)).try_into()?;
+    let floor = || {
+        sqlx::query_scalar::<_,i64>("SELECT value FROM identity_authority.tenant_state WHERE tenant_id=$1::uuid AND kind='receipt_clock'").bind(A).fetch_one(&f.owner)
+    };
+    let before = floor().await?;
+    let mut gate = f.owner.begin().await?;
+    let pid=sqlx::query_scalar("SELECT pg_backend_pid() FROM identity_authority.tenant_state WHERE tenant_id=$1::uuid AND kind='receipt_clock' FOR UPDATE").bind(A).fetch_one(&mut *gate).await?;
+    let budget = Deadline::from_timeout(&clock, Duration::from_secs(90))?;
+    let (result, ()) = tokio::try_join!(
+        async {
+            anyhow::Ok(
+                issuer
+                    .local_profile_receipt(&proof, f.key, stale, budget)
+                    .await,
+            )
+        },
+        async {
+            crate::lock::waiting_backend(f, pid).await?;
+            clock.advance_to(cutoff);
+            gate.commit().await?;
+            anyhow::Ok(())
+        }
+    )?;
+    ensure!(matches!(result, Err(AuthorityError::Rejected)) && floor().await? == before);
+    ensure!(
+        matches!(
+            f.store
+                .local_profile_receipt(&f.actor().await?, f.key, stale, deadline())
+                .await,
+            Err(AuthorityError::ProfileOperationExpired)
+        ) && floor().await? > before
+    );
+    runtime.close().await;
+    Ok(())
+}

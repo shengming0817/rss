@@ -21,7 +21,7 @@ test_inputs = ["tests/cases/trust.rs","tests/support/upstream.rs"]
 id = "identity.one_time"
 owner_package = "rss-identity-postgres"
 namespace = "one_time"
-test_inputs = ["tests/cases/one_time.rs", "tests/support/service_login.rs","tests/support/upstream.rs"]
+test_inputs = ["tests/cases/one_time.rs", "tests/cases/webauthn.rs", "tests/support/service_login.rs","tests/support/upstream.rs"]
 
 [[risk_group]]
 id = "identity.provision"
@@ -34,7 +34,7 @@ inputs = ["src/provisioning.rs"]
 id = "identity.receipts"
 owner_package = "rss-identity-postgres"
 namespace = "receipts"
-test_inputs = ["tests/cases/receipts.rs"]
+test_inputs = ["tests/cases/receipts.rs", "tests/support/lock.rs"]
 inputs = ["src/profiles/receipts.rs","src/profiles/replay_receipt.sql","src/profiles/receipt_capacity.sql","src/profiles/reclaim_receipts.sql","src/profiles/oldest_receipt.sql"]
 
 [[risk_group]]
