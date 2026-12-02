@@ -156,7 +156,7 @@ process RSS and effective limits. For example, substitute the accepted baseline 
 
 ```sh
 export CI_MEASUREMENT='{"baseline":"<sha>","load":{"pairs":64,"large_samples":256,"concurrency":8},"configuration":{"host":"<host>","connections":2,"prepare_batches":4,"hold_ms":100}}'
-python3 hack/timeseries-write-comparison.py --candidate HEAD --harness HEAD \
+python3 tests/timeseries-postgres-integration/compare_writes.py --candidate HEAD --harness HEAD \
   --output .local-ci-runs/write-comparison.json
 ```
 

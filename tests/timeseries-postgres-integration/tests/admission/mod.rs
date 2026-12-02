@@ -119,7 +119,11 @@ async fn waiting_writer_observes_committed_retirement() -> anyhow::Result<()> {
         anyhow::Ok(f.write(&b).await)
     };
     let unlock = async {
-        f.pid_waiting("transactionid", "%admit_batch%").await?;
+        // A second waiter can queue on the tuple before reaching the xid lock.
+        testkit::await_try(Duration::from_secs(8), async || {
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity w JOIN pg_stat_activity r ON r.pid=ANY(pg_blocking_pids(w.pid)) WHERE w.usename='ts_runtime' AND w.query LIKE '%admit_batch%' AND r.usename='ts_runtime' AND r.query LIKE '%put_definition%')").fetch_one(&f.admin).await?;
+            anyhow::Ok(blocked.then_some(()))
+        }).await.map_err(|err| anyhow::anyhow!("writer did not queue behind public retirement: {err}"))?;
         gate.commit().await?;
         anyhow::Ok(())
     };
