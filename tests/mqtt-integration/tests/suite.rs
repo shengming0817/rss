@@ -17,7 +17,6 @@ id = "mqtt.outbox"
 owner_package = "rss-mqtt"
 namespace = "outbox"
 test_inputs = ["tests/scenarios/outbox.rs", "tests/scenarios/transactional.rs", "tests/scenarios/transactional_worker.rs"]
-inputs = ["src/outbox.rs", "src/transactional.rs"]
 brokers = ["mqtt"]
 
 [[risk_group]]

@@ -64,7 +64,7 @@ class ConsumerProof(unittest.TestCase):
                     batch, = manifest['groups']['providers']
                     test, = batch['tests']
                     self.assertEqual((test['package'], test['name']), ('proof-integration','on::same'))
-                    self.assertEqual(test['risks'], ['engine.socket'])
+                    self.assertEqual(test['risks'], [['engine','engine.socket']])
                     self.assertIn(['enabled'], manifest['archives'][batch['archive']]['features']['proof-integration/Cargo.toml'])
                     self.assertEqual(pipeline.execute(plan, 'providers'), 0)
                     chosen['namespace'] = 'missing'
@@ -79,7 +79,10 @@ class ConsumerProof(unittest.TestCase):
         plan = dict(requested='all()', risk_groups=members)
         rows = pipeline.archived_tests(plan, members, [], {}, available, [])
         self.assertEqual([(r['binary'], r['risks']) for r in rows],
-                         [('sample::first',['one','two']), ('sample::second',['three'])])
+                         [('sample::first',[('sample','one'),('sample','two')]), ('sample::second',[('sample','three')])])
+        missing = group | {'owner_package':'second-owner', 'namespace':'absent'}
+        with self.assertRaisesRegex(ValueError, 'zero runnable'):
+            pipeline.archived_tests(plan, members + [missing], [], {}, available, [])
         with self.assertRaisesRegex(ValueError, 'conflicting roles'):
             pipeline.archived_tests(plan, members + [group | {'role':'child'}], [], {}, available, [])
 

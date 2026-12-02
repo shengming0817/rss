@@ -791,6 +791,7 @@ pub use cases::shared::Original;
             "crates/transactional-messaging-postgres/migrations/install.sql": {
                 "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
+            "crates/mqtt/src/outbox.rs": {"mqtt"},
         }
         events = {}
         impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in cases], facts, groups, set(), events, old=False)
@@ -799,6 +800,8 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
+        self.assertTrue(any(groups[key]["id"] == "mqtt.examples" and any(e["changed_input"] == "crates/mqtt/src/outbox.rs" for e in rows)
+                            for key, rows in events.items()))
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.entra"})
 

@@ -174,7 +174,7 @@ def metadata_args(extracted):
 
 
 def inventory(arguments, expression='all()'):
-    data = json.loads(run(['cargo', 'nextest', 'list', '--ignore-default-filter', *arguments,
+    data = json.loads(run(['cargo', 'nextest', 'list', '--ignore-default-filter', '--run-ignored', 'all', *arguments,
                            '-E', expression, '--message-format', 'json'], capture=True))
     return {(suite['package-name'], binary, name): test['ignored']
             for binary, suite in data['rust-suites'].items()
@@ -213,6 +213,11 @@ def archive_specs(plan):
             yield f'risk-{i}', ['-p', package, *flags, *[v for b in binaries for v in ('--test', b)]], members
 
 
+def risk_ref(group):
+    # The containing archive already identifies the actual consumer and feature profile.
+    return (group['owner_package'], group['id'])
+
+
 def archived_tests(plan, members, args, dep_info, available, decisions):
     permitted = available if plan['requested'] == 'all()' else inventory(args, plan['requested'])
     targets = {(g['consumer'], g['binary']) for g in plan['risk_groups']}
@@ -234,14 +239,14 @@ def archived_tests(plan, members, args, dep_info, available, decisions):
         for g in owners:
             if not g['selected'] or (ignored and g['role'] not in ('measurement', 'scale')):
                 continue
-            matched.add(g['id'])
+            matched.add(risk_ref(g))
             if entry in permitted:
                 selected.append(g)
         if selected:
-            rows.append(dict(package=package, binary=binary, name=name, risks=[g['id'] for g in selected],
+            rows.append(dict(package=package, binary=binary, name=name, risks=[risk_ref(g) for g in selected],
                              ignored=ignored, brokers=sorted({b for g in selected for b in g['brokers']})))
     for g in members:
-        if g['selected'] and g['id'] not in matched:
+        if g['selected'] and risk_ref(g) not in matched:
             raise ValueError(f"selected risk group {g['id']} has zero runnable entries")
     # Narrow only when every requested reader was found in the candidate's compiled binaries.
     readers = {e['compiled_input'] for g in members for e in g['triggers'] if e['compiled_input']}
@@ -254,9 +259,9 @@ def archived_tests(plan, members, args, dep_info, available, decisions):
         if (known and group['reason'] == 'input-match' and sources and group['triggers'] and
                 all(e['compiled_input'] and e['compiled_input'] not in sources for e in group['triggers'])):
             reason = 'not-a-compiled-reader'
-        elif any(group['id'] in row['risks'] for row in rows):
+        elif any(risk_ref(group) in row['risks'] for row in rows):
             reason = 'runnable'
-            include.add(group['id'])
+            include.add(risk_ref(group))
         else:
             reason = 'outside-explicit-filter'
         decisions.append(dict(owner_package=group['owner_package'], id=group['id'], binary=group['binary'], reason=reason))

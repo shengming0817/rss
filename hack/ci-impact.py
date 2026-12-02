@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_risk
 
 QUERY_TIMEOUT_SECONDS = 120
-SELECTOR_FILES = {"hack/ci-impact.py", "hack/ci_risk.py", "hack/tests/test_ci_impact.py"}
+SELECTOR_FILES = {"hack/ci-impact.py", "hack/ci_risk.py", "hack/tests/test_ci_impact.py", "hack/tests/test_ci_risk.py"}
 GLOBAL_FILES = {
     "Makefile",
     "clippy.toml",
@@ -455,7 +455,7 @@ def catalog(root, *, require=True):
 
 def consumer_tree(root, group):
     # Cargo owns optional, target, build and test dependency resolution for this consumer.
-    command = ['cargo', 'tree', '--locked', '-p', group['consumer'], '--target', 'all',
+    command = ['cargo', 'tree', '--locked', '-p', group['consumer'],
                '--prefix', 'none', '--format', '{p}|{f}', *ci_risk.feature_args(group)]
     result = run(command, cwd=root, phase='consumer-tree')
     if result.returncode:
