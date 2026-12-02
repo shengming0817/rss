@@ -105,26 +105,32 @@ async fn takeover_under_fixed_load() -> Result<()> {
     })
     .await?;
     if let Some(dir) = std::env::var_os("CI_ARTIFACTS") {
-        let mut dir = std::path::PathBuf::from(dir);
-        if dir.is_relative() {
-            let root = std::process::Command::new("/usr/bin/git")
-                .args(["rev-parse", "--show-toplevel"])
-                .output()?;
-            ensure!(root.status.success(), "cannot resolve CI artifact root");
-            dir = std::path::Path::new(std::str::from_utf8(&root.stdout)?.trim()).join(dir);
-        }
+        let root = std::process::Command::new("/usr/bin/git")
+            .args(["rev-parse", "--show-toplevel"])
+            .output()?;
+        ensure!(root.status.success(), "cannot resolve measurement checkout");
+        let root = std::path::Path::new(std::str::from_utf8(&root.stdout)?.trim());
+        let dir = root.join(dir);
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(dir.join("build/manifest.json"))?)?;
         let candidate = manifest["plan"]["sha"]
             .as_str()
             .context("missing archive revision")?;
-        let target = dir.join("results/providers/authority-cost.json");
+        let receipts = root.join(".local-ci-runs/device-command-authority");
+        std::fs::create_dir_all(&receipts)?;
+        let run_id = std::env::var("RSS_TEST_RUN_ID")?;
+        ensure!(
+            run_id.starts_with("rss-")
+                && run_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid launcher run ID"
+        );
+        let target = receipts.join(format!("{candidate}-{run_id}.json"));
         let data = json!({"candidate":candidate,"samples":samples});
-        std::fs::write(
-            target.with_extension("tmp"),
-            serde_json::to_vec_pretty(&data)?,
-        )?;
-        std::fs::rename(target.with_extension("tmp"), target)?;
+        let file = std::fs::File::create_new(&target)?;
+        serde_json::to_writer_pretty(file, &data)?;
+        println!("authority measurement receipt {}", target.display());
     }
     Ok(())
 }

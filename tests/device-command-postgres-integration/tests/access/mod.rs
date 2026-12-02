@@ -52,12 +52,14 @@ async fn independent_logins_and_tenant_visibility() -> Result<()> {
 
             })).await
         })).await?;
-        ensure!(denied.fold(|_|false,|_|false,|e|matches!(e,rss_transactional_messaging_postgres::PgError::PermissionDenied(_)),|_|false,|_|false,|_|false),"cross-tenant definer write did not roll back with permission denied");
+        let failure=failed_as(denied,"rolled-back","cross-tenant definer write")?;
+        ensure!(matches!(failure.error(),rss_transactional_messaging_postgres::PgError::PermissionDenied(_)),"{failure}");
         let unauthorized:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM rss_device_command.authorities WHERE tenant_id=$1::uuid AND device_id=$2::uuid)")
             .bind(OTHER).bind(PEER_DEVICE).fetch_one(&db.owner).await?;
         assert!(!unauthorized);
+        for caller in [&db.caller,&peer] {
         for (s, want) in [(first, "first"), (second, "peer")] {
-            let rows = peer
+            let rows = caller
                 .attempt(s, |_, tx| {
                     Box::pin(async move {
                         tx.with_connection(|c| {
@@ -75,6 +77,12 @@ async fn independent_logins_and_tenant_visibility() -> Result<()> {
                 .await?
                 .into_result()?;
             assert_eq!(rows, [want]);
+            let other=if s==first {second} else {first};
+            let id=CommandId::parse(if s==first {"peer"} else {"first"})?;
+            let wrong=caller.attempt(s,move |store,tx|Box::pin(async move{store.load(tx,other,&id).await})).await?;
+            let failure=failed_as(wrong,"rolled-back","typed load with foreign tenant")?;
+            ensure!(failure.error().kind()==MessagingErrorKind::OwnershipLost,"{failure}");
+        }
         }
         peer.runtime.close().await;
         Ok(())
@@ -98,11 +106,10 @@ async fn same_login_cannot_reuse_another_runtime_transaction() -> Result<()> {
                 })
             })
             .await?;
+        let failure = failed_as(ctor, "rolled-back", "foreign constructor accepted")?;
         ensure!(
-            ctor.into_result()
-                .err()
-                .is_some_and(|e| e.error().kind() == MessagingErrorKind::Invariant),
-            "foreign constructor accepted"
+            failure.error().kind() == MessagingErrorKind::Invariant,
+            "{failure}"
         );
         let existing = db.caller.queue("existing", s, coord, direct()).await?;
         let foreign = db.caller.store.clone();
@@ -112,11 +119,10 @@ async fn same_login_cannot_reuse_another_runtime_transaction() -> Result<()> {
                 Box::pin(async move { foreign.load(tx, s, &id).await })
             })
             .await?;
+        let failure = failed_as(read, "rolled-back", "foreign read accepted")?;
         ensure!(
-            read.into_result()
-                .err()
-                .is_some_and(|e| e.error().kind() == MessagingErrorKind::Invariant),
-            "foreign read accepted"
+            failure.error().kind() == MessagingErrorKind::Invariant,
+            "{failure}"
         );
         assert_eq!(db.caller.load("existing", s).await?, Some(existing));
         let foreign = db.caller.store.clone();
@@ -126,16 +132,40 @@ async fn same_login_cannot_reuse_another_runtime_transaction() -> Result<()> {
                 Box::pin(async move { foreign.queue(tx, intent, direct()).await })
             })
             .await?;
+        let failure = failed_as(write, "rolled-back", "foreign write accepted")?;
         ensure!(
-            write
-                .into_result()
-                .err()
-                .is_some_and(|e| e.error().kind() == MessagingErrorKind::Invariant),
-            "foreign write accepted"
+            failure.error().kind() == MessagingErrorKind::Invariant,
+            "{failure}"
         );
         assert_eq!(db.caller.load("foreign", s).await?, None);
         peer.runtime.close().await;
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn schema_drift_is_rejected_on_the_correct_runtime() -> Result<()> {
+    run(async |db|{
+        let s=scope(TENANT,DEVICE)?;
+        for (drift,restore) in [
+            ("CREATE POLICY extra_deny ON rss_device_command.commands AS RESTRICTIVE USING(false)",
+             "DROP POLICY extra_deny ON rss_device_command.commands"),
+            ("ALTER FUNCTION rss_device_command.initialize(uuid,uuid,bigint,bigint) STRICT",
+             "ALTER FUNCTION rss_device_command.initialize(uuid,uuid,bigint,bigint) CALLED ON NULL INPUT"),
+        ] {
+            sqlx::raw_sql(drift).execute(&db.owner).await?;
+            let construct=||{
+                let w=db.caller.writer.clone();
+                db.caller.attempt(s,move |_,tx|Box::pin(async move {
+                    PgStore::new(tx,w,CommandClock::Postgres,BatchLimit::default()).await.map(drop)
+                }))
+            };
+            let failure=failed_as(construct().await?,"rolled-back",drift)?;
+            ensure!(failure.error().kind()==MessagingErrorKind::Invariant,"{failure}");
+            sqlx::raw_sql(restore).execute(&db.owner).await?;
+            construct().await?.into_result()?;
+        }
+        Ok(())
+    }).await
 }

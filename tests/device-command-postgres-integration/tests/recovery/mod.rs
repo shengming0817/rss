@@ -65,11 +65,10 @@ async fn exact_slots_use_persisted_domain_and_preserve_request_order() -> Result
                 })
             })
             .await?;
+        let failure = failed_as(bad, "rolled-back", "foreign ID reported as missing")?;
         ensure!(
-            bad.into_result()
-                .err()
-                .is_some_and(|e| e.error().kind() == MessagingErrorKind::OwnershipLost),
-            "foreign ID reported as missing"
+            failure.error().kind() == MessagingErrorKind::OwnershipLost,
+            "{failure}"
         );
         other.runtime.close().await;
         Ok(())
@@ -139,16 +138,10 @@ async fn late_member_cas_conflict_rolls_back_page_and_caller_write() -> Result<(
                     .map_err(|_| anyhow::anyhow!("competing writer disappeared"))
             };
             let (outcome, ()) = tokio::try_join!(attempt, unlock)?;
+            let failure = failed_as(outcome, "rolled-back", "page CAS conflict")?;
             ensure!(
-                outcome.fold(
-                    |_| false,
-                    |_| false,
-                    |e| e.kind() == MessagingErrorKind::Transient,
-                    |_| false,
-                    |_| false,
-                    |_| false
-                ),
-                "CAS miss did not roll back"
+                failure.error().kind() == MessagingErrorKind::Transient,
+                "{failure}"
             );
             anyhow::Ok(())
         };
@@ -194,17 +187,7 @@ async fn uncertain_recovery_page_replays_original_snapshots() -> Result<()> {
                 })
             })
             .await?;
-        ensure!(
-            outcome.fold(
-                |_| false,
-                |_| false,
-                |_| false,
-                |_| false,
-                |_| true,
-                |_| false
-            ),
-            "expected ambiguous page commit"
-        );
+        failed_as(outcome, "commit-unknown", "ambiguous page commit")?;
         let fresh = Caller::connect(db.pg, "device_runtime", DOMAIN, BatchLimit::default()).await?;
         let mut before = Vec::new();
         for id in ["last", "first"] {
@@ -228,4 +211,43 @@ async fn uncertain_recovery_page_replays_original_snapshots() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn publication_observed_after_deadline_expires_the_command() -> Result<()> {
+    run(async |db|{
+        let s=scope(TENANT,DEVICE)?;
+        let current=Coordinate::new(1,1)?;
+        let caller=&db.caller;
+        caller.initialize(s,current).await?;
+        let end:i64=sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint+4000000")
+            .fetch_one(&db.owner).await?;
+        let id=CommandId::parse("expiring")?;
+        let intent=CommandSpec::new(s,id,current,StateDigest::from_bytes([7;32]),end);
+        let delivery=Delivery::Outbox(message("expiring",s,DOMAIN,b"dispatch")?);
+        caller.attempt(s,move |st,tx|Box::pin(async move{st.queue(tx,intent,delivery).await})).await?.into_result()?;
+        publish(caller,s,DOMAIN,1).await?;
+        let mut gate=db.owner.begin().await?;
+        sqlx::raw_sql("LOCK TABLE rss_transactional_messaging.outbox IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *gate).await?;
+        let pid=super::barrier::pid(&mut gate).await?;
+        let release=async {
+            let waiter=super::barrier::waiting(&db.owner,pid,None).await?;
+            let query:String=sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid=$1")
+                .bind(waiter).fetch_one(&db.owner).await?;
+            ensure!(query.contains("rss_transactional_messaging.outbox") && query.trim_start().starts_with("SELECT"),
+                "expected publication lookup to be waiting, got {query}");
+            sqlx::query("SELECT pg_sleep(greatest(0,$1::bigint/1000000.0-extract(epoch FROM clock_timestamp()))::double precision)")
+                .bind(end).execute(&mut *gate).await?;
+            gate.commit().await?;
+            anyhow::Ok(())
+        };
+        let (page,())=tokio::try_join!(caller.exact(s,&["expiring"]),release)?;
+        let persisted=caller.load("expiring",s).await?.context("missing expired command")?;
+        assert_eq!(page,[Some(persisted.clone())]);
+        assert_eq!(persisted.status(),Status::TimedOut);
+        assert_eq!(persisted.record().dispatched_at,None);
+        ensure!(persisted.record().terminal_at.is_some_and(|t|t>=end),"premature timeout");
+        Ok(())
+    }).await
 }

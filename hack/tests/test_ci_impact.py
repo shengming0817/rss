@@ -879,7 +879,7 @@ pub use cases::shared::Original;
         tests = "tests/device-command-postgres-integration/tests/"
         shared = regular | {"recovery-scale"}
         cases = {
-            owner + "src/supersede.rs": {"authority", "consumer"},
+            owner + "src/supersede.rs": {"authority", "consumer", "direct"},
             owner + "src/store.rs": shared,
             owner + "src/persistence.rs": shared,
             owner + "migrations/0001_create_device_command.sql": shared,

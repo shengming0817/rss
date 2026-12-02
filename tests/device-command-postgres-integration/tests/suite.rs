@@ -27,6 +27,7 @@ id = "device-command-postgres.direct"
 owner_package = "rss-device-command-postgres"
 owns_containers = true
 namespace = "direct"
+inputs = ["src/supersede.rs"]
 test_inputs = ["tests/direct/"]
 
 [[risk_group]]

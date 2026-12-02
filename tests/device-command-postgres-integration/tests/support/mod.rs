@@ -314,3 +314,29 @@ pub async fn with_database(
         }
     }
 }
+
+/// Keep transaction certainty and the adapter's redacted cause in failure output.
+pub fn failed_as<T>(
+    attempt: LocalTxAttempt<T, PgError>,
+    expected: &str,
+    scenario: &str,
+) -> Result<rss_transactional_messaging::transaction::LocalTxFailure<PgError>> {
+    let failure = attempt
+        .into_result()
+        .err()
+        .with_context(|| format!("{scenario}: expected {expected}, got committed"))?;
+    let actual = failure.as_attempt().fold(
+        |_| "committed",
+        |_| "not-started",
+        |_| "rolled-back",
+        |_| "rollback-failed",
+        |_| "commit-unknown",
+        |_| "fenced",
+    );
+    anyhow::ensure!(
+        actual == expected,
+        "{scenario}: expected {expected}, got {failure} ({:?})",
+        failure.error().kind()
+    );
+    Ok(failure)
+}

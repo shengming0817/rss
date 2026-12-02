@@ -47,17 +47,7 @@ async fn all_pages_follow_the_authority_transaction() -> Result<()> {
                 })
             })
             .await?;
-        ensure!(
-            rollback.fold(
-                |_| false,
-                |_| false,
-                |_| true,
-                |_| false,
-                |_| false,
-                |_| false
-            ),
-            "unconfirmed rollback"
-        );
+        failed_as(rollback, "rolled-back", "authority rollback")?;
         assert_eq!(coordinate(db, s).await?, (1, 1));
         assert_eq!(c.load("a", s).await?, Some(a.clone()));
         assert_eq!(c.load("b", s).await?, Some(b.clone()));
@@ -143,12 +133,10 @@ async fn ordinary_commands_share_authority_and_takeover_fences_waiter() -> Resul
                             .map_err(|_| anyhow::anyhow!("holder disappeared"))
                     };
                     let (result, ()) = tokio::try_join!(waiter, unlock)?;
+                    let failure = failed_as(result, "rolled-back", "stale queue was not fenced")?;
                     ensure!(
-                        result
-                            .into_result()
-                            .err()
-                            .is_some_and(|e| e.error().kind() == MessagingErrorKind::OwnershipLost),
-                        "stale queue was not fenced"
+                        failure.error().kind() == MessagingErrorKind::OwnershipLost,
+                        "{failure}"
                     );
                 } else {
                     db.caller.queue("two", s, old, direct()).await?;

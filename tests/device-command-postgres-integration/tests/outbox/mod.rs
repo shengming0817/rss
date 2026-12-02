@@ -33,16 +33,10 @@ async fn append_conflict_rolls_back_staged_command() -> Result<()> {
                 Box::pin(async move { st.queue(tx, intent, Delivery::Outbox(conflict)).await })
             })
             .await?;
+        let failure = failed_as(result, "rolled-back", "append conflict")?;
         ensure!(
-            result.fold(
-                |_| false,
-                |_| false,
-                |e| e.kind() == MessagingErrorKind::Conflict,
-                |_| false,
-                |_| false,
-                |_| false
-            ),
-            "conflict did not roll back"
+            failure.error().kind() == MessagingErrorKind::Conflict,
+            "{failure}"
         );
         assert_eq!(db.caller.load("original-command", s).await?, None);
         assert_eq!(outbox_count(db, "dispatch").await?, 1);
@@ -87,17 +81,7 @@ async fn unknown_enqueue_resolves_both_outcomes_by_original_identity() -> Result
                     move |tx| Box::pin(async move { st.queue(tx, intent, msg).await }),
                 )
                 .await;
-            ensure!(
-                outcome.fold(
-                    |_| false,
-                    |_| false,
-                    |_| false,
-                    |_| false,
-                    |_| true,
-                    |_| false
-                ),
-                "expected CommitUnknown for {id}"
-            );
+            failed_as(outcome, "commit-unknown", &format!("unknown enqueue {id}"))?;
             let fresh =
                 Caller::connect(db.pg, "device_runtime", DOMAIN, BatchLimit::default()).await?;
             let before = fresh.load(id, s).await?;

@@ -29,17 +29,11 @@ async fn lost_claim_confirmation_recovers_original_issuance() -> Result<()> {
         db.caller
             .runtime
             .inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck);
-        ensure!(
-            claim(&db.caller, s, coord, id).await?.fold(
-                |_| false,
-                |_| false,
-                |_| false,
-                |_| false,
-                |_| true,
-                |_| false
-            ),
-            "expected unknown claim"
-        );
+        failed_as(
+            claim(&db.caller, s, coord, id).await?,
+            "commit-unknown",
+            "direct claim",
+        )?;
         let fresh = Caller::connect(db.pg, "device_runtime", DOMAIN, BatchLimit::default()).await?;
         let saved = fresh
             .load("direct", s)
@@ -57,13 +51,14 @@ async fn lost_claim_confirmation_recovers_original_issuance() -> Result<()> {
         assert_eq!(replay.dispatch_id_at(&saved, at), Some(id));
         assert_eq!(fresh.load("direct", s).await?, Some(saved));
         let other = ClaimId::parse("0d9cdad2-218d-4b7e-b095-ec6bea72aa6f")?;
+        let failure = failed_as(
+            claim(&fresh, s, coord, other).await?,
+            "rolled-back",
+            "different issuance accepted",
+        )?;
         ensure!(
-            claim(&fresh, s, coord, other)
-                .await?
-                .into_result()
-                .err()
-                .is_some_and(|e| e.error().kind() == MessagingErrorKind::Conflict),
-            "different issuance accepted"
+            failure.error().kind() == MessagingErrorKind::Conflict,
+            "{failure}"
         );
         let report = DeviceReport {
             scope: s,
@@ -91,6 +86,36 @@ async fn lost_claim_confirmation_recovers_original_issuance() -> Result<()> {
                 .await?;
         assert_eq!(dispatches, 0);
         fresh.runtime.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_authority_cannot_claim_a_current_command() -> Result<()> {
+    run(async |db| {
+        let s = scope(TENANT, DEVICE)?;
+        let old = Coordinate::new(1, 1)?;
+        let current = Coordinate::new(1, 2)?;
+        let c = &db.caller;
+        c.initialize(s, old).await?;
+        c.attempt(s, move |st, tx| {
+            Box::pin(async move { st.advance(tx, s, old, current).await })
+        })
+        .await?
+        .into_result()?;
+        let before = c.queue("direct", s, current, direct()).await?;
+        let issuance = ClaimId::parse("0d9cdad2-218d-4b7e-b095-ec6bea72aa6f")?;
+        let failure = failed_as(
+            claim(c, s, old, issuance).await?,
+            "rolled-back",
+            "stale direct claim",
+        )?;
+        ensure!(
+            failure.error().kind() == MessagingErrorKind::OwnershipLost,
+            "{failure}"
+        );
+        assert_eq!(c.load("direct", s).await?, Some(before));
         Ok(())
     })
     .await

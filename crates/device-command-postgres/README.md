@@ -144,7 +144,16 @@ NEXTEST_SUCCESS_OUTPUT=immediate make ci CI_PART=tests \
   CI_FILTER='package(=device-command-postgres-integration) and test(=authority_cost::takeover_under_fixed_load)'
 ```
 
-The successful run saves the candidate SHA and per-load commit time, WAL and contended peer
-wait samples in `results/providers/authority-cost.json` under `CI_ARTIFACTS` (default
-`.local-ci-runs/current`). Each run measures its checked-out candidate. For a comparison,
-use identical fixture code, load, configuration and hardware for both revisions.
+Each successful CI invocation saves the candidate SHA and per-load samples in a new
+`.local-ci-runs/device-command-authority/<candidate>-<launcher-run-id>.json` under the checkout.
+This receipt survives rerunning the same CI artifact directory. To measure a revision that
+predates this harness, set the same `CI_MEASUREMENT` as above and run:
+
+```sh
+python3 tests/device-command-postgres-integration/compare_authority.py \
+  --candidate HEAD --output .local-ci-runs/authority-comparison-01
+```
+
+Choose a new output directory. The comparison runs the candidate's test code with each
+revision's production libraries and external dependency pins on the same host, validates every
+requested sample and retains separate baseline and candidate JSON and process logs.
