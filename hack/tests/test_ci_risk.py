@@ -37,7 +37,9 @@ class ConsumerProof(unittest.TestCase):
             (pkg / 'tests').mkdir()
             header = '/* rss-ci\n[[risk_group]]\nid="engine.socket"\nowner_package="engine"\n'
             source = pkg / 'tests/socket.rs'
-            source.write_text(header + '*/\nmod off { #[test] fn same() { assert!(!cfg!(feature="enabled")); } }\n')
+            cases = ('#[cfg(not(feature="enabled"))] mod off { #[test] fn same() { assert!(!cfg!(feature="enabled")); } }\n'
+                     '#[cfg(feature="enabled")] mod on { #[test] fn same() { assert!(cfg!(feature="enabled")); } }\n')
+            source.write_text(header + 'namespace="off"\n*/\n' + cases)
             def command(*args):
                 return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True).stdout.strip()
             def commit(msg):
@@ -47,8 +49,7 @@ class ConsumerProof(unittest.TestCase):
             command('cargo', 'generate-lockfile', '--offline')
             command('/usr/bin/git','init','-q')
             base = commit('base')
-            source.write_text(header + 'namespace="on"\nfeatures=["enabled"]\n*/\n' +
-                              'mod on { #[test] fn same() { assert!(cfg!(feature="enabled")); } }\n')
+            source.write_text(header + 'namespace="on"\nfeatures=["enabled"]\n*/\n' + cases)
             head = commit('change test-owned group')
             env = dict(CI_BASE=base, CI_HEAD=head, CI_FULL='0', CI_FILTER='all()', CARGO_TARGET_DIR=str(root/'target'))
             with patch.dict(os.environ, env), patch.object(pipeline, 'ROOT', root), patch.object(pipeline, 'ARTIFACTS', artifacts):
@@ -72,15 +73,15 @@ class ConsumerProof(unittest.TestCase):
 
     def test_actual_binary_identity_and_role_conflicts(self):
         group = dict(id='one', consumer='sample', binary='first', namespace='', selected=True, role='regular',
-                     brokers=[], reason='regular-full', triggers=[])
+                     brokers=[], reason='regular-full', triggers=[], owner_package='sample')
         members = [group, group | {'id':'two'}, group | {'id':'three','binary':'second'}]
         available = {('sample', f'sample::{b}', 'same'):False for b in ('first','second')}
         plan = dict(requested='all()', risk_groups=members)
-        rows = pipeline.archived_tests(plan, members, [], {}, available)
+        rows = pipeline.archived_tests(plan, members, [], {}, available, [])
         self.assertEqual([(r['binary'], r['risks']) for r in rows],
                          [('sample::first',['one','two']), ('sample::second',['three'])])
         with self.assertRaisesRegex(ValueError, 'conflicting roles'):
-            pipeline.archived_tests(plan, members + [group | {'role':'child'}], [], {}, available)
+            pipeline.archived_tests(plan, members + [group | {'role':'child'}], [], {}, available, [])
 
 if __name__ == '__main__':
     unittest.main()

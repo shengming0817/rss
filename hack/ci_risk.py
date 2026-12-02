@@ -65,6 +65,9 @@ def declarations(root, metadata, *, require=True):
                     scale_inputs=paths(row.get('scale_inputs', []), owner_root) +
                                  paths(row.get('workspace_inputs', []), PurePosixPath()),
                     test_inputs=paths(row.get('test_inputs', []), consumer_root), brokers=brokers)
+                for rule in groups[key]['inputs'] + groups[key]['test_inputs'] + groups[key]['scale_inputs']:
+                    if not (root / rule).exists() or (rule.endswith('/') != (root / rule).is_dir()):
+                        raise ValueError(f'{source}: stale input rule {rule}')
     return groups
 
 

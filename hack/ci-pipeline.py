@@ -213,7 +213,7 @@ def archive_specs(plan):
             yield f'risk-{i}', ['-p', package, *flags, *[v for b in binaries for v in ('--test', b)]], members
 
 
-def archived_tests(plan, members, args, dep_info, available):
+def archived_tests(plan, members, args, dep_info, available, decisions):
     permitted = available if plan['requested'] == 'all()' else inventory(args, plan['requested'])
     targets = {(g['consumer'], g['binary']) for g in plan['risk_groups']}
     rows, matched = [], set()
@@ -246,15 +246,24 @@ def archived_tests(plan, members, args, dep_info, available):
     # Narrow only when every requested reader was found in the candidate's compiled binaries.
     readers = {e['compiled_input'] for g in members for e in g['triggers'] if e['compiled_input']}
     known = bool(readers) and readers <= set().union(*dep_info.values())
-    if known:
-        include = set()
-        for g in members:
-            sources = dep_info.get(g['binary'], set())
-            events = g['triggers']
-            if (g['reason'] != 'input-match' or not sources or not events or
-                    any(not e['compiled_input'] or e['compiled_input'] in sources for e in events)):
-                include.add(g['id'])
-        rows = [row for row in rows if include.intersection(row['risks'])]
+    include = set()
+    for group in members:
+        if not group['selected']:
+            continue
+        sources = dep_info.get(group['binary'], set())
+        if (known and group['reason'] == 'input-match' and sources and group['triggers'] and
+                all(e['compiled_input'] and e['compiled_input'] not in sources for e in group['triggers'])):
+            reason = 'not-a-compiled-reader'
+        elif any(group['id'] in row['risks'] for row in rows):
+            reason = 'runnable'
+            include.add(group['id'])
+        else:
+            reason = 'outside-explicit-filter'
+        decisions.append(dict(owner_package=group['owner_package'], id=group['id'], binary=group['binary'], reason=reason))
+    if members:
+        for row in rows:
+            row['risks'] = [key for key in row['risks'] if key in include]
+        rows = [row for row in rows if row['risks']]
     return rows
 
 
@@ -330,7 +339,8 @@ def build(plan):
             args = metadata_args(extracted)
             identity = json.loads((extracted / 'target/nextest/binaries-metadata.json').read_text())['rust-build-meta']
             available = inventory(args)
-            rows = archived_tests(plan, members, args, deps, available)
+            decisions = []
+            rows = archived_tests(plan, members, args, deps, available, decisions)
             all_names = {}
             for _, binary, name in available:
                 all_names.setdefault(binary, set()).add(name)
@@ -350,7 +360,7 @@ def build(plan):
                 expression = exact_filter(entries, all_names)
                 groups[lane].append(dict(archive=key, tests=entries, expression=expression, ignored=ignored,
                                          brokers=brokers, launcher=launcher))
-            archives[key] = dict(digest=sha(archive), cargo_args=flags, platforms=identity['platforms'],
+            archives[key] = dict(digest=sha(archive), cargo_args=flags, platforms=identity['platforms'], decisions=decisions,
                                  features={k: sorted(v) for k,v in sorted(features.items())})
     if plan['requested'] != 'all()' and not any(groups.values()):
         raise ValueError('explicit CI_FILTER matched no runnable tests')
