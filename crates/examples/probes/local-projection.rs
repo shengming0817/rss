@@ -50,6 +50,7 @@ impl PgConsumerEffect<Vec<u8>> for Effect {
     }
 }
 
+#[cfg(not(test))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     #[derive(serde::Deserialize)]
@@ -60,6 +61,10 @@ async fn main() -> anyhow::Result<()> {
         install: bool,
     }
     let Input { pg: input, install } = pg::read()?;
+    run(input, install).await
+}
+
+pub async fn run(input: pg::Input, install: bool) -> anyhow::Result<()> {
     if install {
         let pool = input.pool().await?;
         let mut tx = pool.begin().await?;

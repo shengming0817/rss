@@ -6,23 +6,12 @@ rust-version.workspace = true
 publish = false
 [lints]
 workspace = true
-[dev-dependencies]
-rss-examples = { path = "../../crates/examples", features = ["saga-pg"] }
 
-rss-saga = { workspace = true, features = ["rss-runtime"] }
-rss-saga-postgres = { workspace = true, features = ["rss-runtime"] }
-rss-request-context.workspace = true
-rss-data-protection.workspace = true
-testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "net"] }
-tokio-util.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "uuid"] }
-uuid = { workspace = true, features = ["v4"] }
+[dev-dependencies]
 anyhow.workspace = true
-ring.workspace = true
-deadpool-redis.workspace = true
-thiserror.workspace = true
+rss-examples = { path = "../../crates/examples", features = ["saga-pg"] }
+rss-saga-postgres.workspace = true
 serde_json.workspace = true
-tokio-rustls.workspace = true
-rustls.workspace = true
-rss-contract.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+testkit = { path = "../../crates/testkit", features = ["containers"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

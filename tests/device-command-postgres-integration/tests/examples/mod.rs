@@ -5,8 +5,7 @@ async fn example_consumer() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(120), async {
         let network = testkit::bridge_network("device-command-example").await?;
         let fixture = testkit::postgres_tls(testkit::NetworkAttachment {network:network.name(),dns_name:"device-command-example"},testkit::PgTlsServerIdentity::MatchingHost).await?;
-        let setup = setup(&fixture).await?;
-        let owner = &setup.owner;
+        let owner = setup(&fixture).await?;
         let mut input = testkit::example_process::pg_input(&fixture, "device_runtime", "f47ac10b-58cc-4372-a567-0e02b2c3d479");
         input["target"] = serde_json::json!(([1u8;16]));
         input["lineage"] = serde_json::json!(([2u8;16]));
@@ -22,9 +21,8 @@ async fn example_consumer() -> anyhow::Result<()> {
             }
             Err(error) => return Err(error.into()),
         }
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_device_command.commands WHERE command_id='example' AND status='applied'").fetch_one(owner).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_device_command.commands WHERE command_id='example' AND status='applied'").fetch_one(&owner).await?;
         anyhow::ensure!(count == 1, "durable example result missing");
-        setup.runtime.close().await;
         owner.close().await;
         Ok::<(), anyhow::Error>(())
     }).await??;

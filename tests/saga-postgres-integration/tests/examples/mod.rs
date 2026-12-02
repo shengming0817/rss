@@ -12,8 +12,7 @@ async fn example_consumer() -> anyhow::Result<()> {
             testkit::PgTlsServerIdentity::MatchingHost,
         )
         .await?;
-        let (owner, pool) = provision(&fixture).await?;
-        pool.close().await;
+        let owner = provision(&fixture).await?;
         let input = testkit::example_process::pg_input(
             &fixture,
             "saga_runtime",
