@@ -751,6 +751,7 @@ impl PgRuntime {
             Err(TryAcquireError::Closed) => Err(sqlx::Error::PoolClosed.into()),
         }
     }
+    #[cfg(feature = "recovery")]
     pub(crate) async fn acquire(&self) -> Result<ConnectionLease, sqlx::Error> {
         self.acquire_with(PoolAccess::Ordinary).await
     }

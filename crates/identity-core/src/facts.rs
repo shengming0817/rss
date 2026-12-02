@@ -1,17 +1,7 @@
 //! Shared source and observation semantics for authentication facts, not authentication proofs.
-use crate::{ValidationError, federation::FederationError};
+use crate::ValidationError;
 use serde::{Deserialize, Serialize};
 
-/// Structural lifetime range; deployment freshness is selected at issuance.
-pub fn valid_max_age(seconds: i64) -> bool {
-    seconds > 0
-}
-pub fn valid_snapshot_window(observed_at: i64, expires_at: i64) -> bool {
-    observed_at > 0
-        && expires_at
-            .checked_sub(observed_at)
-            .is_some_and(valid_max_age)
-}
 pub fn acceptable_observation(observed_at: i64, now: i64, future_skew_seconds: u32) -> bool {
     observed_at > 0
         && now > 0
@@ -26,7 +16,6 @@ pub enum FactUnavailableReason {
     LocalIdentity,
     NotConfigured,
     ClaimMissing,
-    NotYetValid,
 }
 
 /// A structurally valid observation source. Only a component-issued session can
@@ -84,22 +73,4 @@ fn valid_issuer(value: &str) -> bool {
                 && u.query().is_none()
                 && u.fragment().is_none()
         })
-}
-pub(crate) fn expires_at(
-    max_age: i64,
-    issued_at: i64,
-    expires_at: i64,
-    now: i64,
-    future_skew_seconds: u32,
-) -> Result<i64, FederationError> {
-    if !acceptable_observation(issued_at, now, future_skew_seconds)
-        || expires_at <= issued_at
-        || expires_at <= now
-    {
-        return Err(FederationError::Claims);
-    }
-    Ok(issued_at
-        .checked_add(max_age)
-        .ok_or(FederationError::Claims)?
-        .min(expires_at))
 }

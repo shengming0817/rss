@@ -281,7 +281,6 @@ impl Federation {
         }
         let locator = self.signer.verify(self.authority.instance(), &state)?;
         let commit_oidc = self.oidc.clone();
-        let group_policy = self.group_policy;
         let future_skew_seconds = self.authority.future_skew_seconds;
         let max_auth_facts_bytes = self.authority.max_auth_facts_bytes;
         let operation_proof_seconds = self.authority.operation_proof_seconds;
@@ -399,7 +398,7 @@ impl Federation {
                                 identity: identity_id,
                                 epoch: view.revocation_epoch,
                                 sequence: facts_sequence.ok_or_else(corrupt)?,
-                                facts: crate::auth_facts::AuthenticationFacts::collect(claims, view.version, group_policy, view.settings.claims().department_snapshot.as_ref(), now, future_skew_seconds)?,
+                                facts: crate::auth_facts::AuthenticationFacts::collect(claims, view.version, view.settings.claims().department_snapshot.as_ref())?,
                             }),
                             attempt.replacement,
                         )
@@ -517,7 +516,7 @@ pub(crate) async fn check_actor(
 }
 
 /// All callback outcomes share the same locked database observation.
-fn callback_expiry(
+pub(crate) fn callback_expiry(
     issued_at: i64,
     token_expiry: i64,
     attempt_expiry: i64,

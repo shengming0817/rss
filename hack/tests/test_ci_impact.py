@@ -789,7 +789,7 @@ pub use cases::shared::Original;
             "crates/device-command-postgres/src/lib.rs": {"device-command-postgres"},
             "crates/projection-postgres/src/lib.rs": {"observation-postgres", "projection-postgres"},
             "crates/transactional-messaging-postgres/migrations/install.sql": {
-                "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
+                "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres", "identity-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
             "tests/webhook-integration/tests/postgres.rs": {"webhook"},
@@ -848,6 +848,34 @@ pub use cases::shared::Original;
                                 ("timeseries-timescaledb-integration", "timescale_storage")]:
             self.assertIn((package, f"tests/{package}/tests/{target}.rs"), direct_readers)
 
+    def test_identity_pg_receipt_batch_and_fixture_trigger_boundaries(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        catalog = impact.ci_risk.declarations(RSS_ROOT, facts)
+        groups = {k: g for k, g in catalog.items() if g['consumer'] == 'identity-postgres-integration'}
+        plain = {g['id'] for g in groups.values() if not g['features']}
+        ledger = {'identity.ledger_provision'}
+        owner = 'crates/identity-postgres/'
+        consumer = 'tests/identity-postgres-integration/'
+        cases = {
+            owner + 'src/profiles/replay_receipt.sql': {'identity.receipts'} | ledger,
+            owner + 'src/federation.rs': plain | ledger,
+            owner + 'src/transaction.rs': plain | ledger,
+            owner + 'migrations/0001_authority.sql': plain | ledger,
+            consumer + 'tests/cases/federation_scale.rs': {'identity.federation_scale'} | ledger,
+            consumer + 'tests/support/lock.rs': {'identity.sessions', 'identity.federation_batches', 'identity.receipts'} | ledger,
+            'crates/identity-oidc/src/entra.rs': set(),
+        }
+        self.assertIn('identity.federation_scale', plain)
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [('M', p) for p in cases], facts, groups, set(), events, old=False)
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual({groups[k]['id'] for k, rows in events.items()
+                                  if any(e['changed_input'] == path for e in rows)}, expected)
+
     def test_scale_triggers_known_or_unknown_outbox_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
@@ -860,7 +888,8 @@ pub use cases::shared::Original;
         events = {}
         impact.analyze_side(RSS_ROOT, 'HEAD', [('M', owner + p) for p in related | unrelated],
                             facts, groups, set(), events, old=False)
-        actual = {e['changed_input'] for k, rows in events.items() if groups[k]['role'] == 'scale' for e in rows}
+        actual = {e['changed_input'] for k, rows in events.items()
+                  if groups[k]['id'] == 'pg.outbox.partition-head' for e in rows}
         self.assertEqual(actual, {owner + p for p in related})
 
     def test_declared_target_move_and_exit(self):
