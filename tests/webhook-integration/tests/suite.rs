@@ -3,21 +3,25 @@
 id = "webhook.https"
 owner_package = "rss-transactional-messaging-webhook"
 namespace = "https"
+test_inputs = ["tests/https.rs"]
 
 [[risk_group]]
 id = "webhook.pool"
 owner_package = "rss-transactional-messaging-webhook"
 namespace = "pool"
+test_inputs = ["tests/pool.rs"]
 
 [[risk_group]]
 id = "webhook.postgres"
 owner_package = "rss-transactional-messaging-webhook"
 namespace = "postgres"
+test_inputs = ["tests/postgres.rs"]
 
 [[risk_group]]
 id = "webhook.examples"
 owner_package = "rss-transactional-messaging-webhook"
 namespace = "examples"
+test_inputs = ["tests/examples.rs"]
 */
 mod examples;
 mod https;

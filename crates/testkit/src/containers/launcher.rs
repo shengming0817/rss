@@ -185,6 +185,15 @@ pub async fn launch(arguments: Vec<String>) -> Result<i32> {
         Ok(Err(_)) => "failed",
         Err(_) => "timeout",
     };
+    if let Some(path) = std::env::var_os("RSS_TEST_LAUNCH_RESULT") {
+        let receipt = serde_json::json!({
+            "preparation": if result.is_err() && failure_class == "fixture-startup-error" { "failed" } else { "ready" },
+            "child_exit": result.as_ref().ok(),
+            "execution_error": result.as_ref().err().map(|_| failure_class),
+            "cleanup": cleanup,
+        });
+        std::fs::write(path, receipt.to_string())?;
+    }
     match (result, cleanup) {
         (result, "success") => result,
         (Ok(code), cleanup) => {

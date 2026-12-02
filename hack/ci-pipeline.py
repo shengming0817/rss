@@ -19,18 +19,11 @@ import time
 import tomllib
 import uuid
 
-INTEGRATION = 'package(/-integration$/)'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_risk
+
 COMPILER = 'binary(/(^trybuild$|_trybuild$|^optional_features$|^feature_matrix$|^consumer$)/)'
-AMQP = 'package(=amqp-integration)'
-KAFKA = 'package(=kafka-integration)'
-# One partition definition, consumed by both inventory verification and execution.
-GROUPS = {
-    'unit': f'not ({INTEGRATION}) and not ({COMPILER})',
-    'consumer': f'not ({INTEGRATION}) and ({COMPILER})',
-    'amqp': AMQP,
-    'kafka': KAFKA,
-    'providers': f'({INTEGRATION}) and not ({AMQP}) and not ({KAFKA})',
-}
+GROUPS = {'unit': (), 'consumer': (), 'amqp': ('amqp-integration',), 'kafka': ('kafka-integration',), 'providers': ()}
 ROOT = Path.cwd().resolve()
 ARTIFACTS = Path(os.environ.get('CI_ARTIFACTS', ROOT / '.local-ci-runs/current')).resolve()
 
@@ -113,34 +106,47 @@ def sha(path):
 
 
 def selection():
-    full = os.environ.get('CI_FULL') == '1'
+    head = run(['/usr/bin/git', 'rev-parse', '--verify', '--end-of-options',
+                os.environ.get('CI_HEAD', 'HEAD') + '^{commit}'], capture=True).strip()
+    if head != run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip():
+        raise ValueError('CI_HEAD differs from candidate checkout')
+    base = os.environ.get('CI_BASE', 'origin/develop')
+    base_result = subprocess.run(['/usr/bin/git', 'rev-parse', '--verify', '--end-of-options', base + '^{commit}'],
+                                 capture_output=True, text=True)
+    if base_result.returncode == 0:
+        base = base_result.stdout.strip()
+    impact = json.loads(run(['python3', 'hack/ci-impact.py', '--base', base, '--head', head], capture=True))
+    if (not isinstance(impact, dict) or set(impact) != {'full', 'packages', 'reasons', 'risk_groups'}
+            or type(impact['full']) is not bool or not isinstance(impact['risk_groups'], list)
+            or ci_risk.names(impact['packages'], r'[\w-]+') != impact['packages']
+            or not isinstance(impact['reasons'], list) or (impact['full'] and impact['packages'])):
+        raise ValueError('invalid impact contract or unavailable candidate risk declarations')
     requested = os.environ.get('CI_FILTER', 'all()')
-    if requested != 'all()':
-        d = {'full': True, 'packages': [], 'reasons': ['explicit-filter'], 'filter': requested, 'pg_inputs': []}
-    else:
-        try:
-            d = json.loads(run(['python3', 'hack/ci-impact.py', '--base', os.environ.get('CI_BASE', 'origin/develop'), '--head', os.environ.get('CI_HEAD', 'HEAD')], capture=True))
-            assert set(d) == {'full', 'packages', 'reasons', 'filter', 'pg_inputs'}
-            assert type(d['full']) is bool and type(d['packages']) is list and type(d['reasons']) is list
-            assert isinstance(d['filter'], str) and d['filter']
-            assert isinstance(d['pg_inputs'], list) and all(isinstance(p, str) and p for p in d['pg_inputs'])
-            assert not d['pg_inputs'] or (not d['full'] and 'postgres-integration' in d['packages'])
-            assert all(type(p) is str and re.fullmatch(r'[A-Za-z0-9_-]+', p) for p in d['packages'])
-            assert d['packages'] == sorted(set(d['packages']))
-            assert all(type(r) is str and r for r in d['reasons'])
-            assert not d['full'] or (not d['packages'] and d['reasons'] and d['filter'] == 'all()')
-        except (AssertionError, ValueError, TypeError, RuntimeError):
-            d = {'full': True, 'packages': [], 'reasons': ['invalid-selection'], 'filter': 'all()', 'pg_inputs': []}
-        if d['full']:
-            print('ci: workspace fallback: ' + ', '.join(d['reasons']), file=sys.stderr)
-        scale = d['full'] or 'outbox-scale' in d['reasons']
-        if full:
-            d = d | {'full': True, 'packages': [], 'reasons': sorted(set(d['reasons']) | {'explicit-full'}),
-                     'filter': 'all()', 'pg_inputs': []}
-        if not scale:
-            d['filter'] = 'default()' if d['filter'] == 'all()' else f'({d["filter"]}) and default()'
-    return d | {'coverage': d['full'] and requested == 'all()', 'deep': full, 'sha': run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip(),
-                'base': os.environ.get('CI_BASE', 'origin/develop')}
+    deep = os.environ.get('CI_FULL') == '1'
+    full = deep or impact['full'] or requested != 'all()'
+    measurement = json.loads(os.environ['CI_MEASUREMENT']) if os.environ.get('CI_MEASUREMENT') else None
+    if measurement is not None and (requested == 'all()' or not isinstance(measurement, dict)
+            or not all(measurement.get(k) for k in ('baseline', 'load', 'configuration'))):
+        raise ValueError('measurement requires an explicit filter, baseline, load and configuration')
+    for group in impact['risk_groups']:
+        role = group['role']
+        if role == 'child':
+            reason = 'parent-only'
+        elif role == 'measurement':
+            reason = 'explicit-measurement' if measurement else 'measurement-not-requested'
+        elif requested != 'all()':
+            reason = 'explicit-filter'
+        elif impact['full']:
+            reason = 'unknown-impact'
+        elif role == 'regular' and deep:
+            reason = 'regular-full'
+        else:
+            reason = group['reason']
+        group['reason'] = reason
+        group['selected'] = reason not in ('parent-only', 'measurement-not-requested', 'no-related-input')
+    return impact | {'full': full, 'packages': [] if full else impact['packages'], 'format': 'risk-inventory-1',
+                     'requested': requested, 'measurement': measurement, 'coverage': full and requested == 'all()',
+                     'deep': deep, 'sha': head, 'base': base}
 
 
 def packages(plan):
@@ -168,40 +174,103 @@ def metadata_args(extracted):
 
 
 def inventory(arguments, expression='all()'):
-    data = json.loads(run(['cargo', 'nextest', 'list', '--ignore-default-filter', *arguments, '-E', expression, '--message-format', 'json'], capture=True))
-    return sorted([f'{binary}\t{name}' for binary, suite in data['rust-suites'].items()
-                   for name, test in suite.get('testcases', {}).items()
-                   if test['filter-match']['status'] == 'matches' and not test['ignored']])
+    data = json.loads(run(['cargo', 'nextest', 'list', '--ignore-default-filter', *arguments,
+                           '-E', expression, '--message-format', 'json'], capture=True))
+    return {(suite['package-name'], binary, name): test['ignored']
+            for binary, suite in data['rust-suites'].items()
+            for name, test in suite.get('testcases', {}).items() if test['filter-match']['status'] == 'matches'}
 
 
-def pg_fixture_filter(readers, messages):
-    # ref: rustc_interface/src/passes.rs write_out_deps emits a phony Make
-    # rule for every source file compiled into this particular executable.
-    required = {(ROOT / p).resolve() for p in readers}
-    found, unrelated = set(), set()
-    manifest = ROOT / 'tests/postgres-integration/Cargo.toml'
-    for line in messages.splitlines():
-        item = json.loads(line)
-        if (item.get('reason') != 'compiler-artifact' or item.get('manifest_path') != str(manifest)
-                or item['target']['kind'] != ['test'] or not item.get('executable')):
+def compiled_sources(message):
+    """rustc writes one phony make target for every source used to build this executable."""
+    try:
+        rules = Path(message['executable']).with_suffix('.d').read_text().splitlines()
+        sources = {(ROOT / re.sub(r'\\(.)', r'\1', line[:-1])).resolve()
+                   for line in rules if line.endswith(':') and not line.startswith('#')}
+        if Path(message['target']['src_path']).resolve() in sources:
+            return {p.relative_to(ROOT).as_posix() for p in sources if p.is_relative_to(ROOT)}
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return set()
+
+
+def archive_specs(plan):
+    """Workspace checks keep their own profile. Each T2 consumer resolves its own Cargo features."""
+    groups = plan['risk_groups']
+    integrations = {g['consumer'] for g in groups if g['consumer'].endswith('-integration')}
+    regular = sorted(set(plan['packages']) - integrations)
+    if plan['full'] or regular:
+        args = (['--workspace'] + [v for p in sorted(integrations) for v in ('--exclude', p)] if plan['full']
+                else [v for p in regular for v in ('-p', p)])
+        yield 'workspace', ['--all-features', *args], []
+    profiles = {}
+    for group in groups:
+        profile = (group['consumer'], tuple(ci_risk.feature_args(group)))
+        profiles.setdefault(profile, []).append(group)
+    for i, ((package, flags), members) in enumerate(sorted(profiles.items())):
+        binaries = sorted({g['binary'] for g in members if g['selected']})
+        if binaries:
+            yield f'risk-{i}', ['-p', package, *flags, *[v for b in binaries for v in ('--test', b)]], members
+
+
+def archived_tests(plan, members, args, dep_info, available):
+    permitted = available if plan['requested'] == 'all()' else inventory(args, plan['requested'])
+    targets = {(g['consumer'], g['binary']) for g in plan['risk_groups']}
+    rows, matched = [], set()
+    for (package, binary, name), ignored in sorted(available.items()):
+        target = binary.removeprefix(package + '::')
+        entry = (package, binary, name)
+        if not members:
+            if (package, target) in targets or ignored or entry not in permitted:
+                continue
+            if package.endswith('-integration'):
+                raise ValueError(f'undeclared integration target: {binary}')
+            rows.append(dict(package=package, binary=binary, name=name, risks=[], brokers=[], ignored=False))
             continue
-        target = item['target']
-        try:
-            rules = Path(item['executable']).with_suffix('.d').read_text().splitlines()
-            sources = {(ROOT / re.sub(r'\\(.)', r'\1', rule[:-1])).resolve()
-                       for rule in rules if rule.endswith(':') and not rule.startswith('#')}
-        except (OSError, ValueError, RuntimeError):
-            return 'all()'
-        if Path(target['src_path']).resolve() not in sources:
-            return 'all()'
-        matches = required & sources
-        found.update(matches)
-        if not matches and re.fullmatch(r'[A-Za-z0-9_-]+', target['name']):
-            unrelated.add(target['name'])
-    if found != required or not unrelated:
-        return 'all()'
-    omitted = ' or '.join(f'binary(={name})' for name in sorted(unrelated))
-    return f'not (package(=postgres-integration) and ({omitted}))'
+        owners = [g for g in members if g['binary'] == target and ci_risk.member(name, g)]
+        if not owners or len({g['role'] for g in owners}) != 1:
+            raise ValueError(f'unowned test or conflicting roles: {binary} {name}')
+        selected = []
+        for g in owners:
+            if not g['selected'] or (ignored and g['role'] not in ('measurement', 'scale')):
+                continue
+            matched.add(g['id'])
+            if entry in permitted:
+                selected.append(g)
+        if selected:
+            rows.append(dict(package=package, binary=binary, name=name, risks=[g['id'] for g in selected],
+                             ignored=ignored, brokers=sorted({b for g in selected for b in g['brokers']})))
+    for g in members:
+        if g['selected'] and g['id'] not in matched:
+            raise ValueError(f"selected risk group {g['id']} has zero runnable entries")
+    # Narrow only when every requested reader was found in the candidate's compiled binaries.
+    readers = {e['compiled_input'] for g in members for e in g['triggers'] if e['compiled_input']}
+    known = bool(readers) and readers <= set().union(*dep_info.values())
+    if known:
+        include = set()
+        for g in members:
+            sources = dep_info.get(g['binary'], set())
+            events = g['triggers']
+            if (g['reason'] != 'input-match' or not sources or not events or
+                    any(not e['compiled_input'] or e['compiled_input'] in sources for e in events)):
+                include.add(g['id'])
+        rows = [row for row in rows if include.intersection(row['risks'])]
+    return rows
+
+
+def exact_filter(rows, available):
+    """Use complete binary IDs when possible, keeping large unit runs below argv limits."""
+    selected = {}
+    for row in rows:
+        selected.setdefault(row['binary'], set()).add(row['name'])
+    expressions = []
+    for binary, names in sorted(selected.items()):
+        expr = f'binary_id(={binary})'
+        if names != available[binary]:
+            escaped = '|'.join(re.escape(n).replace('/', r'\/') for n in sorted(names))
+            expr = f'({expr} and test(/^(?:{escaped})$/))'
+        expressions.append(expr)
+    return ' or '.join(expressions)
 
 
 def build(plan):
@@ -210,86 +279,110 @@ def build(plan):
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
     target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / ('ci-coverage' if plan['coverage'] else 'ci-tests')
-    # Cargo resolves relative CARGO_HOME against the invocation directory; empty means default.
-    cargo_home = Path(os.environ.get('CARGO_HOME') or Path.home() / '.cargo')
-    if not cargo_home.is_absolute():
-        cargo_home = ROOT / cargo_home
+    cargo_home = (ROOT / (os.environ.get('CARGO_HOME') or Path.home() / '.cargo')).resolve()
     env = os.environ | {'CARGO_TARGET_DIR': str(target), 'CARGO_HOME': str(cargo_home)}
     if plan['coverage']:
         env = coverage_env(env)
     target.mkdir(parents=True, exist_ok=True)
     for old in target.glob('*.profraw'):
         old.unlink()
-    args = packages(plan)
-    has_providers = plan['full'] or any(p.endswith('-integration') for p in plan['packages'])
-    if has_providers and not plan['full'] and 'testkit' not in plan['packages']:
-        args += ['-p', 'testkit'] # build the fixture executable once, without expanding selected tests
-    archive = bundle / 'tests.tar.zst'
-    messages = run(['cargo', 'nextest', 'archive', '--locked', '--all-features', *args, '--cargo-message-format', 'json', '--archive-file', str(archive)], env=env, capture=True)
-    supplemental = {}
-    if plan['coverage']:
-        # Proc-macro execution belongs to the original build coverage, but nextest does not archive these objects.
-        for line in messages.splitlines():
-            message = json.loads(line)
-            if message.get('reason') == 'compiler-artifact' and message['target']['kind'] == ['proc-macro'] and not message['profile']['test'] and Path(message['manifest_path']).is_relative_to(ROOT):
-                for name in message['filenames']:
-                    source = Path(name)
-                    relative = Path('objects') / source.name
-                    (bundle / relative).parent.mkdir(exist_ok=True)
-                    shutil.copy2(source, bundle / relative)
-                    supplemental[str(relative)] = sha(source)
-        for source in target.glob('*.profraw'):
-            relative = Path('profiles') / source.name
-            (bundle / relative).parent.mkdir(exist_ok=True)
-            shutil.copyfile(source, bundle / relative)
-            supplemental[str(relative)] = sha(source)
-    selected = 'all()' if plan['full'] else ' or '.join(f'package(={p})' for p in plan['packages'])
-    selected = f'({selected}) and ({plan["filter"]})'
-    if plan['pg_inputs']:
-        selected = f'({selected}) and ({pg_fixture_filter(plan["pg_inputs"], messages)})'
-    extracted = ARTIFACTS / 'inventory'
-    if extracted.exists():
-        shutil.rmtree(extracted)
-    extracted.mkdir()
-    all_tests = inventory(['--archive-file', str(archive), '--extract-to', str(extracted), '--workspace-remap', str(ROOT)], selected)
-    if plan['reasons'] == ['explicit-filter'] and not all_tests:
+    groups = {g: [] for g in GROUPS}
+    archives, supplemental = {}, {}
+    for key, flags, members in archive_specs(plan):
+        archive = bundle / f'{key}.tar.zst'
+        output = run(['cargo', 'nextest', 'archive', '--locked', *flags, '--cargo-message-format', 'json',
+                      '--archive-file', str(archive)], env=env, capture=True)
+        deps, features = {}, {}
+        for line in output.splitlines():
+            msg = json.loads(line)
+            if msg.get('reason') != 'compiler-artifact':
+                continue
+            path = Path(msg['manifest_path'])
+            if not path.is_relative_to(ROOT):
+                continue
+            features.setdefault(str(path.relative_to(ROOT)), set()).add(tuple(sorted(msg['features'])))
+            kind = msg['target']['kind']
+            if kind == ['test'] and msg.get('executable'):
+                deps[msg['target']['name']] = compiled_sources(msg)
+            if plan['coverage'] and kind == ['proc-macro'] and not msg['profile']['test']:
+                for name in msg['filenames']:
+                    dest = Path('objects') / Path(name).name
+                    (bundle / dest).parent.mkdir(exist_ok=True)
+                    shutil.copy2(name, bundle / dest)
+                    supplemental[str(dest)] = sha(bundle / dest)
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
+            extracted = Path(directory)
+            run(['cargo', 'nextest', 'list', '--archive-file', str(archive), '--extract-to', str(extracted),
+                 '--workspace-remap', str(ROOT), '--list-type', 'binaries-only', '--message-format', 'json'], capture=True)
+            args = metadata_args(extracted)
+            identity = json.loads((extracted / 'target/nextest/binaries-metadata.json').read_text())['rust-build-meta']
+            available = inventory(args)
+            rows = archived_tests(plan, members, args, deps, available)
+            all_names = {}
+            for _, binary, name in available:
+                all_names.setdefault(binary, set()).add(name)
+            consumer = inventory(args, COMPILER) if not members else {}
+            partitions = {}
+            for row in rows:
+                package = row['package']
+                if members:
+                    lane = next((g for g, packages in GROUPS.items() if package in packages), 'providers')
+                else:
+                    lane = 'consumer' if (package, row['binary'], row['name']) in consumer else 'unit'
+                partitions.setdefault((lane, row['ignored']), []).append(row)
+            for (lane, ignored), entries in partitions.items():
+                brokers = sorted({b for r in entries for b in r['brokers']})
+                launcher = bool(members and (brokers or any('containers' in f for f in
+                                features.get('crates/testkit/Cargo.toml', ()))))
+                expression = exact_filter(entries, all_names)
+                groups[lane].append(dict(archive=key, tests=entries, expression=expression, ignored=ignored,
+                                         brokers=brokers, launcher=launcher))
+            archives[key] = dict(digest=sha(archive), cargo_args=flags, platforms=identity['platforms'],
+                                 features={k: sorted(v) for k,v in sorted(features.items())})
+    if plan['requested'] != 'all()' and not any(groups.values()):
         raise ValueError('explicit CI_FILTER matched no runnable tests')
-    groups = {}
-    for group, expression in GROUPS.items():
-        expression = f'({selected}) and ({expression})'
-        groups[group] = {'filter': expression, 'tests': inventory(metadata_args(extracted), expression)}
-    union = [test for group in groups.values() for test in group['tests']]
-    if sorted(union) != all_tests or len(union) != len(set(union)):
-        raise ValueError('test groups omit or duplicate selected tests')
-    if has_providers:
-        shutil.copy2(extracted / 'target/debug/rss-test-launcher', bundle / 'rss-test-launcher')
-    manifest = {'plan': plan, 'toolchain': run(['rustc', '-Vv'], capture=True), 'cargo_home': env['CARGO_HOME'],
-                'archive': sha(archive), 'groups': groups, 'supplemental': supplemental,
-                'launcher': sha(bundle / 'rss-test-launcher') if has_providers else None}
+    launcher = None
+    if any(batch['launcher'] for batches in groups.values() for batch in batches):
+        if run(['cargo', 'build', '--locked', '-p', 'testkit', '--features', 'containers', '--bin', 'rss-test-launcher'], env=env):
+            raise ValueError('fixture launcher build failed')
+        shutil.copy2(target / 'debug/rss-test-launcher', bundle / 'rss-test-launcher')
+        launcher = sha(bundle / 'rss-test-launcher')
+    if plan['coverage']:
+        for source in target.glob('*.profraw'):
+            dest = Path('profiles') / source.name
+            (bundle / dest).parent.mkdir(exist_ok=True)
+            shutil.copyfile(source, bundle / dest)
+            supplemental[str(dest)] = sha(bundle / dest)
+    manifest = dict(plan=plan, toolchain=run(['rustc', '-Vv'], capture=True), cargo_home=str(cargo_home),
+                    archives=archives, groups=groups, supplemental=supplemental, launcher=launcher)
     write(bundle / 'manifest.json', manifest)
-    print(f'ci: inventory selected={len(all_tests)} groups=' + str({g: len(v['tests']) for g, v in groups.items()}))
+    print('ci: selected entries', {g: sum(len(b['tests']) for b in batches) for g,batches in groups.items()})
     return 0
 
 
-def load_build(plan, snapshot):
+def load_build(plan, snapshot, group=None):
     bundle = ARTIFACTS / 'build'
     encoded = (bundle / 'manifest.json').read_bytes()
     manifest = json.loads(encoded)
     cargo_home = manifest.get('cargo_home')
     if not isinstance(cargo_home, str) or '\0' in cargo_home or not Path(cargo_home).is_absolute():
-        raise ValueError('invalid build cargo home; regenerate the archive')
-    if manifest['plan'] != plan or manifest['toolchain'] != run(['rustc', '-Vv'], capture=True):
+        raise ValueError('invalid build cargo home')
+    if (plan.get('format') != 'risk-inventory-1' or manifest['plan'] != plan or
+            manifest['toolchain'] != run(['rustc', '-Vv'], capture=True)):
         raise ValueError('build identity mismatch')
-    files = {'tests.tar.zst': manifest['archive']}
-    if manifest['launcher']:
+    keys = manifest['archives'] if group is None else {b['archive'] for b in manifest['groups'][group]}
+    if any(not re.fullmatch(r'workspace|risk-\d+', k) for k in keys):
+        raise ValueError('invalid archive identity')
+    files = {f'{k}.tar.zst': manifest['archives'][k]['digest'] for k in keys}
+    if manifest['launcher'] and (group is None or any(b['launcher'] for b in manifest['groups'][group])):
         files['rss-test-launcher'] = manifest['launcher']
-    for name in manifest['supplemental']:
+    for name, digest in manifest['supplemental'].items():
         path = Path(name)
         if path.is_absolute() or '..' in path.parts or not path.parts or path.parts[0] not in ('objects', 'profiles'):
             raise ValueError('corrupt supplemental coverage artifact')
-    # A concurrent build can replace the shared directory. Execute/report from the
-    # same bytes we verified, and bind the result to the manifest we actually parsed.
-    for name, digest in (files | manifest['supplemental']).items():
+        if group is None:
+            files[name] = digest
+    for name, digest in files.items():
         pinned = snapshot / name
         pinned.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(bundle / name, pinned)
@@ -301,70 +394,69 @@ def load_build(plan, snapshot):
 def execute(plan, group):
     with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
         bundle = Path(directory)
-        return run_group(group, bundle, *load_build(plan, bundle))
+        return run_group(group, bundle, *load_build(plan, bundle, group))
 
 
 def run_group(group, bundle, manifest, manifest_digest):
-    chosen = manifest['groups'][group]
     output = ARTIFACTS / 'results' / group
     if output.exists():
         shutil.rmtree(output)
-    output.mkdir(parents=True)
     profiles = output / 'profiles'
-    profiles.mkdir()
+    profiles.mkdir(parents=True)
     env = os.environ | {'LLVM_PROFILE_FILE': str(profiles / '%p-%m.profraw'),
-                        'RSS_TEST_RUN_ID': f'rss-{uuid.uuid4().hex}',
                         'RSS_TEST_METRICS_DIR': str(output / 'fixture-metrics')}
-    # Instrumented binaries need only the profile destination; independent consumers keep their own compiler environment.
     for key in list(env):
         if key.startswith(('__CARGO_LLVM_COV', 'CARGO_LLVM_COV')) or key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
             env.pop(key)
     start = time.monotonic()
-    code = 0
-    execution_error = None
-    phase = 'test-run'
+    code, error, phase, outcomes = 0, None, 'test-run', []
     try:
-        if chosen['tests']:
+        batches = manifest['groups'][group]
+        if batches and group == 'consumer':
+            phase = 'fetch'
+            code = run(['cargo', 'fetch', '--locked'], env=env)
+            if code:
+                error = 'fetch'
+        for i, batch in enumerate(batches):
+            if error:
+                break
             phase = 'test-run'
-            command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file', str(bundle / 'tests.tar.zst'), '--workspace-remap', str(ROOT), '-E', chosen['filter'], '--no-fail-fast', '--no-tests', 'fail']
+            command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file',
+                       str(bundle / (batch['archive'] + '.tar.zst')), '--workspace-remap', str(ROOT),
+                       '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
+            if batch['ignored']:
+                command += ['--run-ignored', 'only']
             if group != 'unit':
                 command += ['--test-threads', '1']
-            if group in integration_groups():
-                providers = sorted({match.group(1) for test in chosen['tests'] for match in re.finditer(r'(?:\t|::)shared_(amqp|kafka|mqtt)_', test)})
-                launcher = bundle / 'rss-test-launcher'
+            receipt = output / f'fixture-{i}.json'
+            env.update(RSS_TEST_RUN_ID=f'rss-{uuid.uuid4().hex}', RSS_TEST_LAUNCH_RESULT=str(receipt))
+            if batch['launcher']:
                 phase = 'launcher-setup'
+                launcher = bundle / 'rss-test-launcher'
                 launcher.chmod(0o755)
-                command = [str(launcher), *providers, '--', *command]
-            # Consumer proofs resolve/build independently and intentionally use offline Cargo.
-            # A fresh execution runner needs source downloads, not a second workspace build.
-            if group == 'consumer':
-                phase = 'fetch'
-                code = run(['cargo', 'fetch', '--locked'], env=env)
-            if code == 0:
-                phase = 'test-run'
-                code = run(command, env=env)
+                command = [str(launcher), *batch['brokers'], '--', *command]
+            status = run(command, env=env)
+            evidence = json.loads(receipt.read_text()) if batch['launcher'] and receipt.exists() else None
+            if batch['launcher'] and evidence is None:
+                status = status or 2
+            outcomes.append(dict(archive=batch['archive'], exit=status, fixture=evidence))
+            code = status or code
     except KeyboardInterrupt:
-        code = None
-        execution_error = 'cancelled'
-    except OSError:
-        code = None
-        execution_error = phase
-    profile_error = False
-    digests = {}
+        code, error = None, 'cancelled'
+    except (OSError, ValueError):
+        code, error = None, phase
+    digests, profile_error = {}, False
     try:
-        for profile in profiles.iterdir():
-            if profile.suffix == '.profraw':
-                digests[profile.name] = sha(profile)
+        for profile in profiles.glob('*.profraw'):
+            digests[profile.name] = sha(profile)
     except OSError:
         profile_error = True
-    write(output / 'result.json', {'group': group, 'manifest': manifest_digest,
-                                  'exit': code, 'execution_error': execution_error,
-                                  'profile_error': profile_error,
-                                  'seconds': time.monotonic()-start, 'profiles': digests})
-    if execution_error == 'cancelled':
+    write(output / 'result.json', dict(group=group, manifest=manifest_digest, exit=code, execution_error=error,
+          batches=outcomes, profile_error=profile_error, profiles=digests, seconds=time.monotonic()-start))
+    if error == 'cancelled':
         raise KeyboardInterrupt
     fixture_summary(output)
-    return 2 if execution_error or profile_error else code
+    return 2 if (error and code is None) or profile_error else code
 
 
 def fixture_summary(output):
@@ -437,8 +529,9 @@ def coverage_report(bundle, manifest, manifest_digest):
     if target.exists():
         shutil.rmtree(target)
     target.mkdir()
-    if run(['tar', '-xf', str(bundle / 'tests.tar.zst'), '-C', str(target)]):
-        raise ValueError('coverage object extraction failed')
+    for key in manifest['archives']:
+        if run(['tar', '-xf', str(bundle / (key + '.tar.zst')), '-C', str(target)]):
+            raise ValueError('coverage object extraction failed')
     for name in manifest['supplemental']:
         path = Path(name)
         destination = target / 'target/debug/deps' / path.name if path.parts[0] == 'objects' else target / f'build-{path.name}'
@@ -457,7 +550,7 @@ def coverage_report(bundle, manifest, manifest_digest):
                 raise ValueError('test result identity mismatch')
             if result['exit'] != 0 or result['execution_error'] is not None or result['profile_error']:
                 status = 1
-            if chosen['tests'] and not result['profiles']:
+            if chosen and not result['profiles']:
                 raise ValueError('missing required raw profiles')
             for name, digest in result['profiles'].items():
                 if Path(name).name != name or not name.endswith('.profraw'):
@@ -474,7 +567,7 @@ def coverage_report(bundle, manifest, manifest_digest):
     # to exclude registry/git sources. Match the original objects, not this runner's cache.
     env = os.environ | {'CARGO_HOME': manifest['cargo_home'], 'CARGO_TARGET_DIR': str(target),
                         'CARGO_LLVM_COV_TARGET_DIR': str(target), 'CARGO_LLVM_COV_BUILD_DIR': str(target)}
-    code = run(['cargo', 'llvm-cov', 'report', '--locked', '--nextest-archive-file', str(bundle / 'tests.tar.zst'), '--failure-mode', 'any', '--fail-under-lines', '80', '--lcov', '--output-path', str(target / 'lcov.info')], env=env)
+    code = run(['cargo', 'llvm-cov', 'report', '--locked', '--nextest-archive-file', str(bundle / 'workspace.tar.zst'), '--failure-mode', 'any', '--fail-under-lines', '80', '--lcov', '--output-path', str(target / 'lcov.info')], env=env)
     return code or status
 
 
@@ -517,6 +610,8 @@ def main():
         raise ValueError('invalid CI_PART')
     plan_path = Path(os.environ['CI_PLAN']) if os.environ.get('CI_PLAN') else None
     plan = json.loads(plan_path.read_text()) if plan_path else selection()
+    if plan.get('format') != 'risk-inventory-1':
+        raise ValueError('invalid plan format; regenerate the plan')
     if plan['sha'] != run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip():
         raise ValueError('selection SHA mismatch')
     if part == 'select':
