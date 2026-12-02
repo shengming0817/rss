@@ -48,6 +48,7 @@ fn repeats_only_reuse_the_complete_series() -> anyhow::Result<()> {
         push_series(&mut cache, &mut output, series)?;
     }
     assert_eq!(cache.len(), 3);
+    assert_eq!(output.len(), input.len());
     for (actual, expected) in output.iter().zip(input) {
         assert_eq!(actual, expected.digest()?.as_bytes());
     }

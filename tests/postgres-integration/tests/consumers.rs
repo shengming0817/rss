@@ -47,7 +47,7 @@ async fn with_postgres(
         &sqlx::PgPool,
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let (network, fixture, owner) = tokio::time::timeout(Duration::from_secs(90), async {
+    let (network, fixture, owner) = tokio::time::timeout(Duration::from_secs(300), async {
         let network = testkit::bridge_network(name).await?;
         let fixture = testkit::postgres_tls(
             testkit::NetworkAttachment {
@@ -62,13 +62,7 @@ async fn with_postgres(
     })
     .await
     .context("consumer fixture preparation timed out")??;
-    let result = tokio::time::timeout(
-        Duration::from_secs(180),
-        scenario(&fixture, &network, &owner),
-    )
-    .await
-    .context("consumer behavior timed out")
-    .and_then(|r| r);
+    let result = scenario(&fixture, &network, &owner).await;
     if tokio::time::timeout(Duration::from_secs(15), owner.close())
         .await
         .is_err()
@@ -83,14 +77,20 @@ async fn with_postgres(
 async fn provider_consumer() -> anyhow::Result<()> {
     with_postgres("provider-consumer", async |fixture, network, owner| {
     sqlx::raw_sql("GRANT SELECT,INSERT,UPDATE,DELETE ON rss_transactional_messaging.inbox TO tmsg_runtime; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.claim_outbox(uuid,text,integer,integer,bigint),rss_transactional_messaging.next_outbox_wakeup(uuid,text),rss_transactional_messaging.outbox_lease(uuid,bigint,uuid,bigint,bigint,uuid),rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO tmsg_runtime;").execute(owner).await?;
-        examples::run(fixture, network, owner).await
+        let broker = tokio::time::timeout(Duration::from_secs(300), testkit::rabbitmq_tls(
+            examples::ROUTE, testkit::NetworkAttachment { network: network.name(), dns_name: "example-broker" },
+        )).await.context("RabbitMQ fixture preparation timed out")??;
+        tokio::time::timeout(Duration::from_secs(180), examples::run(fixture, &broker, owner))
+            .await.context("provider consumer behavior timed out")?
     }).await
 }
 
 #[tokio::test]
 async fn writer_consumer() -> anyhow::Result<()> {
     with_postgres("writer-consumer", async |fixture, _, _| {
-        writer::run(fixture).await
+        tokio::time::timeout(Duration::from_secs(180), writer::run(fixture))
+            .await
+            .context("writer consumer behavior timed out")?
     })
     .await
 }

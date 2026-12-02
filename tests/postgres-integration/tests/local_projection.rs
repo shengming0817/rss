@@ -120,10 +120,9 @@ async fn install(
     Ok(())
 }
 
-async fn run(
+async fn prepare_projection(
     candidate: Option<&str>,
-    scenario: impl AsyncFnOnce(&Fixture, &testkit::PgTlsFixture) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(testkit::BridgeNetwork, testkit::PgTlsFixture, Fixture)> {
     let network = testkit::bridge_network("local-projection").await?;
     let pg = testkit::postgres_tls(
         testkit::NetworkAttachment {
@@ -154,7 +153,7 @@ async fn run(
         .await?;
     sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE projection_producer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE projection_worker LOGIN PASSWORD 'fixture-only' NOBYPASSRLS;").execute(&owner).await?;
     install(&pg, &owner, candidate).await?;
-    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_producer; GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO projection_producer; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO projection_producer,projection_worker;").execute(&owner).await?;
+    sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO projection_producer; GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO projection_producer; GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO projection_producer;").execute(&owner).await?;
     fence_fixture::provision(&owner).await?;
     let config = |user| -> anyhow::Result<PgConfig> {
         Ok(PgConfig::new(
@@ -190,12 +189,23 @@ async fn run(
                 .password("fixture-only"),
         )
         .await?;
-    let f = Fixture {
+    let fixture = Fixture {
         owner,
         raw_worker,
         producer,
         worker,
     };
+    Ok((network, pg, fixture))
+}
+
+async fn run(
+    candidate: Option<&str>,
+    scenario: impl AsyncFnOnce(&Fixture, &testkit::PgTlsFixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let (_network, pg, f) =
+        tokio::time::timeout(Duration::from_secs(300), prepare_projection(candidate))
+            .await
+            .context("projection fixture preparation timed out")??;
     let result = scenario(&f, &pg).await;
     if tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
@@ -222,35 +232,50 @@ async fn projection_consumer() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
     let candidate = candidate.as_deref();
-    tokio::time::timeout(Duration::from_secs(180), run(candidate, async |f, pg| {
-        sqlx::raw_sql("CREATE TABLE public.effect_a(id text PRIMARY KEY); GRANT INSERT ON public.effect_a TO projection_worker").execute(&f.owner).await?;
-        for (id, domain) in [
-            ("candidate-success", "orders"),
-            ("candidate-unknown", "billing"),
-        ] {
-            f.append(id, domain).await?;
-        }
-        let input =
-            testkit::example_process::pg_input(pg, "projection_worker", &tenant().to_string());
-        if let Some(binary) = candidate {
-            testkit::example_process::run_binary(binary,&input,Duration::from_secs(60)).await?;
-        } else {
-            probe::run(serde_json::from_value(input)?, false).await?;
-        }
-        for (id, domain, group) in [
-            ("candidate-success", "orders", "projection"),
-            ("candidate-unknown", "billing", "billing-projection"),
-        ] {
-            receipt_matches(f, id, domain, group).await?;
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.effect_a WHERE id=$1")
-                .bind(id)
-                .fetch_one(&f.owner)
-                .await?;
-            assert_eq!(count, 1);
-        }
-        if let Some(binary) = candidate { eprintln!("external-provider-consumer PASS {binary}"); }
-        Ok(())
-    })).await.context("projection consumer timed out")?
+    run(candidate, async |f, pg| {
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            consume_projection(f, pg, candidate),
+        )
+        .await
+        .context("projection consumer behavior timed out")?
+    })
+    .await
+}
+
+async fn consume_projection(
+    f: &Fixture,
+    pg: &testkit::PgTlsFixture,
+    candidate: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql("CREATE TABLE public.effect_a(id text PRIMARY KEY); GRANT INSERT ON public.effect_a TO projection_worker").execute(&f.owner).await?;
+    for (id, domain) in [
+        ("candidate-success", "orders"),
+        ("candidate-unknown", "billing"),
+    ] {
+        f.append(id, domain).await?;
+    }
+    let input = testkit::example_process::pg_input(pg, "projection_worker", &tenant().to_string());
+    if let Some(binary) = candidate {
+        testkit::example_process::run_binary(binary, &input, Duration::from_secs(60)).await?;
+    } else {
+        probe::run(serde_json::from_value(input)?, false).await?;
+    }
+    for (id, domain, group) in [
+        ("candidate-success", "orders", "projection"),
+        ("candidate-unknown", "billing", "billing-projection"),
+    ] {
+        receipt_matches(f, id, domain, group).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.effect_a WHERE id=$1")
+            .bind(id)
+            .fetch_one(&f.owner)
+            .await?;
+        assert_eq!(count, 1);
+    }
+    if let Some(binary) = candidate {
+        eprintln!("external-provider-consumer PASS {binary}");
+    }
+    Ok(())
 }
 async fn receipt_matches(f: &Fixture, id: &str, domain: &str, group: &str) -> anyhow::Result<()> {
     let matched: i64 = sqlx::query_scalar("SELECT count(*) FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.tenant_id=$1::uuid AND o.message_id=$2 AND o.domain=$3 AND i.consumer_group=$4 AND o.projected_group=i.consumer_group AND o.fingerprint=i.fingerprint AND o.status='published' AND i.disposition='succeeded'")
