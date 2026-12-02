@@ -39,6 +39,9 @@ impl Context {
             cancel: CancellationToken::new(),
         }
     }
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
     pub fn control(&self) -> Control<'_, Clock> {
         Control::new(&self.clock, Duration::from_secs(35), &self.cancel)
     }

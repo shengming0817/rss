@@ -114,49 +114,117 @@ async fn interrupt_commit(
 
 #[tokio::test]
 async fn aborted_commit_retires_connection_and_retries_the_pending_fact() -> anyhow::Result<()> {
+    prove(async |db, f| recover_interrupted_commit(db, f, Interrupt::Server).await).await
+}
+
+#[tokio::test]
+async fn caller_cancellation_in_flight_returns_unknown_and_retires_the_lease() -> anyhow::Result<()>
+{
+    prove(async |db, f| recover_interrupted_commit(db, f, Interrupt::Caller).await).await
+}
+
+#[derive(Clone, Copy)]
+enum Interrupt {
+    Server,
+    Caller,
+}
+
+async fn recover_interrupted_commit(
+    db: &pg::Database,
+    f: &Fixture,
+    side: Interrupt,
+) -> anyhow::Result<()> {
     use super::barrier;
-    prove(async |db, f| {
-        let c = f.control();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with((*db.writer.connect_options()).clone())
-            .await?;
-        let store = PgStore::new(pool.clone(), &c).await?;
-        let worker = store.projection(store.takeover(&f.scope, &DEFINITION, &c).await?, Write)?;
-        let fact = f.event(0, "retry")?;
-        let mut blocker = barrier::hold_commit(&db.admin).await?;
-        let holder = barrier::pid(&mut blocker).await?;
-        let interrupt = async {
-            let pid = barrier::waiting(&db.admin, holder, Some("COMMIT")).await?;
-            // Cancel just this COMMIT. The caller's lease owns retirement of the still-live session.
-            let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
-                .bind(pid)
-                .fetch_one(&db.admin)
-                .await?;
-            ensure!(cancelled, "blocked COMMIT was not cancelled");
-            anyhow::Ok(pid)
-        };
-        let (result, pid) = tokio::join!(worker.execute(None, &fact, &c), interrupt);
-        let pid = pid?;
-        let error = result.err().context("cancelled COMMIT succeeded")?;
-        assert_eq!(error.kind(), ErrorKind::CommitUnknown);
-        assert_eq!(error.diagnostic().map(|d| d.phase()), Some(Phase::Commit));
-        barrier::wait_retired(&db.admin, pid).await?;
-        let replacement: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&pool)
-            .await?;
-        assert_ne!(replacement, pid);
-        f.receipt("retry", None, false).await?;
-        durable(&db.admin, None, &[], &[]).await?;
-        blocker.rollback().await?;
-        assert_eq!(
-            worker.execute(None, &fact, &c).await?,
-            ApplyOutcome::Applied
-        );
-        f.receipt("retry", Some(fact.position()), true).await?;
-        durable(&db.admin, Some(0), &["retry"], &["retry"]).await?;
-        pool.close().await;
-        Ok(())
-    })
-    .await
+    let caller = Context::new();
+    let (pool, worker) = one_writer(db, f).await?;
+    let fact = f.event(0, "retry")?;
+    let mut blocker = barrier::hold_commit(&db.admin).await?;
+    let holder = barrier::pid(&mut blocker).await?;
+    let operation = caller.control();
+    let (result, pid) = tokio::join!(
+        worker.execute(None, &fact, &operation),
+        interrupt_at_commit(&db.admin, holder, side, &caller)
+    );
+    let pid = pid?;
+    confirm_unknown(result, side, &db.admin, pid).await?;
+    barrier::wait_retired(&db.admin, pid).await?;
+    let replacement: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await?;
+    assert_ne!(replacement, pid);
+    f.receipt("retry", None, false).await?;
+    durable(&db.admin, None, &[], &[]).await?;
+    blocker.rollback().await?;
+    retry_pending(db, f, &worker, &fact).await?;
+    pool.close().await;
+    Ok(())
+}
+
+async fn one_writer(
+    db: &pg::Database,
+    f: &Fixture,
+) -> anyhow::Result<(PgPool, PgProjection<Write>)> {
+    let c = f.control();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.writer.connect_options()).clone())
+        .await?;
+    let store = PgStore::new(pool.clone(), &c).await?;
+    let worker = store.projection(store.takeover(&f.scope, &DEFINITION, &c).await?, Write)?;
+    Ok((pool, worker))
+}
+
+async fn retry_pending(
+    db: &pg::Database,
+    f: &Fixture,
+    worker: &PgProjection<Write>,
+    fact: &Event,
+) -> anyhow::Result<()> {
+    assert_eq!(
+        worker.execute(None, fact, &f.control()).await?,
+        ApplyOutcome::Applied
+    );
+    f.receipt("retry", Some(fact.position()), true).await?;
+    durable(&db.admin, Some(0), &["retry"], &["retry"]).await?;
+    Ok(())
+}
+
+async fn confirm_unknown(
+    result: Result<ApplyOutcome, rss_projection::Error>,
+    side: Interrupt,
+    pool: &PgPool,
+    pid: i32,
+) -> anyhow::Result<()> {
+    let error = result.err().context("cancelled COMMIT succeeded")?;
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    match side {
+        Interrupt::Server => assert_eq!(error.diagnostic().map(|d| d.phase()), Some(Phase::Commit)),
+        Interrupt::Caller => {
+            // The host has already received CommitUnknown. End any orphaned server
+            // statement while COMMIT is still blocked, making the recovery state deterministic.
+            cancel_backend(pool, pid).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn interrupt_at_commit(
+    pool: &PgPool,
+    holder: i32,
+    side: Interrupt,
+    caller: &Context,
+) -> anyhow::Result<i32> {
+    let pid = super::barrier::waiting(pool, holder, Some("COMMIT")).await?;
+    match side {
+        Interrupt::Server => ensure!(cancel_backend(pool, pid).await?, "COMMIT already ended"),
+        Interrupt::Caller => caller.cancel(),
+    }
+    Ok(pid)
+}
+
+async fn cancel_backend(pool: &PgPool, pid: i32) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+        .bind(pid)
+        .fetch_one(pool)
+        .await?)
 }
