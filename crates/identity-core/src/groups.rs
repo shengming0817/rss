@@ -1,5 +1,5 @@
 //! Bounded group observations. Values alone confer no authentication.
-use crate::facts::{FactSource, FactUnavailableReason, valid_max_age, valid_snapshot_window};
+use crate::facts::{FactSource, FactUnavailableReason};
 use serde::{Deserialize, Serialize};
 pub const VERSION: u32 = 1;
 pub const MAX_VALUES: usize = 1024;
@@ -14,15 +14,11 @@ pub enum Groups {
         snapshot_id: uuid::Uuid,
         provider_config_version: i64,
         observed_at: i64,
-        expires_at: i64,
         values: Vec<String>,
     },
     Unavailable {
         version: u32,
         reason: FactUnavailableReason,
-    },
-    Expired {
-        version: u32,
     },
 }
 impl std::fmt::Debug for Groups {
@@ -37,25 +33,22 @@ impl Groups {
             reason,
         }
     }
-    /// Structural and temporal validation, including an already expired available
-    /// response that crossed its deadline in transport. Expiry preserves identity.
-    pub fn structurally_valid_at(&self, now: i64) -> bool {
+    /// Validate the login observation independently of the session proof.
+    pub fn structurally_valid(&self) -> bool {
         match self {
-            Self::Unavailable { version, .. } | Self::Expired { version } => *version == VERSION,
+            Self::Unavailable { version, .. } => *version == VERSION,
             Self::Available {
                 version,
                 source: _,
                 snapshot_id,
                 provider_config_version,
                 observed_at,
-                expires_at,
                 values,
             } => {
                 *version == VERSION
                     && !snapshot_id.is_nil()
                     && *provider_config_version > 0
-                    && now > 0
-                    && valid_snapshot_window(*observed_at, *expires_at)
+                    && *observed_at > 0
                     && canonical_values(values)
             }
         }
@@ -72,29 +65,6 @@ pub fn canonical_values(values: &[String]) -> bool {
 }
 
 use crate::federation::FederationError;
-
-/// Deployment policy. There is deliberately no implicit default constructor.
-#[derive(Clone, Copy)]
-pub struct GroupFactsMaxAge(i64);
-impl GroupFactsMaxAge {
-    pub fn new(seconds: i64) -> Result<Self, FederationError> {
-        if !valid_max_age(seconds) {
-            return Err(FederationError::Configuration);
-        }
-        Ok(Self(seconds))
-    }
-    /// Only signed iat/exp determine the fixed deadline. An already stale observation
-    /// is valid authentication input, but cannot yield available groups.
-    pub fn expires_at(
-        self,
-        issued_at: i64,
-        expires_at: i64,
-        now: i64,
-        future_skew_seconds: u32,
-    ) -> Result<i64, FederationError> {
-        crate::facts::expires_at(self.0, issued_at, expires_at, now, future_skew_seconds)
-    }
-}
 
 /// Exact claim presence; an absent claim never proves an empty membership set.
 #[derive(Clone, PartialEq, Eq)]
