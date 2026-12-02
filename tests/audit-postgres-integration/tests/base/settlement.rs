@@ -12,9 +12,12 @@ async fn interrupted_commit_returns_unknown_and_original_bytes_recover_once() ->
     pg::prove(&[AUDIT], async |db| {
         let cancel = CancellationToken::new();
         let c = control(&cancel)?;
-        let store = PgAudit::new(db.writer.clone(), Integrity::Plain, budget()?, &c).await?;
         let input = record(TENANT, "recover", b"original")?;
+        let size = u32::try_from(input.canonical_bytes().len())?;
+        let capacity = rss_audit_postgres::WriteBudget::new(1, size, size)?;
+        let store = PgAudit::new(db.writer.clone(), Integrity::Plain, capacity, &c).await?;
         let staged = input.clone();
+        confirm_aborted_callback(db, &store).await?;
         let blocker = barrier::hold_commit(&db.admin).await?;
         let attempt =
             store.write_tx_with_context(input.identity().tenant(), &c, (), move |_, tx| {
@@ -31,8 +34,16 @@ async fn interrupted_commit_returns_unknown_and_original_bytes_recover_once() ->
                     Ok::<_, Error>(())
                 })
             });
-        let (outcome, interrupted) =
-            tokio::join!(attempt, barrier::interrupt_commit(&db.admin, blocker));
+        let (outcome, interrupted) = tokio::join!(
+            attempt,
+            barrier::interrupt_commit(&db.admin, blocker, || {
+                assert!(matches!(
+                    store.try_admit(std::slice::from_ref(&input)),
+                    Err(Error::WriteBusy)
+                ));
+                Ok(())
+            })
+        );
         interrupted?;
         assert!(outcome.fold(
             |_| false,
@@ -65,4 +76,37 @@ async fn interrupted_commit_returns_unknown_and_original_bytes_recover_once() ->
         Ok(())
     })
     .await
+}
+
+async fn confirm_aborted_callback(db: &pg::Database, store: &PgAudit) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let c = control(&cancel)?;
+    let staged = record(TENANT, "aborted", b"staged")?;
+    let attempt = store
+        .write_tx_with_context(staged.identity().tenant(), &c, (), move |_, tx| {
+            Box::pin(async move {
+                tx.append(&staged).await?;
+                let caught = tx
+                    .with_connection(|conn| {
+                        Box::pin(async move { sqlx::query("SELECT 1 / 0").execute(conn).await })
+                    })
+                    .await;
+                assert!(caught.is_err());
+                Ok::<_, Error>(())
+            })
+        })
+        .await;
+    assert!(attempt.fold(
+        |_| false,
+        |_| false,
+        |error| matches!(error, rss_audit_postgres::TransactionError::Audit(_)),
+        |_| false,
+        |_| false,
+        |_| false
+    ));
+    assert_eq!(
+        pg::count(&db.admin, "SELECT count(*) FROM rss_audit.records").await?,
+        0
+    );
+    Ok(())
 }

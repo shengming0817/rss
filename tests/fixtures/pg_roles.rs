@@ -99,28 +99,35 @@ pub async fn prove(
     schemas: &[(&'static str, &'static str)],
     scenario: impl AsyncFnOnce(&Database) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    prove_with(schemas, async |_| Ok(()), scenario).await
+    prove_with(
+        schemas,
+        async |_| Ok(()),
+        async |db, _| scenario(db).await,
+        async |_| (),
+    )
+    .await
 }
 
-pub async fn prove_with(
+pub async fn prove_with<T>(
     schemas: &[(&'static str, &'static str)],
-    prepare: impl AsyncFnOnce(&Database) -> anyhow::Result<()>,
-    scenario: impl AsyncFnOnce(&Database) -> anyhow::Result<()>,
+    prepare: impl AsyncFnOnce(&Database) -> anyhow::Result<T>,
+    scenario: impl AsyncFnOnce(&Database, &T) -> anyhow::Result<()>,
+    close: impl AsyncFnOnce(T),
 ) -> anyhow::Result<()> {
-    let db = tokio::time::timeout(Duration::from_secs(65), async {
+    let (db, resource) = tokio::time::timeout(Duration::from_secs(65), async {
         let db = Database::install(schemas).await?;
-        prepare(&db).await?;
-        Ok::<_, anyhow::Error>(db)
+        let resource = prepare(&db).await?;
+        Ok::<_, anyhow::Error>((db, resource))
     })
     .await
     .context("PG preparation timed out")?
     .context("PG preparation failed")?;
-    let behavior = tokio::time::timeout(Duration::from_secs(40), scenario(&db))
+    let behavior = tokio::time::timeout(Duration::from_secs(40), scenario(&db, &resource))
         .await
         .context("PG behavior timed out")
         .and_then(|result| result.context("PG behavior failed"));
     let cleanup = tokio::time::timeout(Duration::from_secs(6), async {
-        tokio::join!(db.writer.close(), db.admin.close());
+        tokio::join!(close(resource), db.writer.close(), db.admin.close());
     })
     .await;
     if cleanup.is_err() {

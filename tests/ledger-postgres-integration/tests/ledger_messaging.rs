@@ -8,9 +8,9 @@ inputs = ["src/messaging.rs"]
 */
 #[path = "../../fixtures/message_fence.rs"]
 pub mod message_fence;
-#[path = "support/pg_message_owner.rs"]
+#[path = "../../fixtures/pg_message_owner.rs"]
 pub mod message_owner;
-#[path = "support/pg_roles.rs"]
+#[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
@@ -20,8 +20,7 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn borrowed_entry_disappears_when_message_owner_rolls_back() -> anyhow::Result<()> {
-    pg::prove_with(support::SCHEMAS, message_owner::install, async |db| {
-        let runtime = message_owner::connect(db).await?;
+    message_owner::prove(support::SCHEMAS, async |db, runtime| {
         let request = support::request(pg::TENANT, "from-message", b"only-staged")?;
         let auth = Arc::new(support::auth()?);
         let attempt = runtime
@@ -53,7 +52,6 @@ async fn borrowed_entry_disappears_when_message_owner_rolls_back() -> anyhow::Re
             pg::count(&db.admin, "SELECT count(*) FROM rss_ledger.entries").await?,
             0
         );
-        runtime.close().await;
         Ok(())
     })
     .await

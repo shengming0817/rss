@@ -50,8 +50,10 @@ pub async fn hold_commit(pool: &PgPool) -> anyhow::Result<Transaction<'static, P
 pub async fn interrupt_commit(
     pool: &PgPool,
     mut blocker: Transaction<'_, Postgres>,
+    while_blocked: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let writer = waiting(pool, pid(&mut blocker).await?, Some("COMMIT")).await?;
+    while_blocked()?;
     let retired: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
         .bind(writer)
         .fetch_one(pool)

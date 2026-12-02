@@ -21,11 +21,12 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
         .iter()
         .map(|r| r.canonical_bytes().len())
         .sum::<usize>();
-    let capacity = WriteBudget::new(load.rows, bytes.try_into()?, bytes.try_into()?)?;
+    let small = [support::record(pg::TENANT, "s", b"x")?];
+    let limit = u32::try_from(bytes.max(small[0].canonical_bytes().len()))?;
+    let capacity = WriteBudget::new(load.rows, limit, limit)?;
     let cancel = CancellationToken::new();
     let c = support::control(&cancel)?;
     let store = PgAudit::new(db.writer.clone(), load.integrity()?, capacity.clone(), &c).await?;
-    let small = [support::record(pg::TENANT, "small-waiter", b"x")?];
     let occupied = capacity.reserve(load.rows, bytes, &c).await?;
     let mut tx = pg::begin(&db.writer, pg::TENANT).await?;
     let held = TestClock.now();
@@ -66,13 +67,19 @@ async fn run(db: &pg::Database) -> anyhow::Result<()> {
         next.commit().await?;
         anyhow::Ok((waited, held_for))
     };
-    tokio::pin!(writers);
-    let mut sample = tokio::time::interval(std::time::Duration::from_millis(25));
-    let (waited, held_for) = loop {
-        tokio::select! {
-            result = &mut writers => break result?,
-            _ = sample.tick() => peak = peak.max(current_rss().await?),
+    let samples = async {
+        let mut sample = tokio::time::interval(std::time::Duration::from_millis(25));
+        loop {
+            sample.tick().await;
+            match current_rss().await {
+                Ok(value) => peak = peak.max(value),
+                Err(error) => break error,
+            }
         }
+    };
+    let (waited, held_for) = tokio::select! {
+        result = writers => result?,
+        error = samples => return Err(error),
     };
     peak = peak.max(current_rss().await?);
     load.report("write-pressure", json!({

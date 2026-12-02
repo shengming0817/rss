@@ -13,7 +13,7 @@ use rss_transactional_messaging_postgres::{
 };
 use std::{sync::Arc, time::Duration};
 
-pub async fn install(db: &Database) -> anyhow::Result<()> {
+async fn install(db: &Database) -> anyhow::Result<()> {
     let mut conn = db.admin.acquire().await?;
     sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS")
         .execute(&mut *conn)
@@ -38,7 +38,7 @@ pub fn deadline() -> anyhow::Result<OperationDeadline> {
         &TestClock,
     ))
 }
-pub async fn connect(db: &Database) -> anyhow::Result<Arc<PgRuntime>> {
+async fn connect(db: &Database) -> anyhow::Result<Arc<PgRuntime>> {
     let p = db.tls.params();
     Ok(Arc::new(
         PgRuntime::connect(
@@ -55,4 +55,20 @@ pub async fn connect(db: &Database) -> anyhow::Result<Arc<PgRuntime>> {
         )
         .await?,
     ))
+}
+
+pub async fn prove(
+    schemas: &[(&'static str, &'static str)],
+    scenario: impl AsyncFnOnce(&Database, &Arc<PgRuntime>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    crate::pg::prove_with(
+        schemas,
+        async |db| {
+            install(db).await?;
+            connect(db).await
+        },
+        scenario,
+        async |runtime| runtime.close().await,
+    )
+    .await
 }

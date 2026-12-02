@@ -52,14 +52,8 @@ async fn reader_login_access(
     )?;
     assert_eq!(page.records().len(), 1);
     assert_eq!(page.records()[0].prepared().identity().tenant(), tenant);
-    let mut tx = pg::begin(&reader_pool, TENANT).await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT tenant_id::text FROM rss_audit.records")
-            .fetch_all(&mut *tx)
-            .await?,
-        [TENANT]
-    );
-    tx.rollback().await?;
+    prove_released_scope(&reader_pool).await?;
+    verify_scoped_rows(&reader_pool).await?;
     let denied = PgAudit::new(reader_pool.clone(), Integrity::Plain, budget()?, c).await?;
     assert!(matches!(
         committed(denied.append(&record(TENANT, "forbidden", b"x")?, c).await),
@@ -96,5 +90,37 @@ async fn writer_login_cannot_mutate_from_reader(
         .await;
     assert!(attempt.fold(|_|false,|_|false,|error| matches!(error,
             rss_audit_postgres::TransactionError::Operation(sqlx::Error::Database(e)) if e.code().as_deref()==Some("25006")),|_|false,|_|false,|_|false));
+    Ok(())
+}
+
+async fn prove_released_scope(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    assert_eq!(
+        pg::count(pool, "SELECT count(*) FROM rss_audit.records").await?,
+        0
+    );
+    let writable: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_tables WHERE schemaname = 'rss_audit' AND
+            has_table_privilege(format('%I.%I', schemaname, tablename), 'INSERT,UPDATE,DELETE,TRUNCATE'))"
+    ).fetch_one(pool).await?;
+    assert!(!writable, "reader may mutate component tables");
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT has_sequence_privilege('rss_audit.positions','USAGE,UPDATE')"
+        )
+        .fetch_one(pool)
+        .await?
+    );
+    Ok(())
+}
+
+async fn verify_scoped_rows(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let mut tx = pg::begin(pool, TENANT).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT tenant_id::text FROM rss_audit.records")
+            .fetch_all(&mut *tx)
+            .await?,
+        [TENANT]
+    );
+    tx.rollback().await?;
     Ok(())
 }

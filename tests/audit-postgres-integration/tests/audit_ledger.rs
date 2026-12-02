@@ -5,9 +5,8 @@ owner_package = "rss-audit-postgres"
 no_default_features = true
 features = ["ledger"]
 inputs = ["src/verified.rs"]
-workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs"]
 */
-#[path = "../../ledger-postgres-integration/tests/support/pg_roles.rs"]
+#[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
@@ -75,10 +74,16 @@ async fn audit_conflict_rolls_back_the_chain_and_verified_read_checks_the_row() 
         let window = verify().await?;
         assert_eq!(window.records().len(), 1);
         assert_eq!(window.records()[0].sequence(), Sequence::new(0));
-        sqlx::query("UPDATE rss_audit.records SET canonical=$1 WHERE event_id='linked'")
-            .bind(old.canonical_bytes())
+        sqlx::query("UPDATE rss_audit.records SET ledger_sequence=1 WHERE event_id='linked'")
             .execute(&db.admin)
             .await?;
+        assert!(matches!(verify().await, Err(Error::StorageContract)));
+        sqlx::query(
+            "UPDATE rss_audit.records SET ledger_sequence=0,canonical=$1 WHERE event_id='linked'",
+        )
+        .bind(old.canonical_bytes())
+        .execute(&db.admin)
+        .await?;
         assert!(matches!(verify().await, Err(Error::StorageContract)));
         Ok(())
     })

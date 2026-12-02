@@ -34,6 +34,7 @@ async fn tenant_policy_and_function_privileges_apply_to_the_runtime_login() -> a
         )?;
         assert_eq!(page.verified().entries().len(), 1);
         assert_eq!(page.verified().entries()[0].payload(), TENANT.as_bytes());
+        prove_reader_permissions(&pool).await?;
         let mut tx = pg::begin(&pool, TENANT).await?;
         for sql in [
             "SELECT tenant_id::text FROM rss_ledger.entries",
@@ -59,4 +60,31 @@ async fn tenant_policy_and_function_privileges_apply_to_the_runtime_login() -> a
         Ok(())
     })
     .await
+}
+
+async fn prove_reader_permissions(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    assert_eq!(
+        pg::count(pool, "SELECT count(*) FROM rss_ledger.entries").await?,
+        0
+    );
+    assert_eq!(
+        pg::count(pool, "SELECT count(*) FROM rss_ledger.heads").await?,
+        0
+    );
+    let writable: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_tables WHERE schemaname = 'rss_ledger' AND
+            has_table_privilege(format('%I.%I', schemaname, tablename), 'INSERT,UPDATE,DELETE,TRUNCATE'))"
+    ).fetch_one(pool).await?;
+    assert!(!writable, "reader may mutate component tables");
+    let executable: Vec<String> = sqlx::query_scalar(
+        "SELECT proname::text FROM pg_proc WHERE pronamespace='rss_ledger'::regnamespace
+         AND has_function_privilege(oid, 'EXECUTE')",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert!(
+        executable.is_empty(),
+        "unexpected ledger reader grants {executable:?}"
+    );
+    Ok(())
 }

@@ -7,7 +7,6 @@ role = "measurement"
 no_default_features = true
 features = ["ledger"]
 test_inputs = ["tests/measurement/batch.rs"]
-workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs"]
 
 [[risk_group]]
 id = "audit.write-pressure"
@@ -17,7 +16,6 @@ role = "measurement"
 no_default_features = true
 features = ["ledger"]
 test_inputs = ["tests/measurement/pressure.rs"]
-workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs"]
 */
 //! Select a namespace with CI_FILTER and pass CI_MEASUREMENT, for example
 //! {"baseline":"<comparison commit SHA>","load":{"rows":8,"payload_bytes":512},
@@ -26,7 +24,7 @@ workspace_inputs = ["tests/ledger-postgres-integration/tests/support/pg_roles.rs
 //! to retain measurement JSON in the command log. Wire bytes include PostgreSQL/TLS framing.
 #[path = "measurement/batch.rs"]
 mod batch;
-#[path = "../../ledger-postgres-integration/tests/support/pg_roles.rs"]
+#[path = "../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../../fixtures/pg_clock.rs"]
 pub mod pg_clock;
@@ -88,9 +86,25 @@ impl Workload {
         }
     }
     fn records(&self) -> anyhow::Result<Vec<rss_audit_core::PreparedAuditV1>> {
-        (0..self.rows)
+        let records: Vec<_> = (0..self.rows)
             .map(|i| support::record(pg::TENANT, &format!("row-{i}"), &vec![b'x'; self.bytes]))
-            .collect()
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| {
+                format!(
+                    "cannot encode load of {} rows, {} payload bytes each",
+                    self.rows, self.bytes
+                )
+            })?;
+        let size = records
+            .iter()
+            .map(|row| row.canonical_bytes().len())
+            .sum::<usize>();
+        ensure!(
+            support::budget()?.supports_batch(records.len(), size),
+            "encoded load of {} rows and {size} canonical bytes exceeds batch capacity",
+            records.len()
+        );
+        Ok(records)
     }
     fn report(&self, name: &str, result: Value) {
         println!(
