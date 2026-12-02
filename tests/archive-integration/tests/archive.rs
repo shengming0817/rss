@@ -29,6 +29,8 @@ test_inputs = ["tests/archive/cutover.rs"]
 mod combined;
 #[path = "archive/cutover.rs"]
 mod cutover;
+#[path = "../../fixtures/recovery_dr.rs"]
+mod dr_fixture;
 mod examples;
 #[path = "../../fixtures/message_fence.rs"]
 pub mod fence_fixture;

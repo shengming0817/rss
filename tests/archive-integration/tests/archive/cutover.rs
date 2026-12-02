@@ -47,16 +47,23 @@ async fn scenario(f: &fixture::Fixture, store: &S3ArchiveStore) -> Result<()> {
     };
     let cutover = async {
         paused.arrived.notified().await;
-        let mut tx = f.admin.begin().await?;
-        sqlx::query("SELECT set_config('rss.tenant_id',$1,true), set_config('rss.execution_epoch','1',true),
-                 set_config('rss.storage_target',repeat('01',16),true),
-                 set_config('rss.storage_lineage',repeat('02',16),true)")
-            .bind(a.bound.tenant().to_string()).execute(&mut *tx).await?;
-        let epoch:i64=sqlx::query_scalar("SELECT rss_transactional_messaging.apply_dr($1::uuid,$2,'broker',$3,$4,1)")
-        .bind(OperationId::new().to_string()).bind([5u8;32].as_slice()).bind(serde_json::json!({"database":"fixture","broker":"fixture"}))
-        .bind(serde_json::json!([{"message":"other","group":"archive","contract":"example","fingerprint":"ab".repeat(32)}])).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        assert_eq!(epoch, 2);
+        let operator = crate::dr_fixture::setup(f).await?;
+        let message = rss_examples::sample_message::message(a.bound.tenant(), "restore-fresh")?;
+        let identity = rss_transactional_messaging::inbox::ConsumerIdentity::new(
+            a.bound.tenant(),
+            rss_transactional_messaging::inbox::ConsumerGroup::parse("archive")?,
+            message.envelope().id().clone(),
+            message.envelope().metadata().contract().clone(),
+        );
+        let member = rss_transactional_messaging_recovery::dr::Member::Consumer {
+            identity,
+            fingerprint: message.fingerprint(),
+        };
+        let plan = crate::dr_fixture::plan(a.bound, OperationId::new(), vec![member]).await?;
+        use rss_transactional_messaging_recovery::dr::Store;
+        let receipt = operator.apply(&plan, deadline()?).await.into_result()?;
+        operator.close().await;
+        assert_eq!(receipt.epoch.get(), 2);
         paused.resume.notify_one();
         anyhow::Ok(())
     };

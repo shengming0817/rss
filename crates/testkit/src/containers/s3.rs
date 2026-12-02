@@ -17,6 +17,7 @@ use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt a
 use super::runtime::run_container_command_output;
 use super::{NetworkAttachment, Result, start_on_network, tls_material};
 const ARCHIVE_BUCKET: &str = "archive";
+const POSTURE_BUCKET: &str = "archive-posture";
 const POLICY_NAME: &str = "archive-workload";
 const PORT: u16 = 9000;
 const ROOT_USER: &str = "fixture-root";
@@ -28,7 +29,7 @@ const IMAGE: &str = "1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87c
 
 fn archive_policy() -> String {
     format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}"}},{{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:GetObjectRetention","s3:PutObject","s3:PutObjectRetention"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}/*"}},{{"Effect":"Deny","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}/denied/*"}}]}}"#
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration"],"Resource":["arn:aws:s3:::{ARCHIVE_BUCKET}","arn:aws:s3:::{POSTURE_BUCKET}"]}},{{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:GetObjectRetention","s3:PutObject","s3:PutObjectRetention"],"Resource":["arn:aws:s3:::{ARCHIVE_BUCKET}/*","arn:aws:s3:::{POSTURE_BUCKET}/*"]}},{{"Effect":"Deny","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::{ARCHIVE_BUCKET}/denied/*"}}]}}"#
     )
 }
 
@@ -85,6 +86,32 @@ impl S3ArchiveFixture {
             self.workload.access_key_id(),
             self.workload.secret_access_key(),
         )
+    }
+    /// Create a readable bucket without archive protections for the admission scenario.
+    pub async fn create_unprotected_bucket(&self) -> Result<&'static str> {
+        self.admin
+            .create_bucket()
+            .bucket(POSTURE_BUCKET)
+            .send()
+            .await
+            .map_err(|e| sdk_failure("create posture bucket", e))?;
+        Ok(POSTURE_BUCKET)
+    }
+    /// Enable versioning on the posture bucket while leaving Object Lock disabled.
+    pub async fn enable_posture_versioning(&self) -> Result<()> {
+        use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
+        self.admin
+            .put_bucket_versioning()
+            .bucket(POSTURE_BUCKET)
+            .versioning_configuration(
+                VersioningConfiguration::builder()
+                    .status(BucketVersioningStatus::Enabled)
+                    .build(),
+            )
+            .send()
+            .await
+            .map_err(|e| sdk_failure("enable posture versioning", e))?;
+        Ok(())
     }
     /// Explicit teardown before releasing the fixture bridge.
     pub async fn remove(self) -> Result<()> {

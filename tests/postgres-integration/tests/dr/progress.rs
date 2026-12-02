@@ -15,20 +15,25 @@ async fn facts(f: &fixture::Fixture) -> Result<Vec<(String, String, Vec<u8>, i64
 }
 #[tokio::test]
 async fn republish_and_termination_preserve_original_success_and_deadline() -> Result<()> {
-    fixture::run(async |f| {
+    fixture::run_pg(false, async |f| {
         let store = setup(f).await?;
         let rt = runtime(f).await?;
-        for id in ["confirmed", "failed"] {
+        for id in ["confirmed", "expired", "failed"] {
             stage(&rt, id, OutboxSettlement::Published(())).await?;
         }
-        let before = facts(f).await?;
+        let installed = facts(f).await?;
         let p = plan(
             binding(1)?,
             OperationId::new(),
-            vec![published("confirmed")?, published("failed")?],
+            vec![published("confirmed")?, published("expired")?, published("failed")?],
         )
         .await?;
         store.apply(&p, deadline()?).await.into_result()?;
+        assert_eq!(facts(f).await?, installed);
+        let mut clock = admin_tx(f, 2).await?;
+        sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 second' WHERE message_id='expired'").execute(&mut *clock).await?;
+        clock.commit().await?;
+        let before = facts(f).await?;
         let b = binding(2)?;
         let outbox = relay(rt.clone())?;
         for _ in 0..2 {
@@ -54,7 +59,7 @@ async fn republish_and_termination_preserve_original_success_and_deadline() -> R
                 .await?
                 .context("installed plan")?
                 .members,
-            [MemberStatus::Completed, MemberStatus::Blocked(reason)]
+            [MemberStatus::Completed, MemberStatus::Blocked(BlockReason::DeadlineExpired), MemberStatus::Blocked(reason)]
         );
         let end = authorize_dr(
             &Allow,
@@ -79,6 +84,7 @@ async fn republish_and_termination_preserve_original_success_and_deadline() -> R
                 .members,
             [
                 MemberStatus::Completed,
+                MemberStatus::Terminated(Some(BlockReason::DeadlineExpired)),
                 MemberStatus::Terminated(Some(reason))
             ]
         );
@@ -163,7 +169,7 @@ async fn consume(
 }
 #[tokio::test]
 async fn broker_ahead_uses_the_existing_terminal_and_only_executes_fresh_members() -> Result<()> {
-    fixture::run(async |f| {
+    fixture::run_pg(false, async |f| {
         sqlx::raw_sql(
             "CREATE TABLE public.effects(id text PRIMARY KEY); GRANT INSERT ON public.effects TO
                  recovery_runtime",

@@ -11,7 +11,7 @@ async fn counts(f: &fixture::Fixture) -> Result<(i64, i64, i64)> {
 }
 #[tokio::test]
 async fn late_missing_member_rolls_back_epoch_plan_and_members() -> Result<()> {
-    fixture::run(async |f| {
+    fixture::run_pg(false, async |f| {
         let store = setup(f).await?;
         let rt = runtime(f).await?;
         stage(&rt, "a", OutboxSettlement::Published(())).await?;
@@ -58,26 +58,57 @@ async fn late_missing_member_rolls_back_epoch_plan_and_members() -> Result<()> {
 }
 #[tokio::test]
 async fn cutover_waits_for_admitted_work_and_rejects_each_stale_coordinate() -> Result<()> {
-    fixture::run(async |f| {
+    fixture::run_pg(false, async |f| {
         let b = binding(1)?;
         let store = setup(f).await?;
         let rt = runtime(f).await?;
         stage(&rt, "cutover", OutboxSettlement::Published(())).await?;
         let p = plan(b, OperationId::new(), vec![published("cutover")?]).await?;
-        let mut old = admin_tx(f, 1).await?;
-        sqlx::query("SELECT rss_transactional_messaging.check_execution()")
-            .execute(&mut *old)
-            .await?;
-        let blocker = barrier::pid(&mut old).await?;
-        let release = async {
-            barrier::waiting(&f.admin, blocker, None).await?;
-            assert_eq!(counts(f).await?, (1, 0, 0));
-            old.commit().await?;
+        let (entered, admitted) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let worker = rt.local_tx(b, deadline()?, move |tx| {
+            Box::pin(async move {
+                let pid = tx
+                    .with_connection(|conn| {
+                        Box::pin(async move {
+                            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                                .fetch_one(conn)
+                                .await
+                        })
+                    })
+                    .await?;
+                let _ = entered.send(pid);
+                let _ = resume.await;
+                Ok(())
+            })
+        });
+        let cutover = async {
+            let blocker = admitted.await?;
+            let observe = async {
+                barrier::waiting(&f.admin, blocker, None).await?;
+                assert_eq!(counts(f).await?, (1, 0, 0));
+                let _ = release.send(());
+                anyhow::Ok(())
+            };
+            let (applied, observed) = tokio::join!(store.apply(&p, deadline()?), observe);
+            observed?;
+            applied.into_result()?;
             anyhow::Ok(())
         };
-        let (cutover, observed) = tokio::join!(store.apply(&p, deadline()?), release);
-        observed?;
-        cutover.into_result()?;
+        let (work, installed) = tokio::join!(worker, cutover);
+        installed?;
+        work.into_result()?;
+        let old_worker = rt
+            .local_tx(b, deadline()?, |_| Box::pin(async { Ok(()) }))
+            .await;
+        assert!(old_worker.fold(
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| true
+        ));
         let stale = plan(b, OperationId::new(), vec![published("cutover")?]).await?;
         assert_eq!(
             store

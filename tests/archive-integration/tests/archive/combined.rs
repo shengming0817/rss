@@ -36,6 +36,9 @@ pub struct Archive {
 }
 impl Archive {
     pub async fn new(f: &Fixture) -> Result<Self> {
+        Self::with_operation(f, OperationId::new()).await
+    }
+    pub async fn with_operation(f: &Fixture, op: OperationId) -> Result<Self> {
         let i = f.typed("archive_worker")?;
         let bound = binding(&i.pg)?;
         let pg = PgArchiveRepository::connect(f.config("archive_worker")?, Timer, bound.storage())
@@ -45,7 +48,7 @@ impl Archive {
             Request::new(
                 bound.tenant(),
                 DeadLetterId::parse(&i.dead_letter)?,
-                OperationId::new(),
+                op,
                 Version::new(1)?,
                 Retention::new(172800, 604800)?,
                 Hold::Release,

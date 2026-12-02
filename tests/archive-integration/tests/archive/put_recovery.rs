@@ -44,16 +44,31 @@ async fn scenario(f: &fixture::Fixture, store: &S3ArchiveStore) -> Result<()> {
         |_| false
     ));
     let written = lost.written.get().context("real PUT must have succeeded")?;
-    let staged:Vec<u8>=sqlx::query_scalar("SELECT o.prepared FROM rss_transactional_messaging.archive_objects o JOIN
-                 rss_transactional_messaging.archive_jobs j USING(tenant_id,operation_id,generation) WHERE
-                 o.tenant_id=$1::uuid AND o.operation_id=$2::uuid AND NOT o.verified AND NOT j.purged")
-    .bind(a.bound.tenant().to_string()).bind(a.request.request().operation().to_string()).fetch_one(&f.admin).await?;
-    let actual = store
-        .inspect(written, true, deadline()?)
-        .await?
-        .context("uploaded version")?;
-    assert_eq!(actual.bytes.as_deref(), Some(staged.as_slice()));
+    verify_staged(f, &a, store, written).await?;
     assert_eq!(a.capsule(f).await?, Some(hot));
+    expire_lease(f, &a).await?;
+    resume(f, &a, store, written).await
+}
+
+async fn resume(
+    f: &fixture::Fixture,
+    a: &Archive,
+    store: &S3ArchiveStore,
+    written: &Object,
+) -> Result<()> {
+    let operation = a.request.request().operation();
+    a.pg.close().await;
+    let reopened = Archive::with_operation(f, operation).await?;
+    assert_eq!(
+        reopened.run(store, 1).await?.into_result()?,
+        Outcome::Purged
+    );
+    assert_eq!(reopened.verified(f, 1).await?, *written);
+    reopened.pg.close().await;
+    Ok(())
+}
+
+async fn expire_lease(f: &fixture::Fixture, a: &Archive) -> Result<()> {
     // Simulate the next eligible scheduler tick using only the test database clock state.
     let mut tx = f.admin.begin().await?;
     sqlx::query(
@@ -73,8 +88,23 @@ async fn scenario(f: &fixture::Fixture, store: &S3ArchiveStore) -> Result<()> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    assert_eq!(a.run(store, 1).await?.into_result()?, Outcome::Purged);
-    assert_eq!(a.verified(f, 1).await?, *written);
-    a.pg.close().await;
+    Ok(())
+}
+
+async fn verify_staged(
+    f: &fixture::Fixture,
+    a: &Archive,
+    store: &S3ArchiveStore,
+    written: &Object,
+) -> Result<()> {
+    let staged:Vec<u8>=sqlx::query_scalar("SELECT o.prepared FROM rss_transactional_messaging.archive_objects o JOIN
+                 rss_transactional_messaging.archive_jobs j USING(tenant_id,operation_id,generation) WHERE
+                 o.tenant_id=$1::uuid AND o.operation_id=$2::uuid AND NOT o.verified AND NOT j.purged")
+    .bind(a.bound.tenant().to_string()).bind(a.request.request().operation().to_string()).fetch_one(&f.admin).await?;
+    let actual = store
+        .inspect(written, true, deadline()?)
+        .await?
+        .context("uploaded version")?;
+    assert_eq!(actual.bytes.as_deref(), Some(staged.as_slice()));
     Ok(())
 }

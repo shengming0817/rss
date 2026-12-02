@@ -108,3 +108,34 @@ async fn denied_version_read_cannot_confirm_absence() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn admission_requires_readable_versioning_and_object_lock() -> Result<()> {
+    s3::run(90, async |s| {
+        let bucket = s.create_unprotected_bucket().await?;
+        for versioned in [false, true] {
+            if versioned {
+                s.enable_posture_versioning().await?;
+            }
+            let posture = s
+                .workload_client()?
+                .get_bucket_versioning()
+                .bucket(bucket)
+                .send()
+                .await?;
+            assert_eq!(
+                posture.status() == Some(&aws_sdk_s3::types::BucketVersioningStatus::Enabled),
+                versioned
+            );
+            let rejected = rss_transactional_messaging_recovery_s3::Unverified::new(
+                s.workload_client()?,
+                bucket.into(),
+            )?
+            .verify(&Wall, deadline()?)
+            .await;
+            assert!(matches!(rejected, Err(Error::StorageContract)));
+        }
+        Ok(())
+    })
+    .await
+}

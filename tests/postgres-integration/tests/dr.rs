@@ -30,18 +30,11 @@ pub mod support;
 use anyhow::Result;
 use rss_examples::{recovery::Timer, sample_message::message};
 use rss_transactional_messaging::fence::{ExecutionBinding, StorageIdentity};
-use rss_transactional_messaging_postgres::PgDrStore;
 use rss_transactional_messaging_recovery::{OperationId, Version, authorize_dr, dr::*};
 use support::*;
-async fn connect(f: &fixture::Fixture, storage: StorageIdentity) -> Result<PgDrStore> {
-    Ok(PgDrStore::connect(f.config("dr_operator")?, Timer, storage).await?)
-}
-async fn setup(f: &fixture::Fixture) -> Result<PgDrStore> {
-    sqlx::raw_sql("CREATE ROLE dr_operator LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS;
-        GRANT USAGE ON SCHEMA rss_transactional_messaging TO dr_operator;
-        GRANT EXECUTE ON FUNCTION rss_transactional_messaging.check_execution(),rss_transactional_messaging.apply_dr(uuid,bytea,text,jsonb,jsonb,bigint),rss_transactional_messaging.read_dr(uuid,bytea) TO dr_operator;").execute(&f.admin).await?;
-    connect(f, binding(1)?.storage()).await
-}
+#[path = "../../fixtures/recovery_dr.rs"]
+mod dr_fixture;
+use dr_fixture::{connect, plan, setup};
 fn published(id: &str) -> Result<Member> {
     let m = message(binding(1)?.tenant(), id)?;
     Ok(Member::Outbox {
@@ -49,19 +42,4 @@ fn published(id: &str) -> Result<Member> {
         fingerprint: m.fingerprint(),
         version: Version::new(1)?,
     })
-}
-async fn plan(
-    bound: ExecutionBinding,
-    op: OperationId,
-    members: Vec<Member>,
-) -> Result<AuthorizedPlan> {
-    let p = Plan::new(
-        bound.tenant(),
-        op,
-        bound.storage(),
-        bound.epoch(),
-        RestoreEvidence::new([3; 32], [4; 32])?,
-        members,
-    )?;
-    Ok(authorize_dr(&Allow, p, &Timer, cutoff()?).await?)
 }

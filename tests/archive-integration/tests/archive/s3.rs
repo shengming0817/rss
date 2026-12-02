@@ -28,40 +28,71 @@ pub async fn run(
     seconds: u64,
     scenario: impl AsyncFnOnce(&S3ArchiveFixture) -> Result<()>,
 ) -> Result<()> {
-    let network = testkit::bridge_network("archive-s3")
-        .await
-        .context("S3 bridge preparation")?;
-    let prepare = testkit::s3_tls_archive(testkit::NetworkAttachment {
-        network: network.name(),
-        dns_name: "archive-s3",
-    });
-    let prepared = tokio::time::timeout(Duration::from_secs(180), prepare)
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+    let (ready, started) = oneshot::channel();
+    let (release, mut released) = oneshot::channel::<()>();
+    let (removed, removal) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("archive-s3".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                let mut bridge = None;
+                let mut server = None;
+                let prepare = async {
+                    let network = bridge.insert(testkit::bridge_network("archive-s3").await?);
+                    let fixture = testkit::s3_tls_archive(testkit::NetworkAttachment {
+                        network: network.name(),
+                        dns_name: "archive-s3",
+                    })
+                    .await?;
+                    let owned = server.insert(Arc::new(fixture));
+                    anyhow::Ok(owned.clone())
+                };
+                tokio::select! {
+                    _ = &mut released => {}
+                    result = prepare => {
+                        let prepared = result.is_ok();
+                        if ready.send(result).is_ok() && prepared { let _ = released.await; }
+                    }
+                }
+                let container = match server {
+                    Some(s) => match Arc::try_unwrap(s) {
+                        Ok(s) => s.remove().await,
+                        Err(_) => Err(anyhow::anyhow!("S3 fixture still borrowed during removal")),
+                    },
+                    None => Ok(()),
+                };
+                let network = bridge.map(|b| b.remove()).transpose().map(|_| ());
+                let _ = removed.send(crate::fixture::combine(
+                    container,
+                    network.context("S3 bridge cleanup"),
+                ));
+            })
+        })?;
+    let prepared = tokio::time::timeout(Duration::from_secs(180), started)
         .await
         .context("S3 startup timed out")
-        .and_then(|r| r.context("S3 preparation"));
-    let s = match prepared {
-        Ok(s) => s,
-        Err(e) => {
-            return crate::fixture::combine(Err(e), network.remove().context("S3 bridge cleanup"));
-        }
-    };
-    let result = std::panic::AssertUnwindSafe(tokio::time::timeout(
-        Duration::from_secs(seconds),
-        Box::pin(scenario(&s)),
-    ))
+        .and_then(|r| r.context("S3 startup worker exited"))
+        .and_then(|r| r);
+    let result = std::panic::AssertUnwindSafe(async {
+        let s = prepared.context("S3 preparation")?;
+        tokio::time::timeout(Duration::from_secs(seconds), Box::pin(scenario(&s)))
+            .await
+            .context("S3 scenario timed out")?
+            .context("S3 scenario")
+    })
     .catch_unwind()
     .await;
-    let removed = tokio::time::timeout(Duration::from_secs(20), s.remove())
+    drop(release);
+    let cleanup = tokio::time::timeout(Duration::from_secs(20), removal)
         .await
         .context("S3 removal timed out")
-        .and_then(|r| r.context("S3 removal"));
-    let cleanup = crate::fixture::combine(removed, network.remove().context("S3 bridge cleanup"));
+        .and_then(|r| r.context("S3 removal worker exited"))
+        .and_then(|r| r);
     match result {
-        Ok(work) => crate::fixture::combine(
-            work.context("S3 scenario timed out")
-                .and_then(|r| r.context("S3 scenario")),
-            cleanup,
-        ),
+        Ok(work) => crate::fixture::combine(work, cleanup),
         Err(panic) => {
             if let Err(e) = cleanup {
                 eprintln!("S3 cleanup after panic: {e:#}");
