@@ -133,7 +133,7 @@ async fn ordinary_commands_share_authority_and_takeover_fences_waiter() -> Resul
                             .map_err(|_| anyhow::anyhow!("holder disappeared"))
                     };
                     let (result, ()) = tokio::try_join!(waiter, unlock)?;
-                    let failure = failed_as(result, "rolled-back", "stale queue was not fenced")?;
+                    let failure = failed_as(result, "fenced", "stale queue was not fenced")?;
                     ensure!(
                         failure.error().kind() == MessagingErrorKind::OwnershipLost,
                         "{failure}"

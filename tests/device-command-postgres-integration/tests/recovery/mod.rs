@@ -65,7 +65,7 @@ async fn exact_slots_use_persisted_domain_and_preserve_request_order() -> Result
                 })
             })
             .await?;
-        let failure = failed_as(bad, "rolled-back", "foreign ID reported as missing")?;
+        let failure = failed_as(bad, "fenced", "foreign ID reported as missing")?;
         ensure!(
             failure.error().kind() == MessagingErrorKind::OwnershipLost,
             "{failure}"

@@ -80,7 +80,7 @@ async fn independent_logins_and_tenant_visibility() -> Result<()> {
             let other=if s==first {second} else {first};
             let id=CommandId::parse(if s==first {"peer"} else {"first"})?;
             let wrong=caller.attempt(s,move |store,tx|Box::pin(async move{store.load(tx,other,&id).await})).await?;
-            let failure=failed_as(wrong,"rolled-back","typed load with foreign tenant")?;
+            let failure=failed_as(wrong,"fenced","typed load with foreign tenant")?;
             ensure!(failure.error().kind()==MessagingErrorKind::OwnershipLost,"{failure}");
         }
         }

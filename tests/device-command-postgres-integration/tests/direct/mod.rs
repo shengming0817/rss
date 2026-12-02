@@ -108,7 +108,7 @@ async fn stale_authority_cannot_claim_a_current_command() -> Result<()> {
         let issuance = ClaimId::parse("0d9cdad2-218d-4b7e-b095-ec6bea72aa6f")?;
         let failure = failed_as(
             claim(c, s, old, issuance).await?,
-            "rolled-back",
+            "fenced",
             "stale direct claim",
         )?;
         ensure!(
