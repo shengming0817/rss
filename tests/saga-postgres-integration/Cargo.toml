@@ -7,11 +7,29 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["example"]
+example = ["dep:rss-examples"]
+
+[dependencies]
+rss-examples = { path = "../../crates/examples", features = ["saga-pg"], optional = true }
+
+[[test]]
+name = "suite"
+required-features = ["example"]
+
 [dev-dependencies]
 anyhow.workspace = true
-rss-examples = { path = "../../crates/examples", features = ["saga-pg"] }
+ring.workspace = true
+rss-contract.workspace = true
+rss-data-protection.workspace = true
+rss-request-context.workspace = true
+rss-saga.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio-util.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 rss-saga-postgres.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "process", "io-util"] }

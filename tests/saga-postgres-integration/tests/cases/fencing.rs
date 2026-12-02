@@ -1,0 +1,33 @@
+use crate::{core_fixture::{definition,read_budget},pg,support::*};
+use anyhow::{Result,ensure};
+use rss_saga::{ErrorKind, Lease, Store};
+use std::time::Duration;
+
+#[tokio::test]
+async fn late_completion_and_release_cannot_overwrite_successor() -> Result<()> {
+    pg::prove(async |db| {
+        let run=Run::new(); let c=run.control(); let s=scope()?; let d=definition(&["one"])?;
+        let paused=PausedStep::default();
+        let (a,_) = single(store(db,&run).await?,&d,paused.clone())?;
+        register(a.store(),s,&d,&run).await?;
+        let b=store(db,&run).await?;
+        let takeover=async {
+            paused.entered.notified().await;
+            let (token,epoch):(uuid::Uuid,i64)=sqlx::query_as("SELECT lease_token,epoch FROM rss_saga.instances WHERE saga_id=$1")
+                .bind(s.id()).fetch_one(&db.admin).await?;
+            let old=Lease::from_provider(s,token,epoch)?;
+            b.release(&old,&c).await?;
+            let successor=b.claim(s,Duration::from_secs(30),&c).await?;
+            ensure!(successor.epoch()>epoch && successor.token()!=token);
+            paused.finish.notify_one();
+            anyhow::Ok((old,successor))
+        };
+        let (error,(old,successor))=tokio::try_join!(async {anyhow::Ok(a.run(s,1,&c).await.expect_err("old writer advanced"))},takeover)?;
+        ensure!(error.kind()==ErrorKind::Fenced && error.diagnostic().and_then(|d|d.sqlstate())==Some("RS001"));
+        ensure!(b.release(&old,&c).await.expect_err("released successor").kind()==ErrorKind::Fenced);
+        ensure!(b.snapshot(&successor,read_budget()?,&c).await?.revision()==1);
+        assert_forward(db,s,&d,false).await?;
+        b.release(&successor,&c).await?;
+        Ok(())
+    }).await
+}
