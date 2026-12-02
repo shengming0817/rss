@@ -12,7 +12,7 @@ use aws_sdk_s3::{
 };
 use aws_smithy_http_client::tls::{self, TrustStore};
 use testcontainers::core::IntoContainerPort as _;
-use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt as _};
+use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, Image as _, ImageExt as _};
 
 use super::runtime::run_container_command_output;
 use super::{NetworkAttachment, Result, tls_material};
@@ -390,7 +390,7 @@ impl S3ArchiveServer {
         let container = self
             .0
             .insert(Box::new(super::runtime::start(request).await?));
-        super::attach(container, attachment, "rustfs").await?;
+        super::attach(container, attachment, container.image().name()).await?;
         let host = container.get_host().await?.to_string();
         let port = container.get_host_port_ipv4(PORT).await?;
         let endpoint_url = format!("https://{host}:{port}");
