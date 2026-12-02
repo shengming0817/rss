@@ -850,7 +850,8 @@ pub use cases::shared::Original;
         events = {}
         impact.analyze_side(RSS_ROOT, 'HEAD', [('M', owner + p) for p in related | unrelated],
                             facts, groups, set(), events, old=False)
-        actual = {e['changed_input'] for k, rows in events.items() if groups[k]['role'] == 'scale' for e in rows}
+        actual = {e['changed_input'] for k, rows in events.items()
+                  if groups[k]['id'] == 'pg.outbox.partition-head' for e in rows}
         self.assertEqual(actual, {owner + p for p in related})
 
     def test_declared_target_move_and_exit(self):
