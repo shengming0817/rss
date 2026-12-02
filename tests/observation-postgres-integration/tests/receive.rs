@@ -576,9 +576,17 @@ async fn evidence_corruption(
         .bind(scope.encode()?)
         .execute(admin)
         .await?;
+    let input = snapshot(scope, "s1", 0)?;
+    let LookupOutcome::Found(receipt) = store
+        .lookup(&read_grant(scope)?, input.batch().id(), deadline())
+        .await?
+    else {
+        anyhow::bail!("missing committed receipt");
+    };
+    assert_eq!(receipt.fingerprint, input.fingerprint());
     assert_eq!(
         store
-            .lookup(&read_grant(scope)?, &Id::new("s1")?, deadline())
+            .receive(&input, deadline())
             .await
             .err()
             .map(|e| e.kind()),
@@ -586,6 +594,21 @@ async fn evidence_corruption(
     );
     sqlx::query("UPDATE rss_observation.batches SET raw=$1 WHERE scope=$2 AND batch_id='s1'")
         .bind(raw)
+        .bind(scope.encode()?)
+        .execute(admin)
+        .await?;
+    sqlx::query("UPDATE rss_observation.batches SET decision=jsonb_set(decision::jsonb,'{outcome}',to_jsonb('stale'::text))::text WHERE scope=$1 AND batch_id='s1'")
+        .bind(scope.encode()?).execute(admin).await?;
+    assert_eq!(
+        store
+            .lookup(&read_grant(scope)?, input.batch().id(), deadline())
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Invariant)
+    );
+    sqlx::query("UPDATE rss_observation.batches SET decision=$1 WHERE scope=$2 AND batch_id='s1'")
+        .bind(receipt.decision.encode()?)
         .bind(scope.encode()?)
         .execute(admin)
         .await?;
@@ -1013,10 +1036,10 @@ async fn expanded_snapshot(store: &PgStore<Timer>) -> anyhow::Result<()> {
     else {
         anyhow::bail!("missing expanded snapshot")
     };
-    assert_eq!(durable.batch(), input.batch());
-    assert!(matches!(
-        store.receive(&input, deadline()).await?,
-        ReceiveOutcome::Replay(_)
-    ));
+    assert_eq!(durable.fingerprint, input.fingerprint());
+    let ReceiveOutcome::Replay(record) = store.receive(&input, deadline()).await? else {
+        anyhow::bail!("missing replay");
+    };
+    assert_eq!(record.batch(), input.batch());
     Ok(())
 }

@@ -92,13 +92,38 @@ impl ReceiveOutcome {
         }
     }
 }
+/// Read-only metadata from an atomically committed observation.
+#[derive(Debug)]
+pub struct Receipt {
+    /// Fingerprint of the accepted batch and its complete scope.
+    pub fingerprint: [u8; 32],
+    /// Original authoritative receipt time in Unix seconds.
+    pub received_at: u64,
+    /// Historical transition recorded at admission.
+    pub decision: Decision,
+}
+impl Receipt {
+    /// Read a trusted provider's committed metadata. Full replay verifies the original input.
+    pub fn from_committed(
+        fingerprint: [u8; 32],
+        received_at: u64,
+        decision: &str,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            fingerprint,
+            received_at,
+            decision: Decision::decode_committed(decision)?,
+        })
+    }
+}
+
 /// Exact durable lookup. An expired identity still fences admission.
 #[derive(Debug)]
 pub enum LookupOutcome {
-    /// Original immutable receipt and complete body.
-    Found(Box<Record>),
+    /// Original immutable receipt metadata.
+    Found(Box<Receipt>),
     /// The identity exists and authorized maintenance released its content.
-    Expired,
+    Expired([u8; 32]),
     /// No durable identity was visible at this snapshot.
     NotFound,
 }
@@ -132,7 +157,7 @@ pub trait ObservationStore: Send + Sync {
         batch: &VerifiedBatch,
         deadline: Deadline,
     ) -> impl Future<Output = Result<ReceiveOutcome, Error>> + Send;
-    /// Read the original record under exact scope/batch identity, including retired epochs.
+    /// Read the committed receipt metadata under exact scope/batch identity, including retired epochs.
     /// NotFound means no visible durable identity was found; it is not proof that an unknown attempt
     /// rolled back. The same absolute deadline covers all provider work.
     fn lookup(

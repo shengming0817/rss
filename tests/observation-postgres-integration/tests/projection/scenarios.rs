@@ -664,7 +664,7 @@ async fn lifecycle_records(large: &Large) -> anyhow::Result<()> {
         else {
             anyhow::bail!("missing current receipt")
         };
-        assert_same_record(&current, accepted.record());
+        assert_receipt(&current, accepted.record())?;
     }
     let all = expected_events(
         source
@@ -690,7 +690,7 @@ async fn lifecycle_records(large: &Large) -> anyhow::Result<()> {
     else {
         anyhow::bail!("missing retired receipt")
     };
-    assert_same_record(&retired, receipt.record());
+    assert_receipt(&retired, receipt.record())?;
     Ok(())
 }
 async fn ack_loss(store: &ObsStore) -> anyhow::Result<()> {

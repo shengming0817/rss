@@ -258,20 +258,24 @@ impl Decision {
         received_at: u64,
         policy: &Policy,
     ) -> Result<Self, Error> {
-        let wire: DecisionWire = serde_json::from_str(raw)?;
-        if wire.version != 1 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let d = Self {
-            version: wire.version,
-            before: wire.before,
-            after: wire.after,
-            outcome: wire.outcome,
-        };
+        let d = Self::decode_committed(raw)?;
         if d.before.advance(batch, received_at, policy)? != d {
             return Err(ErrorKind::Invariant.into());
         }
         Ok(d)
+    }
+
+    pub(crate) fn decode_committed(raw: &str) -> Result<Self, Error> {
+        let wire: DecisionWire = serde_json::from_str(raw)?;
+        if wire.version != 1 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            version: wire.version,
+            before: wire.before,
+            after: wire.after,
+            outcome: wire.outcome,
+        })
     }
 }
 

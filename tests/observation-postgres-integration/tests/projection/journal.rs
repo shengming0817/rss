@@ -77,11 +77,10 @@ async fn report_commits_while_allocator_is_locked() -> anyhow::Result<()> {
     else {
         anyhow::bail!("missing partial report")
     };
-    assert_same_record(&record, &accepted);
-    assert_eq!(record.batch().encode(), partial.batch().encode());
+    assert_receipt(&record, &accepted)?;
     assert_eq!(
         &store.state(&grant, deadline()).await?,
-        record.decision().state()
+        record.decision.state()
     );
     assert_eq!(position(&f, &partial).await?, None);
     assert_eq!(
@@ -179,7 +178,7 @@ async fn last_commit_closes_current_and_future_streams() -> anyhow::Result<()> {
     let ReceiveOutcome::Replay(replayed) = store.receive(&last, deadline()).await? else {
         anyhow::bail!("expected exact replay at exhaustion");
     };
-    assert_same_record(&replayed, &saved);
+    assert_receipt(&saved, &replayed)?;
     let changed = batch(
         last.scope(),
         last.batch().id().as_str(),

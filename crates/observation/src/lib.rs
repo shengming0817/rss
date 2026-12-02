@@ -18,4 +18,6 @@ pub use error::{Error, ErrorKind};
 pub use identity::{Epoch, Id, Registration, Scope};
 pub use report::{Batch, Body, Change, Coverage};
 pub use state::{Decision, NeedSnapshot, Policy, State, SyncOutcome};
-pub use store::{ApplicableRecord, Clock, LookupOutcome, ObservationStore, ReceiveOutcome, Record};
+pub use store::{
+    ApplicableRecord, Clock, LookupOutcome, ObservationStore, Receipt, ReceiveOutcome, Record,
+};

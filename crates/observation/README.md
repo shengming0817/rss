@@ -83,7 +83,7 @@ cursor nor extends the baseline deadline.
 `Policy` requires replay-retention seconds, safety seconds and baseline-validity seconds. The first
 two are minimum retention guarantees, not a TTL that invalidates an existing receipt. Only explicit authorized maintenance can release a retired record once its server receipt time
 plus retry and safety seconds reaches the authorized cutoff. Journal positions additionally require
-host-confirmed release coverage. Lookup distinguishes Found, Expired and NotFound. Matching an
+host-confirmed release coverage. Lookup reads the committed decision, receipt time and fingerprint. Reclaim releases the decision and retains the fingerprint in Expired. An absent identity returns NotFound. Matching an
 expired identity on submission returns HistoryExpired. Changed content under its ID conflicts. Baseline validity uses the
 provider's received time. Expired baselines require a new snapshot, even if an old snapshot is
 replayed. Historically applicable records are the durable projection handoff. `Record::into_applicable`
@@ -92,7 +92,7 @@ partial, stale and NeedSnapshot receipts cannot enter this seam. Producer sequen
 projection log position. Receipt retention also retains the complete data referenced by projections.
 
 Policy、State 和 Decision 的持久表示均带必填 `version: 1`；未知版本和不可达状态拒绝恢复。
-公开反序列化复用同一校验入口，Decision 必须结合原始批次、接收时间与 Policy 验证。
+回执展示解码已提交的 Decision。完整记录恢复结合原始批次、接收时间与 Policy 复验转换。
 
 ## Minimal independent use
 
