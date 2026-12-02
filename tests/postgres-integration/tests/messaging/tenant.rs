@@ -159,6 +159,7 @@ async fn direct_permissions(db: &Db) -> Result<()> {
     for pool in [&db.writer, &db.worker] {
         for statement in [
             "INSERT INTO rss_transactional_messaging.outbox DEFAULT VALUES",
+            "UPDATE rss_transactional_messaging.outbox SET partition_seq=0 WHERE false",
             "UPDATE rss_transactional_messaging.outbox_partitions SET declared=false WHERE false",
             "SELECT nextval('rss_transactional_messaging.outbox_seq_seq')",
         ] {

@@ -146,7 +146,16 @@ async fn start_on_network<I: testcontainers::Image>(
     // the fixture. An attachment failure drops only this owned container.
     let provider = request.image().name().to_owned();
     let container = runtime::start(request).await?;
-    let mut stage = runtime::Stage::new("network-attach", &provider, 0);
+    attach_network(&provider, container.id(), attachment).await?;
+    Ok(container)
+}
+
+async fn attach_network(
+    provider: &str,
+    container_id: &str,
+    attachment: NetworkAttachment<'_>,
+) -> Result<()> {
+    let mut stage = runtime::Stage::new("network-attach", provider, 0);
     let output = runtime::run_command_output(
         tokio::process::Command::new("docker").args([
             "network",
@@ -154,7 +163,7 @@ async fn start_on_network<I: testcontainers::Image>(
             "--alias",
             attachment.dns_name,
             attachment.network,
-            container.id(),
+            container_id,
         ]),
         "network-attach",
     )
@@ -166,8 +175,7 @@ async fn start_on_network<I: testcontainers::Image>(
         "connect",
         output.exit_code.map(|code| code as i32),
         output.stderr.as_bytes(),
-    )?;
-    Ok(container)
+    )
 }
 
 fn check_docker_output(

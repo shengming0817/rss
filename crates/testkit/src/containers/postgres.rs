@@ -1,9 +1,10 @@
+use anyhow::Context;
 use testcontainers::core::{IntoContainerPort as _, WaitFor};
-use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt as _};
+use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, Image, ImageExt as _};
 
 use super::{
     NetworkAttachment, PUBLISHED_PORT_MAX_ATTEMPTS, PUBLISHED_PORT_RETRY_BACKOFF_MS, Result,
-    copied_tls_image, start_on_network, wait_published_port,
+    attach_network, copied_tls_image, runtime, validate_network_attachment, wait_published_port,
 };
 
 const PG_PORT: u16 = 5432;
@@ -114,35 +115,41 @@ async fn postgres_image(
         .with_wait_for(WaitFor::message_on_stdout(
             "database system is ready to accept connections",
         ));
-    let container = start_on_network(
-        copied_tls_image(image, &material)
-            .with_env_var("POSTGRES_DB", PG_DB)
-            .with_env_var("POSTGRES_USER", PG_USER)
-            .with_env_var("POSTGRES_PASSWORD", PG_PASSWORD)
-            .with_copy_to(
-                CopyTargetOptions::new("/rss-tls/start-postgres.sh").with_mode(0o755),
-                startup.to_vec(),
-            )
-            .with_copy_to(
-                CopyTargetOptions::new("/docker-entrypoint-initdb.d/00-require-tls.sh")
-                    .with_mode(0o755),
-                require_tls.to_vec(),
-            )
-            .with_cmd(["/rss-tls/start-postgres.sh"]),
-        attachment,
-    )
-    .await?;
+    validate_network_attachment(attachment)?;
+    let provider = image.name().to_owned();
+    let request = copied_tls_image(image, &material)
+        .with_env_var("POSTGRES_DB", PG_DB)
+        .with_env_var("POSTGRES_USER", PG_USER)
+        .with_env_var("POSTGRES_PASSWORD", PG_PASSWORD)
+        .with_copy_to(
+            CopyTargetOptions::new("/rss-tls/start-postgres.sh").with_mode(0o755),
+            startup.to_vec(),
+        )
+        .with_copy_to(
+            CopyTargetOptions::new("/docker-entrypoint-initdb.d/00-require-tls.sh")
+                .with_mode(0o755),
+            require_tls.to_vec(),
+        )
+        .with_cmd(["/rss-tls/start-postgres.sh"]);
+    let mut preparation = DuringSetup::new();
+    let container = preparation.resource.insert(runtime::start(request).await?);
+    attach_network(&provider, container.id(), attachment).await?;
     let host = container.get_host().await?.to_string();
     // Query this same final server; on failure retain state before ordinary cleanup.
     let port = wait_published_port(
-        &container,
+        container,
         PG_PORT,
         PUBLISHED_PORT_MAX_ATTEMPTS,
         PUBLISHED_PORT_RETRY_BACKOFF_MS,
     )
     .await?;
     Ok(PgTlsFixture {
-        _container: Box::new(container),
+        _container: Box::new(
+            preparation
+                .resource
+                .take()
+                .context("missing prepared PostgreSQL container")?,
+        ),
         params: PgConnParams {
             host,
             port,
@@ -153,4 +160,90 @@ async fn postgres_image(
         ca_pem: material.ca_pem,
         wrong_ca_pem: material.wrong_ca_pem,
     })
+}
+
+// Before publication, a failed or cancelled preparation must return its own error
+// even when testcontainers synchronously waits for Docker during Drop.
+struct DuringSetup<T: Send + 'static> {
+    runtime: tokio::runtime::Handle,
+    resource: Option<T>,
+}
+impl<T: Send + 'static> DuringSetup<T> {
+    fn new() -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            resource: None,
+        }
+    }
+}
+impl<T: Send + 'static> Drop for DuringSetup<T> {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            let runtime = self.runtime.clone();
+            std::thread::spawn(move || {
+                let _entered = runtime.enter();
+                drop(resource);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct SlowRemoval {
+        release: std::sync::mpsc::Receiver<()>,
+        finished: Option<oneshot::Sender<()>>,
+    }
+    impl Drop for SlowRemoval {
+        fn drop(&mut self) {
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            if let Some(finished) = self.finished.take() {
+                let _ = finished.send(());
+            }
+        }
+    }
+    #[tokio::test]
+    async fn preparation_failure_and_cancellation_return_before_removal_finishes() -> Result<()> {
+        for cancel in [false, true] {
+            let (release, held) = std::sync::mpsc::channel();
+            let (finished, mut done) = oneshot::channel();
+            let failure = async {
+                let mut container = DuringSetup::new();
+                container.resource = Some(SlowRemoval {
+                    release: held,
+                    finished: Some(finished),
+                });
+                if cancel {
+                    std::future::pending::<()>().await;
+                }
+                anyhow::bail!("port preparation failed");
+            };
+            let result: Result<()> = tokio::time::timeout(Duration::from_millis(100), failure)
+                .await
+                .context("preparation expired")
+                .and_then(|inner| inner);
+            let error = result
+                .err()
+                .context("invalid preparation unexpectedly succeeded")?;
+            assert_eq!(
+                error.to_string(),
+                if cancel {
+                    "preparation expired"
+                } else {
+                    "port preparation failed"
+                }
+            );
+            assert!(matches!(
+                done.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            release.send(())?;
+            tokio::time::timeout(Duration::from_secs(2), done).await??;
+        }
+        Ok(())
+    }
 }
