@@ -1,10 +1,32 @@
 use super::support::*;
+use anyhow::Context as _;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Clone, Default)]
+struct ObservedWrite(Arc<AtomicBool>);
+impl PgEffect for ObservedWrite {
+    type Item = Event;
+    async fn apply(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        scope: &ProjectionScope,
+        event: &Event,
+    ) -> Result<PgEffectOutcome, PgOperationError> {
+        self.0.store(true, Ordering::SeqCst);
+        Write.apply(tx, scope, event).await
+    }
+}
+
 #[tokio::test]
 async fn definition_epoch_and_expected_position_each_fence_writes() -> anyhow::Result<()> {
     prove(async |db, f| {
         let c = f.control();
         let first = f.event(0, "old")?;
-        let original = f.worker(Write).await?;
+        let effect = ObservedWrite::default();
+        let original = f.worker(effect.clone()).await?;
         let wrong = DefinitionIdentity::new([8; 32]);
         let Err(error) = f.store.takeover(&f.scope, &wrong, &c).await else {
             anyhow::bail!("different definition acquired a claim")
@@ -14,12 +36,21 @@ async fn definition_epoch_and_expected_position_each_fence_writes() -> anyhow::R
             original.execute(None, &first, &c).await?,
             ApplyOutcome::Applied
         );
-        let current = f.worker(Write).await?;
+        assert!(effect.0.swap(false, Ordering::SeqCst));
+        let current = f.worker(effect.clone()).await?;
         let next = f.event(1, "new")?;
         for (exec, expected) in [(&original, Some(first.position())), (&current, None)] {
             assert_eq!(
-                exec.execute(expected, &next, &c).await.unwrap_err().kind(),
+                exec.execute(expected, &next, &c)
+                    .await
+                    .err()
+                    .context("stale writer succeeded")?
+                    .kind(),
                 ErrorKind::Fenced
+            );
+            assert!(
+                !effect.0.load(Ordering::SeqCst),
+                "fenced request entered application SQL"
             );
             f.receipt("new", Some(first.position()), false).await?;
             durable(&db.admin, Some(0), &["old"], &["old"]).await?;

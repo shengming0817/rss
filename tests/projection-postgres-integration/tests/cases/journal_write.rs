@@ -1,4 +1,5 @@
 use super::{barrier, pg, support::*};
+use anyhow::Context as _;
 use rss_projection_postgres::append_in_transaction;
 
 #[tokio::test]
@@ -63,7 +64,8 @@ async fn caller_owns_visibility_order_and_skipped_positions() -> anyhow::Result<
         assert_eq!(
             append_in_transaction(&mut tx, source, "first", b"changed", &c)
                 .await
-                .unwrap_err()
+                .err()
+                .context("changed payload was admitted")?
                 .kind(),
             ErrorKind::Conflict
         );

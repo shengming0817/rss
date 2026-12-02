@@ -1,4 +1,5 @@
 use super::support::*;
+use anyhow::Context as _;
 
 struct RejectAfterWrite;
 impl PgEffect for RejectAfterWrite {
@@ -19,7 +20,11 @@ async fn rejected_write_and_later_delivery_share_one_receipt() -> anyhow::Result
         let c = f.control();
         let first = f.event(0, "one")?;
         let reject = f.worker(RejectAfterWrite).await?;
-        let error = reject.execute(None, &first, &c).await.unwrap_err();
+        let error = reject
+            .execute(None, &first, &c)
+            .await
+            .err()
+            .context("rejected effect was committed")?;
         assert_eq!(error.kind(), ErrorKind::Rejected);
         f.receipt("one", None, false).await?;
         durable(&db.admin, None, &[], &[]).await?;

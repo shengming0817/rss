@@ -5,6 +5,13 @@ use rss_projection_postgres::append_in_transaction;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 
+async fn wal_probe(pool: &PgPool, sql: &'static str) -> anyhow::Result<()> {
+    loop {
+        sqlx::query(sql).execute(pool).await?;
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn waiting(pool: &PgPool, query: &str, user: &str) -> anyhow::Result<i32> {
     tokio::time::timeout(Duration::from_secs(8),async {
         loop {
@@ -16,49 +23,81 @@ async fn waiting(pool: &PgPool, query: &str, user: &str) -> anyhow::Result<i32> 
 }
 #[tokio::test]
 async fn durable_commit_without_ack_resumes_at_the_settled_page() -> anyhow::Result<()> {
-    prove(async |db,f| {
-        let c=f.control();
-        let mut tx=pg::begin(&db.writer, pg::TENANT).await?;
-        for id in ["a","b"] { append_in_transaction(&mut tx,f.scope.source(),id,id.as_bytes(),&c).await?; }
-        tx.commit().await?;
-        let exec=f.worker(Write).await?;
-        let limits=RunLimit::new(PageBudget::new(2,8)?,4)?;
-        let probe_sql="INSERT INTO public.replication_probe VALUES (1)";
-        sqlx::query("CREATE TABLE public.replication_probe(n integer)").execute(&db.admin).await?;
-        sqlx::query("ALTER SYSTEM SET synchronous_standby_names='missing_fixture_standby'").execute(&db.admin).await?;
-        let attempt=async {
-            sqlx::query("SELECT pg_reload_conf()").execute(&db.admin).await?;
-            // A writing probe can race configuration reload; keep it running until PG
-            // actually reports SyncRep, which occurs after the local WAL commit.
-            let probe=async {loop {sqlx::query(probe_sql).execute(&db.admin).await?; tokio::task::yield_now().await;} #[allow(unreachable_code)] anyhow::Ok(())};
-            let exercise=async {
-                waiting(&db.admin,probe_sql,&db.tls.params().username).await?;
-                let interrupt=async {
-                    let pid=waiting(&db.admin,"COMMIT","proof_writer").await?;
-                    let killed:bool=sqlx::query_scalar("SELECT pg_terminate_backend($1,5000)").bind(pid).fetch_one(&db.admin).await?;
-                    ensure!(killed,"commit backend still alive");
-                    anyhow::Ok(())
-                };
-                let (outcome,())=tokio::try_join!(async {anyhow::Ok(run_batched(&f.store,&exec,&c,limits).await)},interrupt)?;
-                anyhow::Ok(outcome)
+    prove(lose_ack).await
+}
+async fn lose_ack(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
+    let c = f.control();
+    let mut tx = pg::begin(&db.writer, pg::TENANT).await?;
+    for id in ["a", "b"] {
+        append_in_transaction(&mut tx, f.scope.source(), id, id.as_bytes(), &c).await?;
+    }
+    tx.commit().await?;
+    let exec = f.worker(Write).await?;
+    let limits = RunLimit::new(PageBudget::new(2, 8)?, 4)?;
+    let probe_sql = "INSERT INTO public.replication_probe VALUES (1)";
+    sqlx::query("CREATE TABLE public.replication_probe(n integer)")
+        .execute(&db.admin)
+        .await?;
+    sqlx::query("ALTER SYSTEM SET synchronous_standby_names='missing_fixture_standby'")
+        .execute(&db.admin)
+        .await?;
+    let attempt = async {
+        sqlx::query("SELECT pg_reload_conf()")
+            .execute(&db.admin)
+            .await?;
+        // A writing probe can race configuration reload; keep it running until PG
+        // actually reports SyncRep, which occurs after the local WAL commit.
+        let probe = wal_probe(&db.admin, probe_sql);
+        let exercise = async {
+            waiting(&db.admin, probe_sql, &db.tls.params().username).await?;
+            let interrupt = async {
+                let pid = waiting(&db.admin, "COMMIT", "proof_writer").await?;
+                let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1,5000)")
+                    .bind(pid)
+                    .fetch_one(&db.admin)
+                    .await?;
+                ensure!(killed, "commit backend still alive");
+                anyhow::Ok(())
             };
-            tokio::select! {r=probe => {r?; anyhow::bail!("WAL probe stopped early")}, r=exercise=>r}
-        }.await;
-        sqlx::query("ALTER SYSTEM RESET synchronous_standby_names").execute(&db.admin).await?;
-        sqlx::query("SELECT pg_reload_conf()").execute(&db.admin).await?;
-        let error=attempt?.into_result().unwrap_err();
-        assert_eq!(error.kind(),ErrorKind::CommitUnknown);
-        assert_eq!(error.diagnostic().map(|d|d.phase()),Some(Phase::Commit));
-        let fresh=PgPoolOptions::new().connect_with((*db.writer.connect_options()).clone()).await?;
-        let reopened=PgStore::new(fresh.clone(),&c).await?;
-        let worker=reopened.projection(reopened.takeover(&f.scope,&DEFINITION,&c).await?,Write)?;
-        for id in ["a","b"] {
-            assert!(matches!(reopened.receipt_status(&ReceiptQuery::new(f.scope.clone(),DEFINITION,id)?,&c).await?,ReceiptStatus::Settled(cp) if cp.position==Some(Position::new(1)?)));
-        }
-        let report=run_batched(&reopened,&worker,&c,limits).await.into_result()?;
-        assert_eq!((report.stop,report.applied,report.position),(Stop::CaughtUp,0,Some(Position::new(1)?)));
-        durable(&db.admin,Some(1),&["a","b"],&["a","b"]).await?;
-        fresh.close().await;
-        Ok(())
-    }).await
+            let (outcome, ()) = tokio::try_join!(
+                async { anyhow::Ok(run_batched(&f.store, &exec, &c, limits).await) },
+                interrupt
+            )?;
+            anyhow::Ok(outcome)
+        };
+        tokio::select! {r=probe => {r?; anyhow::bail!("WAL probe stopped early")}, r=exercise=>r}
+    }
+    .await;
+    sqlx::query("ALTER SYSTEM RESET synchronous_standby_names")
+        .execute(&db.admin)
+        .await?;
+    sqlx::query("SELECT pg_reload_conf()")
+        .execute(&db.admin)
+        .await?;
+    let error = attempt?
+        .into_result()
+        .err()
+        .context("commit unexpectedly acknowledged")?;
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(error.diagnostic().map(|d| d.phase()), Some(Phase::Commit));
+    let fresh = PgPoolOptions::new()
+        .connect_with((*db.writer.connect_options()).clone())
+        .await?;
+    let reopened = PgStore::new(fresh.clone(), &c).await?;
+    let worker = reopened.projection(reopened.takeover(&f.scope, &DEFINITION, &c).await?, Write)?;
+    for id in ["a", "b"] {
+        assert!(
+            matches!(reopened.receipt_status(&ReceiptQuery::new(f.scope.clone(),DEFINITION,id)?,&c).await?,ReceiptStatus::Settled(cp) if cp.position==Some(Position::new(1)?))
+        );
+    }
+    let report = run_batched(&reopened, &worker, &c, limits)
+        .await
+        .into_result()?;
+    assert_eq!(
+        (report.stop, report.applied, report.position),
+        (Stop::CaughtUp, 0, Some(Position::new(1)?))
+    );
+    durable(&db.admin, Some(1), &["a", "b"], &["a", "b"]).await?;
+    fresh.close().await;
+    Ok(())
 }

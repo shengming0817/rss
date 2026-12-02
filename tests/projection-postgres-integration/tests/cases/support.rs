@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 pub const DEFINITION: DefinitionIdentity = DefinitionIdentity::new([7; 32]);
 pub struct Clock(tokio::time::Instant);
 impl Timer for Clock {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "fixture implements the monotonic clock"
+    )]
     fn now(&self) -> Duration {
         self.0.elapsed()
     }
@@ -28,6 +32,7 @@ pub struct Context {
     cancel: CancellationToken,
 }
 impl Context {
+    #[allow(clippy::disallowed_methods, reason = "fixture owns the timer origin")]
     pub fn new() -> Self {
         Self {
             clock: Clock(tokio::time::Instant::now()),
@@ -76,6 +81,9 @@ pub fn scope() -> anyhow::Result<ProjectionScope> {
     )?)
 }
 impl Fixture {
+    pub fn now(&self) -> Duration {
+        self.ctx.clock.now()
+    }
     pub fn control(&self) -> Control<'_, Clock> {
         self.ctx.control()
     }

@@ -46,7 +46,7 @@ async fn sample(
         .await?;
     let total = Arc::new(AtomicU64::default());
     let subscriber = tracing_subscriber::registry().with(Statements(total.clone()));
-    let started = tokio::time::Instant::now();
+    let started = f.now();
     async {
         let mut prior = None;
         if let Some(n) = page {
@@ -69,7 +69,7 @@ async fn sample(
     }
     .with_subscriber(subscriber)
     .await?;
-    let elapsed = started.elapsed();
+    let elapsed = f.now() - started;
     let (transactions, ids): (i64, Vec<String>) = sqlx::query_as(
         "SELECT count(DISTINCT xmin::text),array_agg(id ORDER BY id) FROM public.business_changes",
     )
@@ -145,21 +145,44 @@ pub mod comparison {
     #[tokio::test]
     #[ignore = "explicit revision, workload and PostgreSQL configuration"]
     async fn compare_single_and_batched_settlement() -> anyhow::Result<()> {
-        prove(async |db,f|{
-            let config:serde_json::Value=serde_json::from_str(&std::env::var("CI_MEASUREMENT")?)?;
-            let baseline=config["baseline"].as_str().context("missing comparison SHA")?;
-            ensure!(baseline.len()==40 && baseline.bytes().all(|b|b.is_ascii_hexdigit()),"invalid baseline SHA");
-            let n=config["load"]["events"].as_u64().filter(|n|(2..=512).contains(n)).context("expected 2..512 events")? as usize;
-            let page=config["load"]["page"].as_u64().filter(|p|(2..=n as u64).contains(p)).context("page must fit workload")? as usize;
-            let version:i32=sqlx::query_scalar("SELECT current_setting('server_version_num')::integer").fetch_one(&db.admin).await?;
-            ensure!(config["configuration"]["pg_version_num"]==version && config["configuration"]["pool_connections"]==db.writer.options().get_max_connections(),"measurement does not match PostgreSQL or pool configuration");
-            let rows=events(f,n)?;
-            for (mode,size) in [("single",None),("batch",Some(page))] {
-                let result=sample(db,f,mode,&rows,size).await?;
-                println!("{}",serde_json::json!({"mode":mode,"parameters":config,"completed":n,"transactions":result.transactions,
-                    "management_sql":result.management,"elapsed_us":result.elapsed.as_micros(),"events_per_second":n as f64/result.elapsed.as_secs_f64()}));
-            }
-            Ok(())
-        }).await
+        prove(measure).await
+    }
+    async fn measure(db: &crate::pg::Database, f: &Fixture) -> anyhow::Result<()> {
+        let config: serde_json::Value = serde_json::from_str(&std::env::var("CI_MEASUREMENT")?)?;
+        let baseline = config["baseline"]
+            .as_str()
+            .context("missing comparison SHA")?;
+        ensure!(
+            baseline.len() == 40 && baseline.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid baseline SHA"
+        );
+        let n = config["load"]["events"]
+            .as_u64()
+            .filter(|n| (2..=512).contains(n))
+            .context("expected 2..512 events")? as usize;
+        let page = config["load"]["page"]
+            .as_u64()
+            .filter(|p| (2..=n as u64).contains(p))
+            .context("page must fit workload")? as usize;
+        let version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+                .fetch_one(&db.admin)
+                .await?;
+        ensure!(
+            config["configuration"]["pg_version_num"] == version
+                && config["configuration"]["pool_connections"]
+                    == db.writer.options().get_max_connections(),
+            "measurement does not match PostgreSQL or pool configuration"
+        );
+        let rows = events(f, n)?;
+        for (mode, size) in [("single", None), ("batch", Some(page))] {
+            let result = sample(db, f, mode, &rows, size).await?;
+            println!(
+                "{}",
+                serde_json::json!({"mode":mode,"parameters":config,"completed":n,"transactions":result.transactions,
+                    "management_sql":result.management,"elapsed_us":result.elapsed.as_micros(),"events_per_second":n as f64/result.elapsed.as_secs_f64()})
+            );
+        }
+        Ok(())
     }
 }
