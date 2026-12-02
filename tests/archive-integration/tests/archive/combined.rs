@@ -65,6 +65,36 @@ impl Archive {
             cold: ArchiveKey(EphemeralKey::from_bytes(&i.cold_key, "example-cold")?),
         })
     }
+    pub async fn admin_tx(
+        &self,
+        f: &Fixture,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = f.admin.begin().await?;
+        sqlx::query(
+        "SELECT set_config('rss.tenant_id',$1,true), set_config('rss.execution_epoch','1',true),
+                 set_config('rss.storage_target',repeat('01',16),true),
+                 set_config('rss.storage_lineage',repeat('02',16),true)",
+    )
+    .bind(self.bound.tenant().to_string())
+    .execute(&mut *tx)
+    .await?;
+        Ok(tx)
+    }
+    pub async fn expire_lease(&self, f: &Fixture) -> Result<()> {
+        // Simulate the next eligible scheduler tick using only the test database clock state.
+        let mut tx = self.admin_tx(f).await?;
+        sqlx::query(
+        "UPDATE rss_transactional_messaging.archive_jobs SET lease_until=clock_timestamp()-interval
+                 '1 second' WHERE tenant_id=$1::uuid AND operation_id=$2::uuid",
+    )
+    .bind(self.bound.tenant().to_string())
+    .bind(self.request.request().operation().to_string())
+    .execute(&mut *tx)
+    .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub fn binding(&self, epoch: i64) -> Result<ExecutionBinding> {
         Ok(ExecutionBinding::new(
             self.bound.storage(),

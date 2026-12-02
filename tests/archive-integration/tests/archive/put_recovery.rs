@@ -46,7 +46,7 @@ async fn scenario(f: &fixture::Fixture, store: &S3ArchiveStore) -> Result<()> {
     let written = lost.written.get().context("real PUT must have succeeded")?;
     verify_staged(f, &a, store, written).await?;
     assert_eq!(a.capsule(f).await?, Some(hot));
-    expire_lease(f, &a).await?;
+    a.expire_lease(f).await?;
     resume(f, &a, store, written).await
 }
 
@@ -65,29 +65,6 @@ async fn resume(
     );
     assert_eq!(reopened.verified(f, 1).await?, *written);
     reopened.pg.close().await;
-    Ok(())
-}
-
-async fn expire_lease(f: &fixture::Fixture, a: &Archive) -> Result<()> {
-    // Simulate the next eligible scheduler tick using only the test database clock state.
-    let mut tx = f.admin.begin().await?;
-    sqlx::query(
-        "SELECT set_config('rss.tenant_id',$1,true), set_config('rss.execution_epoch','1',true),
-                 set_config('rss.storage_target',repeat('01',16),true),
-                 set_config('rss.storage_lineage',repeat('02',16),true)",
-    )
-    .bind(a.bound.tenant().to_string())
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE rss_transactional_messaging.archive_jobs SET lease_until=clock_timestamp()-interval
-                 '1 second' WHERE tenant_id=$1::uuid AND operation_id=$2::uuid",
-    )
-    .bind(a.bound.tenant().to_string())
-    .bind(a.request.request().operation().to_string())
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
     Ok(())
 }
 

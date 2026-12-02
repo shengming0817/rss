@@ -18,6 +18,12 @@ owns_containers = true
 namespace = "put_recovery"
 test_inputs = ["tests/archive/put_recovery.rs"]
 [[risk_group]]
+id = "archive.expiry"
+owner_package = "rss-transactional-messaging-recovery"
+owns_containers = true
+namespace = "expiry"
+test_inputs = ["tests/archive/expiry.rs"]
+[[risk_group]]
 id = "pg.archive.cutover"
 owner_package = "rss-transactional-messaging-postgres"
 owns_containers = true
@@ -32,6 +38,8 @@ mod cutover;
 #[path = "../../fixtures/recovery_dr.rs"]
 mod dr_fixture;
 mod examples;
+#[path = "archive/expiry.rs"]
+mod expiry;
 #[path = "../../fixtures/message_fence.rs"]
 pub mod fence_fixture;
 #[path = "../../fixtures/recovery_example.rs"]

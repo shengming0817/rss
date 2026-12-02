@@ -4660,6 +4660,7 @@ name = "rss-transactional-messaging-recovery-s3"
 version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
+ "aws-smithy-runtime-api",
  "base64 0.22.1",
  "rss-transactional-messaging",
  "rss-transactional-messaging-recovery",

@@ -15,7 +15,7 @@ use testcontainers::core::IntoContainerPort as _;
 use testcontainers::{ContainerAsync, CopyTargetOptions, GenericImage, ImageExt as _};
 
 use super::runtime::run_container_command_output;
-use super::{NetworkAttachment, Result, start_on_network, tls_material};
+use super::{NetworkAttachment, Result, tls_material};
 const ARCHIVE_BUCKET: &str = "archive";
 const POSTURE_BUCKET: &str = "archive-posture";
 const POLICY_NAME: &str = "archive-workload";
@@ -63,7 +63,6 @@ impl std::fmt::Debug for S3Credentials {
 
 /// Hermetic RustFS TLS guard with a locked bucket and one scoped workload identity.
 pub struct S3ArchiveFixture {
-    _container: Box<ContainerAsync<GenericImage>>,
     admin: Client,
     workload: S3Credentials,
     ca_pem: String,
@@ -113,9 +112,28 @@ impl S3ArchiveFixture {
             .map_err(|e| sdk_failure("enable posture versioning", e))?;
         Ok(())
     }
-    /// Explicit teardown before releasing the fixture bridge.
-    pub async fn remove(self) -> Result<()> {
-        self._container.rm().await?;
+    /// Delete an expired exact version using fixture administration, never the archive port.
+    pub async fn delete_expired_version(&self, key: &str, version: &str) -> Result<()> {
+        self.admin
+            .delete_object()
+            .bucket(ARCHIVE_BUCKET)
+            .key(key)
+            .version_id(version)
+            .send()
+            .await
+            .map_err(|e| sdk_failure("delete expired fixture version failed", e))?;
+        let result = self
+            .admin
+            .head_object()
+            .bucket(ARCHIVE_BUCKET)
+            .key(key)
+            .version_id(version)
+            .send()
+            .await;
+        anyhow::ensure!(
+            matches!(result, Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404)),
+            "deleted exact fixture version must be absent"
+        );
         Ok(())
     }
     /// Even the fixture root identity must be unable to delete a retained exact version.
@@ -333,14 +351,25 @@ async fn workload_identity(container: &ContainerAsync<GenericImage>) -> Result<(
     Ok(())
 }
 
-/// Starts one pinned RustFS server and provisions the archive-only test posture.
-pub async fn s3_tls_archive(attachment: NetworkAttachment<'_>) -> Result<S3ArchiveFixture> {
-    let material = tls_material(attachment.dns_name)?;
-    let user = serde_json::to_vec(&serde_json::json!({
-        "secretKey": WORKLOAD_PASSWORD, "status": "enabled",
-    }))?;
-    let container = start_on_network(
-        GenericImage::new("rustfs/rustfs", IMAGE)
+/// Explicit owner of the server from Docker startup through partial or complete preparation.
+#[derive(Default)]
+pub struct S3ArchiveServer(Option<Box<ContainerAsync<GenericImage>>>);
+impl S3ArchiveServer {
+    /// Remove the server even if attachment, TLS, or provisioning failed.
+    pub async fn remove(self) -> Result<()> {
+        if let Some(container) = self.0 {
+            container.rm().await?;
+        }
+        Ok(())
+    }
+    /// Provision a fresh TLS server and return the fixture's client coordinates.
+    pub async fn prepare(&mut self, attachment: NetworkAttachment<'_>) -> Result<S3ArchiveFixture> {
+        super::validate_network_attachment(attachment)?;
+        let material = tls_material(attachment.dns_name)?;
+        let user = serde_json::to_vec(&serde_json::json!({
+            "secretKey": WORKLOAD_PASSWORD, "status": "enabled",
+        }))?;
+        let request = GenericImage::new("rustfs/rustfs", IMAGE)
             .with_exposed_port(PORT.tcp())
             .with_env_var("RUSTFS_ACCESS_KEY", ROOT_USER)
             .with_env_var("RUSTFS_SECRET_KEY", ROOT_PASSWORD)
@@ -357,50 +386,51 @@ pub async fn s3_tls_archive(attachment: NetworkAttachment<'_>) -> Result<S3Archi
                 material.server_key_pem.as_bytes().to_vec(),
             )
             .with_copy_to("/rss-s3/policy.json", archive_policy().into_bytes())
-            .with_copy_to("/rss-s3/user.json", user),
-        attachment,
-    )
-    .await?;
-    let host = container.get_host().await?.to_string();
-    let port = container.get_host_port_ipv4(PORT).await?;
-    let endpoint_url = format!("https://{host}:{port}");
-    let admin = client(&endpoint_url, &material.ca_pem, ROOT_USER, ROOT_PASSWORD)?;
-    let mut last_failure = None;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match admin.list_buckets().send().await {
-                Ok(_) => return Ok::<(), anyhow::Error>(()),
-                Err(error) => {
-                    let rejected = error
-                        .raw_response()
-                        .is_some_and(|r| (400..500).contains(&r.status().as_u16()));
-                    let failure = sdk_failure("TLS readiness", error);
-                    if rejected {
-                        return Err(failure);
+            .with_copy_to("/rss-s3/user.json", user);
+        let container = self
+            .0
+            .insert(Box::new(super::runtime::start(request).await?));
+        super::attach(container, attachment, "rustfs").await?;
+        let host = container.get_host().await?.to_string();
+        let port = container.get_host_port_ipv4(PORT).await?;
+        let endpoint_url = format!("https://{host}:{port}");
+        let admin = client(&endpoint_url, &material.ca_pem, ROOT_USER, ROOT_PASSWORD)?;
+        let mut last_failure = None;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match admin.list_buckets().send().await {
+                    Ok(_) => return Ok::<(), anyhow::Error>(()),
+                    Err(error) => {
+                        let rejected = error
+                            .raw_response()
+                            .is_some_and(|r| (400..500).contains(&r.status().as_u16()));
+                        let failure = sdk_failure("TLS readiness", error);
+                        if rejected {
+                            return Err(failure);
+                        }
+                        last_failure = Some(failure);
                     }
-                    last_failure = Some(failure);
                 }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "RustFS TLS readiness deadline elapsed; last_failure={}",
-            last_failure.map_or_else(|| "operation pending".into(), |e| e.to_string())
-        )
-    })??;
-    buckets(&admin).await?;
-    workload_identity(&container).await?;
-    Ok(S3ArchiveFixture {
-        _container: Box::new(container),
-        admin,
-        workload: S3Credentials {
-            endpoint_url,
-            access_key_id: WORKLOAD_USER.into(),
-            secret_access_key: WORKLOAD_PASSWORD.into(),
-        },
-        ca_pem: material.ca_pem,
-    })
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "RustFS TLS readiness deadline elapsed; last_failure={}",
+                last_failure.map_or_else(|| "operation pending".into(), |e| e.to_string())
+            )
+        })??;
+        buckets(&admin).await?;
+        workload_identity(container).await?;
+        Ok(S3ArchiveFixture {
+            admin,
+            workload: S3Credentials {
+                endpoint_url,
+                access_key_id: WORKLOAD_USER.into(),
+                secret_access_key: WORKLOAD_PASSWORD.into(),
+            },
+            ca_pem: material.ca_pem,
+        })
+    }
 }

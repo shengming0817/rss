@@ -39,10 +39,28 @@ async fn concurrent_replay_has_one_exact_durable_receipt() -> Result<()> {
         let r = replay(f, op, "new-id").await?;
         let store = operator(f).await?;
         let bound = binding(1)?;
-        let (a, b) = tokio::join!(
+        let mut gate = f.admin.begin().await?;
+        sqlx::query(
+            "SELECT id FROM rss_transactional_messaging.consumer_dead_letter
+                     WHERE tenant_id=$1::uuid AND id=$2::uuid FOR UPDATE",
+        )
+        .bind(bound.tenant().to_string())
+        .bind(r.request().target().key())
+        .fetch_one(&mut *gate)
+        .await?;
+        let holder = crate::barrier::pid(&mut gate).await?;
+        let release = async {
+            let first = crate::barrier::waiting(&f.admin, holder, None).await?;
+            crate::barrier::waiting(&f.admin, first, None).await?;
+            gate.rollback().await?;
+            anyhow::Ok(())
+        };
+        let (a, b, both_waiting) = tokio::join!(
             store.mutate(bound, &r, deadline()?),
-            store.mutate(bound, &r, deadline()?)
+            store.mutate(bound, &r, deadline()?),
+            release
         );
+        both_waiting?;
         store.close().await;
         let reopened = operator(f).await?;
         let durable = reopened

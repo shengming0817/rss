@@ -1,41 +1,8 @@
-use crate::s3::{self, Wall};
+use crate::s3::{self, Wall, prepared, write_version};
 use anyhow::{Context, Result};
-use aws_sdk_s3::{
-    primitives::{ByteStream, DateTime},
-    types::ObjectLockMode,
-};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rss_examples::recovery::deadline;
 use rss_transactional_messaging_recovery::archive::*;
 use rss_transactional_messaging_recovery_s3::Clock;
-fn prepared(key: &str, bytes: &[u8], until: i64) -> Result<Prepared> {
-    Ok(Prepared {
-        bytes: bytes.to_vec(),
-        object: Object {
-            key: key.into(),
-            length: bytes.len() as u64,
-            version: None,
-            checksum: ring::digest::digest(&ring::digest::SHA256, bytes)
-                .as_ref()
-                .try_into()?,
-            retain_until: until,
-        },
-    })
-}
-async fn write_version(s: &testkit::S3ArchiveFixture, p: &Prepared) -> Result<String> {
-    let out = s
-        .workload_client()?
-        .put_object()
-        .bucket(s.archive_bucket())
-        .key(&p.object.key)
-        .body(ByteStream::from(p.bytes.clone()))
-        .checksum_sha256(STANDARD.encode(p.object.checksum))
-        .object_lock_mode(ObjectLockMode::Compliance)
-        .object_lock_retain_until_date(DateTime::from_secs(p.object.retain_until))
-        .send()
-        .await?;
-    Ok(out.version_id().context("versioned PUT")?.into())
-}
 #[tokio::test]
 async fn head_and_body_use_the_recorded_version_after_key_replacement() -> Result<()> {
     s3::run(90, async |s| {
@@ -127,6 +94,21 @@ async fn admission_requires_readable_versioning_and_object_lock() -> Result<()> 
                 posture.status() == Some(&aws_sdk_s3::types::BucketVersioningStatus::Enabled),
                 versioned
             );
+            if versioned {
+                use aws_sdk_s3::error::ProvideErrorMetadata;
+                let failure = s
+                    .workload_client()?
+                    .get_object_lock_configuration()
+                    .bucket(bucket)
+                    .send()
+                    .await
+                    .err()
+                    .context("unexpected Object Lock configuration")?;
+                assert_eq!(
+                    failure.as_service_error().and_then(|error| error.code()),
+                    Some("ObjectLockConfigurationNotFoundError")
+                );
+            }
             let rejected = rss_transactional_messaging_recovery_s3::Unverified::new(
                 s.workload_client()?,
                 bucket.into(),
