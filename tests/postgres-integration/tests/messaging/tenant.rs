@@ -5,14 +5,10 @@ use rss_transactional_messaging::fence::ExecutionBinding;
 
 #[tokio::test]
 async fn same_id_is_independent_under_restricted_logins() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        same_id_is_independent_under_restricted_logins_on,
-    )
-    .await
+    run(Encoding::Utf8, scenario).await
 }
 
-async fn same_id_is_independent_under_restricted_logins_on(db: &Db) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     let first = binding(1)?;
     let second = ExecutionBinding::new(first.storage(), TenantId::parse(OTHER)?, first.epoch());
     for bound in [first, second] {

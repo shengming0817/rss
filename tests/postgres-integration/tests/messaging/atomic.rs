@@ -67,16 +67,10 @@ async fn state(db: &Db, id: &str) -> Result<(i64, Option<String>, String)> {
 
 #[tokio::test]
 async fn staged_terminal_writes_rollback_together_and_rejection_uses_savepoint() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        staged_terminal_writes_rollback_together_and_rejection_uses_savepoint_on,
-    )
-    .await
+    run(Encoding::Utf8, rollback_and_reject).await
 }
 
-async fn staged_terminal_writes_rollback_together_and_rejection_uses_savepoint_on(
-    db: &Db,
-) -> Result<()> {
+async fn rollback_and_reject(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     effect::table(db).await?;
     seed(db, "callback", None, bound).await?;
@@ -127,14 +121,10 @@ async fn leases(db: &Db, id: &str) -> Result<(i64, i64)> {
 }
 #[tokio::test]
 async fn in_flight_effect_requires_both_live_leases() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        in_flight_effect_requires_both_live_leases_on,
-    )
-    .await
+    run(Encoding::Utf8, renew_and_lose).await
 }
 
-async fn in_flight_effect_requires_both_live_leases_on(db: &Db) -> Result<()> {
+async fn renew_and_lose(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     effect::table(db).await?;
     for (id, expire) in [("renew", false), ("lost", true)] {

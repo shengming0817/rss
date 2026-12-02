@@ -4,14 +4,10 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn partition_allocator_hands_off_after_original_transaction() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        partition_allocator_hands_off_after_original_transaction_on,
-    )
-    .await
+    run(Encoding::Utf8, scenario).await
 }
 
-async fn partition_allocator_hands_off_after_original_transaction_on(db: &Db) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     for commit in [false, true] {
         let key = if commit { "commit" } else { "rollback" };
         let first_id = format!("first-{key}");

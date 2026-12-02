@@ -41,14 +41,10 @@ async fn append_hot(db: &Db, start: usize, end: usize) -> Result<()> {
 
 #[tokio::test]
 async fn physical_work_tracks_eligible_heads_as_hot_successors_grow() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        physical_work_tracks_eligible_heads_as_hot_successors_grow_on,
-    )
-    .await
+    run(Encoding::Utf8, scenario).await
 }
 
-async fn physical_work_tracks_eligible_heads_as_hot_successors_grow_on(db: &Db) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     for n in 0..12 {
         let id = format!("cold-{n}");
         seed(db, &id, Some(&id), binding(1)?).await?;

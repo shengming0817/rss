@@ -80,16 +80,10 @@ async fn boundary(
 
 #[tokio::test]
 async fn original_claim_wakeup_and_dead_letters_follow_each_append_coordinate() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        original_claim_wakeup_and_dead_letters_follow_each_append_coordinate_on,
-    )
-    .await
+    run(Encoding::Utf8, scenario).await
 }
 
-async fn original_claim_wakeup_and_dead_letters_follow_each_append_coordinate_on(
-    db: &Db,
-) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     effect::table(db).await?;
     let old = binding(1)?;
     let epoch = binding(2)?;

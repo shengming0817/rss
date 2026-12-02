@@ -8,14 +8,10 @@ fn sqlstate(error: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
 
 #[tokio::test]
 async fn installation_preserves_utf8_identity_limits_on_latin1() -> Result<()> {
-    run(
-        Encoding::Latin1,
-        installation_preserves_utf8_identity_limits_on_latin1_on,
-    )
-    .await
+    run(Encoding::Latin1, scenario).await
 }
 
-async fn installation_preserves_utf8_identity_limits_on_latin1_on(db: &Db) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     let settings: (String, String) = sqlx::query_as(
         "SELECT current_setting('server_encoding'),current_setting('standard_conforming_strings')",
     )

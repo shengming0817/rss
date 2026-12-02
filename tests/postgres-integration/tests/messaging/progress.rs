@@ -10,14 +10,10 @@ use std::num::NonZeroUsize;
 
 #[tokio::test]
 async fn cold_key_progresses_across_locked_window_then_hot_head_resumes() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        cold_key_progresses_across_locked_window_then_hot_head_resumes_on,
-    )
-    .await
+    run(Encoding::Utf8, scenario).await
 }
 
-async fn cold_key_progresses_across_locked_window_then_hot_head_resumes_on(db: &Db) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     for (id, key) in [("hot-head", "hot"), ("hot-tail", "hot"), ("cold", "cold")] {
         seed(db, id, Some(key), bound).await?;

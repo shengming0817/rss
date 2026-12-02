@@ -14,16 +14,10 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated_on,
-    )
-    .await
+    run(Encoding::Utf8, scenario).await
 }
 
-async fn stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated_on(
-    db: &Db,
-) -> Result<()> {
+async fn scenario(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     let runtime = db.runtime(bound).await?;
     effect::table(db).await?;

@@ -19,14 +19,10 @@ async fn claim(store: &PgOutboxStore<()>, bound: ExecutionBinding) -> Result<PgO
 
 #[tokio::test]
 async fn only_original_durable_attempt_confirms_unknown_settlement() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        only_original_durable_attempt_confirms_unknown_settlement_on,
-    )
-    .await
+    run(Encoding::Utf8, uncertain_settlement).await
 }
 
-async fn only_original_durable_attempt_confirms_unknown_settlement_on(db: &Db) -> Result<()> {
+async fn uncertain_settlement(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     let runtime = db.runtime(bound).await?;
     let store = PgOutboxStore::<()>::new(
@@ -93,14 +89,10 @@ async fn only_original_durable_attempt_confirms_unknown_settlement_on(db: &Db) -
 
 #[tokio::test]
 async fn replaced_claim_cannot_renew_or_settle_and_deadline_stays_frozen() -> Result<()> {
-    run(
-        Encoding::Utf8,
-        replaced_claim_cannot_renew_or_settle_and_deadline_stays_frozen_on,
-    )
-    .await
+    run(Encoding::Utf8, replace_claim).await
 }
 
-async fn replaced_claim_cannot_renew_or_settle_and_deadline_stays_frozen_on(db: &Db) -> Result<()> {
+async fn replace_claim(db: &Db) -> Result<()> {
     let first = binding(1)?;
     seed(db, "takeover", None, first).await?;
     let runtime = db.runtime(first).await?;
