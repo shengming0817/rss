@@ -1,12 +1,12 @@
 use super::*;
 use anyhow::Context;
 
-async fn verify(
-    f: &Fixture<'_>,
-    d: &Definition,
-    label: &str,
-    revision: u32,
-) -> anyhow::Result<(u64, u64)> {
+async fn verify(f: &Fixture<'_>, d: &Definition, label: &str) -> anyhow::Result<(u64, u64)> {
+    let start: i64 =
+        f.ch.sql("SELECT toUnixTimestamp64Micro(now64(6))")
+            .await?
+            .trim()
+            .parse()?;
     let b = stream_batch(d, "source", label, 5)?;
     let Outcome::Accepted(receipt) = f.write(&b).await? else {
         anyhow::bail!("unconfirmed target revision")
@@ -15,19 +15,22 @@ async fn verify(
     f.ch.sql("SYSTEM FLUSH LOGS query_log")
         .await
         .context("flush verification query log")?;
+    // A dedicated database and tenant reader isolate this one write. Identify
+    // its verification read by the server's structured log, independent of SQL formatting.
     let sql=format!("SELECT read_rows,ProfileEvents['SelectedMarks'] FROM system.query_log
-        WHERE type='QueryFinish' AND user='ch_reader'
-        AND startsWith(query,'SELECT DISTINCT series,source,generation,observed_at,sequence,sample_id,digest,received_at,')
-        AND position(query,'AND revision={revision} LIMIT')>0
-        ORDER BY event_time_microseconds DESC LIMIT 1 FORMAT TabSeparated");
+        WHERE is_initial_query AND type='QueryFinish' AND initial_user='ch_reader' AND query_kind='Select'
+        AND has(tables,'rss_ts_ch.raw') AND query_start_time_microseconds>=fromUnixTimestamp64Micro({start})
+        FORMAT TabSeparated");
     let row =
         f.ch.sql(&sql)
             .await
             .context("read actual verification counters")?;
-    let (reads, marks) = row
-        .trim()
-        .split_once('\t')
-        .context("no verification query for the target revision")?;
+    let mut matches = row.lines();
+    let (reads, marks) = matches
+        .next()
+        .and_then(|r| r.split_once('\t'))
+        .context("missing actual verification read")?;
+    anyhow::ensure!(matches.next().is_none(), "ambiguous verification reads");
     Ok((reads.parse()?, marks.parse()?))
 }
 
@@ -37,7 +40,7 @@ async fn verification_skips_unrelated_physical_history() -> anyhow::Result<()> {
     prove("ch-revision-scale", async |f| {
         let d = definition(TENANT)?;
         f.register(&d).await?;
-        let small = verify(&f, &d, "cold", 1).await?;
+        let small = verify(&f, &d, "cold").await?;
         // Populate the same tenant/namespace in bounded blocks under the 1 GiB fixture limit.
         // The new batch's production verification SELECT must skip these unrelated revisions.
         // Use a snapshot of the one valid row, separate time partitions and a single
@@ -62,7 +65,7 @@ async fn verification_skips_unrelated_physical_history() -> anyhow::Result<()> {
             "262144"
         );
         f.ch.sql("SYSTEM JEMALLOC PURGE").await?;
-        let grown = verify(&f, &d, "with-history", 2).await?;
+        let grown = verify(&f, &d, "with-history").await?;
         assert!(
             small.0 > 0 && grown.0 > 0 && grown.0 <= small.0 + 16384,
             "verification read_rows: {small:?} -> {grown:?}"

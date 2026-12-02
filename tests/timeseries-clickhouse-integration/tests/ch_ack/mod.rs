@@ -11,7 +11,7 @@ async fn lost_successful_insert_ack_recovers_the_original_identity() -> anyhow::
         let writing = write(&store, b.clone());
         tokio::pin!(writing);
         tokio::select! {r=&mut writing=>anyhow::bail!("INSERT missed gate: {r:?}"),r=gate.wait()=>r?}
-        drop(gate.release());
+        gate.release();
         assert!(matches!(writing.await?, Outcome::Unknown));
         assert_eq!(
             f.ch.sql("SELECT count() FROM rss_ts_ch.raw").await?.trim(),

@@ -20,7 +20,7 @@ async fn slow_raw_page_releases_its_only_pg_connection_and_keeps_its_ceiling() -
         tokio::pin!(reading);
         tokio::select! {r=&mut reading=>anyhow::bail!("page missed barrier: {r:?}"),r=gate.wait()=>r?}
         confirmed(write(&store, stream_batch(&d, "other", "between", 20)?).await?)?;
-        drop(gate.release());
+        gate.release();
         let first = reading.await?;
         assert_eq!(first.rows[0].sample.input().id, id("a")?);
         let cursor = first.next.ok_or(Error::Invariant)?;
@@ -54,7 +54,7 @@ async fn two_reference_replacements_exhaust_the_bounded_retry_without_moving_the
         tokio::select!{r=&mut first=>anyhow::bail!("unobserved first-page read: {r:?}"),r=gate.wait()=>r?}
         confirmed(f.write(&batch("late",vec![sample(&d,"late-a",20,3)?,sample(&d,"late-b",120,4)?])?).await?)?;
         recompute(&f,"future",&all).await?;
-        drop(gate.release());
+        gate.release();
         let first=first.await?;
         assert!(matches!(first.buckets[0].value,AggregateValue::Count(1)));
         let next=store.aggregate(&q,Some(&first.next.ok_or(Error::Invariant)?),deadline()?).await?;
@@ -75,7 +75,7 @@ async fn two_reference_replacements_exhaust_the_bounded_retry_without_moving_the
                 if turn == 0 {
                     gate = Some(proxy.gate(Point::Page, Stage::After).await);
                 }
-                drop(held.release());
+                held.release();
             }
             assert!(matches!(reading.await,Err(e) if e==expected));
         }

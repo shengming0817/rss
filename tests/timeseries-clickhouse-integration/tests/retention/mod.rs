@@ -6,6 +6,22 @@ async fn restore_window_and_retained_summary_bound_physical_removal() -> anyhow:
         f.register(&d).await?;
         let b = batch("seed", vec![sample(&d, "a", 10, 3)?])?;
         confirmed(f.write(&b).await?)?;
+        let receipt = authorized_receipt(&b)?;
+        let before = Timestamp::new(i64::MAX)?;
+        let expire = || MaintenanceAction::ExpireReceipts {
+            stream: b.stream().clone(),
+            before,
+        };
+        assert!(matches!(
+            f.maintain("early", expire()).await?,
+            MaintenanceProgress::Blocked {
+                reason: MaintenanceBlock::ReplayGuarantee
+            }
+        ));
+        let Outcome::Replay(replay) = f.write(&b).await? else {
+            anyhow::bail!("live receipt lost")
+        };
+        assert_eq!(replay.identity().digest, b.digest()?);
         let q = count_query(&b, 100, 1)?;
         let selection = q.request().spec().selection();
         let w = window(0, 100)?;
@@ -75,6 +91,45 @@ async fn restore_window_and_retained_summary_bound_physical_removal() -> anyhow:
             f.store.aggregate(&q, None, deadline()?).await,
             Err(Error::HistoryExpired)
         ));
+        sqlx::query("UPDATE rss_ts_ch.batches SET received_at=1,replay_until=2 WHERE batch_id=$1")
+            .bind(b.id().as_str())
+            .execute(&f.admin)
+            .await?;
+        assert!(matches!(
+            f.maintain("expire", expire()).await?,
+            MaintenanceProgress::Complete { .. }
+        ));
+        assert!(matches!(
+            f.store.receipt(&receipt, deadline()?).await?,
+            Lookup::Expired
+        ));
+        f.maintain(
+            "close",
+            MaintenanceAction::CloseStream {
+                stream: b.stream().clone(),
+            },
+        )
+        .await?;
+        assert!(matches!(
+            f.maintain(
+                "reclaim",
+                MaintenanceAction::Reclaim {
+                    stream: b.stream().clone()
+                }
+            )
+            .await?,
+            MaintenanceProgress::Complete { .. }
+        ));
+        let reopened = f.reopen().await?;
+        assert!(matches!(
+            reopened.receipt(&receipt, deadline()?).await?,
+            Lookup::Expired
+        ));
+        assert!(
+            write(&reopened, b)
+                .await
+                .is_err_and(|e| e.downcast_ref::<Error>() == Some(&Error::HistoryExpired))
+        );
         Ok(())
     })
     .await

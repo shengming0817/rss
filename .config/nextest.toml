@@ -38,8 +38,8 @@ success-output = "final"
 
 [[profile.default.overrides]]
 filter = 'package(=timeseries-clickhouse-integration)'
-# Sequential cold PG/CH preparation (540s), behavior (150s), then teardown (35s).
-slow-timeout = { period = "60s", terminate-after = 13 }
+# Cold PG/CH install (540s), runtime binding (30s), behavior (150s), pool/physical teardown (15s + 35s).
+slow-timeout = { period = "60s", terminate-after = 14 }
 
 [[profile.default.overrides]]
 filter = 'package(/-integration$/)'

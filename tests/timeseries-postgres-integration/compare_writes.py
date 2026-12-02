@@ -13,8 +13,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "tests/timeseries-postgres-integration"
-HARNESS = [PACKAGE, *("tests/fixtures/" + f for f in (
-    "pg_clock.rs", "timeseries_store.rs", "timeseries_inputs.rs", "timeseries_roles.rs", "timeseries_grants.sql"))]
+# The archived harness includes the fixture sources from that same Git tree.
+HARNESS = [PACKAGE, "tests/fixtures"]
+
 
 
 def revision(ref):
@@ -40,7 +41,8 @@ def registry_versions(workspace):
 
 def measure(workspace, sha, harness, config, log):
     extract(sha, workspace)
-    shutil.rmtree(workspace / PACKAGE)
+    for test_sources in HARNESS:
+        shutil.rmtree(workspace / test_sources)
     extract(harness, workspace, HARNESS)
     pinned = registry_versions(workspace)
     env = os.environ | {"CI_MEASUREMENT": json.dumps(config), "RSS_TEST_RUN_ID": "ts-compare-" + uuid.uuid4().hex}

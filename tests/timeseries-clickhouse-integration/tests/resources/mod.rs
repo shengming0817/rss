@@ -26,12 +26,12 @@ async fn one_small_write_passes_a_blocked_full_width_read() -> anyhow::Result<()
                 .await
                 .is_err()
         );
-        drop(held_gate.release());
+        held_gate.release();
         confirmed(held.await?)?;
         let mut read_gate = proxy.gate(Point::Page, Stage::After).await;
         tokio::select! { result=&mut late=>anyhow::bail!("second bypass: {result:?}"), _=&mut wide=>anyhow::bail!("read missed gate"),ready=read_gate.wait()=>ready?, }
 
-        drop(read_gate.release());
+        read_gate.release();
         assert_eq!(wide.await?.rows.len(), 1);
         confirmed(late.await?)?;
         let mut last_gate=proxy.gate(Point::RawInsert,Stage::After).await;
@@ -43,7 +43,7 @@ async fn one_small_write_passes_a_blocked_full_width_read() -> anyhow::Result<()
             tokio::select!{biased; r=&mut retiring=>anyhow::bail!("retire did not drain: {r:?}"),()=std::future::ready(())=>{}}
         }
         assert!(matches!(other.query(&q,None,deadline()?).await,Err(Error::Unavailable)));
-        drop(last_gate.release());
+        last_gate.release();
         confirmed(admitted.await?)?;
         other.retire(deadline()?).await?;
         assert_eq!(
@@ -78,15 +78,42 @@ async fn public_read_keeps_one_deadline_across_owner_queue_and_network() -> anyh
         tokio::select! { biased; _=&mut reading=>anyhow::bail!("read skipped owner queue"), ()=std::future::ready(())=>{} }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut read_gate = proxy.gate(Point::Page, Stage::After).await;
-        drop(held_gate.release());
+        held_gate.release();
         confirmed(writing.await?)?;
         tokio::select! { _=&mut reading=>anyhow::bail!("read missed network gate"), r=read_gate.wait()=>r?, }
         // A restarted three-second budget would exceed this two-second guard.
         let result = tokio::time::timeout(Duration::from_secs(2), &mut reading).await?;
         assert!(matches!(result, Err(Error::Deadline)));
-        drop(read_gate.release());
+        read_gate.release();
         assert_eq!(store.query(&q, None, deadline()?).await?.rows.len(), 1);
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn cancelled_owner_close_rejects_new_work_and_finishes_draining() -> anyhow::Result<()> {
+    prove("ch-close",async |f|{
+        let d=definition(TENANT)?;f.register(&d).await?;
+        let relay=Relay::new(f.ch).await?;
+        let pool=f.pool(2).await?;
+        let store=relay.store(pool.clone(),limits()?).await?;
+        let mut gate=relay.gate(Point::RawInsert,Stage::After).await;
+        let b=stream_batch(&d,"source","closing",1)?;
+        let mut writing=Box::pin(write(&store,b.clone()));
+        tokio::select!{r=&mut writing=>anyhow::bail!("write escaped response gate: {r:?}"),r=gate.wait()=>r?}
+        {
+            let mut close=Box::pin(store.owner.close(deadline()?));
+            tokio::select!{biased; r=&mut close=>anyhow::bail!("owner closed with active write: {r:?}"),()=std::future::ready(())=>{}}
+        }
+        assert!(!pool.is_closed());
+        assert!(matches!(store.query(&read_request(&d,1)?,None,deadline()?).await,Err(Error::Unavailable)));
+        gate.release();
+        confirmed(writing.await?)?;
+        store.owner.close(deadline()?).await?;
+        assert!(pool.is_closed());
+        assert!(matches!(pool.acquire().await,Err(sqlx::Error::PoolClosed)));
+        assert!(matches!(f.store.receipt(&authorized_receipt(&b)?,deadline()?).await?,Lookup::Found(_)));
+        Ok(())
+    }).await
 }

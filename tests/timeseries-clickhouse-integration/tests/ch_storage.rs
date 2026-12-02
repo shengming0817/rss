@@ -4,7 +4,7 @@ id = "ch.publication"
 owner_package = "rss-timeseries-clickhouse"
 namespace = "publication"
 owns_containers = true
-inputs = ["src/page.rs", "src/write.rs", "src/write/admission.rs", "src/write/blocked_sample.sql", "src/write/publication.rs", "src/write/reserve_summaries.sql", "src/projection.rs"]
+inputs = ["src/read.rs", "src/page.rs", "src/write.rs", "src/write/admission.rs", "src/write/blocked_sample.sql", "src/write/publication.rs", "src/write/reserve_summaries.sql", "src/projection.rs"]
 test_inputs = ["tests/publication/", "tests/support/relay.rs"]
 [[risk_group]]
 id = "ch.ch_ack"
@@ -38,7 +38,7 @@ id = "ch.guard"
 owner_package = "rss-timeseries-clickhouse"
 namespace = "guard"
 owns_containers = true
-inputs = ["src/write/publication.rs", "src/projection.rs", "src/maintain/prune.rs", "src/maintain/recompute.rs"]
+inputs = ["src/write.rs", "src/write/publication.rs", "src/projection.rs", "src/maintain/prune.rs", "src/maintain/recompute.rs"]
 test_inputs = ["tests/guard/", "tests/support/relay.rs"]
 [[risk_group]]
 id = "ch.snapshot"
@@ -66,7 +66,7 @@ id = "ch.retention"
 owner_package = "rss-timeseries-clickhouse"
 namespace = "retention"
 owns_containers = true
-inputs = ["src/maintain/prune.rs", "src/read.rs", "src/aggregate.rs", "src/aggregate/", "src/visible_fences.sql", "src/invalidation_targets.sql"]
+inputs = ["src/write.rs", "src/write/admission.rs", "src/write/blocked_sample.sql", "src/maintain/prune.rs", "src/read.rs", "src/aggregate.rs", "src/aggregate/", "src/visible_fences.sql", "src/invalidation_targets.sql"]
 test_inputs = ["tests/retention/"]
 [[risk_group]]
 id = "ch.permissions"

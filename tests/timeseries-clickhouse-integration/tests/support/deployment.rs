@@ -1,4 +1,5 @@
 use anyhow::Context;
+use futures::FutureExt;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{sync::Arc, time::Duration};
@@ -115,7 +116,6 @@ pub async fn run(
     name: &str,
     scenario: impl AsyncFnOnce(&Deployment<'_>, &PgPool) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    use futures::FutureExt;
     let (ready, mut started) = oneshot::channel();
     let (stop, stopped) = oneshot::channel();
     let (done, cleaned) = oneshot::channel();
@@ -135,15 +135,11 @@ pub async fn run(
     let result = match prepared {
         Ok((pg, ch, admin)) => {
             let deployment = Deployment { pg: &pg, ch: &ch };
-            std::panic::AssertUnwindSafe(tokio::time::timeout(
-                Duration::from_secs(150),
-                scenario(&deployment, &admin),
-            ))
-            .catch_unwind()
-            .await
-            .map_err(|_| anyhow::anyhow!("PG/CH behavior assertion panicked"))
-            .and_then(|r| r.context("PG/CH behavior timed out"))
-            .and_then(|r| r.context("PG/CH behavior failed"))
+            std::panic::AssertUnwindSafe(scenario(&deployment, &admin))
+                .catch_unwind()
+                .await
+                .map_err(|_| anyhow::anyhow!("fixture coordinator panicked"))
+                .and_then(|r| r)
         }
         Err(e) => Err(e),
     };
@@ -153,11 +149,28 @@ pub async fn run(
         .context("PG/CH cleanup timed out")
         .and_then(|r| r.context("fixture worker exited during cleanup"))
         .and_then(|r| r);
+    finish(result, cleanup, "PG/CH physical cleanup")
+}
+pub fn finish(
+    result: anyhow::Result<()>,
+    cleanup: anyhow::Result<()>,
+    phase: &str,
+) -> anyhow::Result<()> {
     match (result, cleanup) {
-        (Err(e), Err(clean)) => Err(e.context(format!("PG/CH cleanup also failed: {clean:#}"))),
+        (Err(e), Err(clean)) => Err(e.context(format!("{phase} also failed: {clean:#}"))),
         (r, Ok(())) => r,
-        (Ok(()), Err(e)) => Err(e.context("PG/CH cleanup failed")),
+        (Ok(()), Err(e)) => Err(e.context(phase.to_owned())),
     }
+}
+pub async fn behavior(
+    call: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(150), call))
+        .catch_unwind()
+        .await
+        .map_err(|_| anyhow::anyhow!("PG/CH behavior assertion panicked"))
+        .and_then(|r| r.context("PG/CH behavior timed out"))
+        .and_then(|r| r.context("PG/CH behavior failed"))
 }
 async fn install_control(admin: &PgPool, control: &str, instance: &str) -> anyhow::Result<()> {
     sqlx::raw_sql(ROLES).execute(admin).await?;

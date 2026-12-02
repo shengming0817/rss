@@ -180,7 +180,7 @@ async fn delayed_summary_insert_cannot_recreate_the_removed_object() -> anyhow::
         .fetch_one(&f.admin)
         .await?;
         assert_eq!(permits, 0);
-        gate.release().await??;
+        gate.deliver().await?;
         assert_eq!(
             f.ch.sql("SELECT count() FROM rss_ts_ch.summaries")
                 .await?

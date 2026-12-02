@@ -32,7 +32,7 @@ async fn only_a_contiguous_verified_prefix_is_visible() -> anyhow::Result<()> {
         assert!(f.read(&d).await?.rows.is_empty());
         assert!(matches!(f.maintain("while-pending",MaintenanceAction::CloseStream{stream:next.stream().clone()}).await?,
             MaintenanceProgress::Blocked{reason:MaintenanceBlock::PendingWrite}));
-        drop(gate.release());
+        gate.release();
         confirmed(writing.await?)?;
         let Lookup::Found(receipt) = f.store.receipt(&q, deadline()?).await? else {
             anyhow::bail!("successor missing")
@@ -60,7 +60,7 @@ async fn extra_physical_row_prevents_publication_after_merge() -> anyhow::Result
         tokio::pin!(writing);
         tokio::select! {r=&mut writing=>anyhow::bail!("INSERT missed gate: {r:?}"),r=gate.wait()=>r?}
         f.ch.sql("INSERT INTO rss_ts_ch.raw SELECT * REPLACE ('extra' AS sample_id) FROM rss_ts_ch.raw WHERE sample_id='original'; OPTIMIZE TABLE rss_ts_ch.raw FINAL").await?;
-        drop(gate.release());
+        gate.release();
         assert!(matches!(writing.await?, Outcome::Unknown));
         let q = authorized_receipt(&b)?;
         assert_eq!(

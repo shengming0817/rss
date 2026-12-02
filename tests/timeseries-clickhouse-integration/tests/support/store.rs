@@ -95,21 +95,16 @@ async fn prove(
             .password("fixture-only")
             .ssl_mode(PgSslMode::VerifyFull)
             .ssl_root_cert_from_pem(db.pg.ca_pem().as_bytes().to_vec());
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await?;
-        let store = open(db.ch.endpoint(), db.ch.ca_pem(), pool.clone(), limits()?).await?;
-        let result = scenario(Fixture {
-            admin: admin.clone(),
-            pool: pool.clone(),
-            store,
-            ch: db.ch,
-            pg: db.pg,
-        })
-        .await;
-        pool.close().await;
-        result
+        use anyhow::Context;
+        let pool=PgPoolOptions::new().max_connections(4).connect_lazy_with(options);
+        let prepared=tokio::time::timeout(Duration::from_secs(30),open(db.ch.endpoint(),db.ch.ca_pem(),pool.clone(),limits()?)).await
+            .context("PG/CH runtime preparation timed out").and_then(|r|r.context("PG/CH runtime preparation failed"));
+        let result=match prepared {
+            Ok(store)=>deployment::behavior(scenario(Fixture{admin:admin.clone(),pool:pool.clone(),store,ch:db.ch,pg:db.pg})).await,
+            Err(e)=>Err(e)
+        };
+        let cleanup=tokio::time::timeout(Duration::from_secs(15),pool.close()).await.context("runtime pool close timed out");
+        deployment::finish(result,cleanup,"runtime pool cleanup")
     })
     .await
 }

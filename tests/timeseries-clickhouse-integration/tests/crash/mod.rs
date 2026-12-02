@@ -37,7 +37,7 @@ async fn fresh_owner_recovers_after_writer_process_exits() -> anyhow::Result<()>
         }
         #[cfg(not(unix))]
         assert!(!status.success(),"expected termination, observed {status}");
-        drop(gate.release());
+        gate.release();
         let reopened = f.reopen().await?;
         assert!(matches!(
             reopened.receipt(&q, deadline()?).await?,

@@ -157,39 +157,42 @@ async fn aggregate_boundaries() -> anyhow::Result<()> {
     prove("ch-measure-boundaries", async |f| {
         let d = definition(TENANT)?;
         f.register(&d).await?;
-        let b = batch("seed", vec![sample(&d, "target", 90, 3)?])?;
+        let samples=(0..32).map(|n|sample(&d,&format!("point-{n}"),12*n+1,n as u64)).collect::<anyhow::Result<Vec<_>>>()?;
+        let b=batch("seed",samples)?;
         confirmed(f.write(&b).await?)?;
-        let q = count_query(&b, 100, 1)?;
-        let sel = q.request().spec().selection();
-        for n in 0..workload.noise {
-            f.maintain(
-                &format!("d{n}"),
-                MaintenanceAction::Delete {
-                    selection: sel.clone(),
-                    window: window(i64::from(n), i64::from(n) + 2)?,
-                    restore_until: Timestamp::new(i64::MAX)?,
-                },
-            )
-            .await?;
+        let q=count_query(&b,400,4)?;
+        let spec=q.request().spec().clone();
+        for fences in [0,workload.noise] {
+            for n in 0..fences {
+                // A real fence between two adjacent points exercises boundary matching
+                // without changing the count or the four returned buckets.
+                let start=12*i64::from(n)+2;
+                let result=f.maintain(&format!("f{n}"),MaintenanceAction::Delete{selection:spec.selection(),window:window(start,start+1)?,restore_until:Timestamp::new(i64::MAX)?}).await?;
+                ensure!(matches!(result,MaintenanceProgress::Complete{..}),"delete did not complete");
+            }
+            let mut timings=Vec::new();
+            for rep in 0..3 {
+                let removed=f.maintain(&format!("clear-{fences}-{rep}"),MaintenanceAction::Prune{
+                    selection:spec.selection(),raw_before:Timestamp::new(0)?,summaries_before:Timestamp::new(400)?}).await?;
+                ensure!(matches!(removed,MaintenanceProgress::Complete{..}),"summary cleanup did not complete");
+                let start=Timer.now();
+                let raw=f.store.aggregate(&q,None,deadline()?).await?;
+                let online=Timer.now().saturating_duration_since(start);
+                assert!(raw.refreshed_through.is_none() && raw.next.is_none());
+                assert_eq!(raw.buckets.len(),4);
+                assert_eq!(raw.buckets.iter().map(|b|b.valid_samples).sum::<u64>(),32);
+                let start=Timer.now();
+                let folded=f.maintain_rows(&format!("fold-{fences}-{rep}"),MaintenanceAction::Recompute{
+                    spec:spec.clone(),window:window(0,400)?},32).await?;
+                let fold=Timer.now().saturating_duration_since(start);
+                ensure!(matches!(folded,MaintenanceProgress::Complete{..}),"fold did not complete");
+                let cached=f.store.aggregate(&q,None,deadline()?).await?;
+                assert!(cached.refreshed_through.is_some());
+                assert_eq!(serde_json::to_value(cached.buckets)?,serde_json::to_value(raw.buckets)?);
+                timings.push(json!({"online_ns":online.as_nanos(),"fold_ns":fold.as_nanos()}));
+            }
+            println!("{}",json!({"workload":"aggregate_boundaries","input":workload.parameters,"related_fences":fences,"samples":32,"buckets":4,"timings":timings}));
         }
-        let start = Timer.now();
-        let raw = f.store.aggregate(&q, None, deadline()?).await?;
-        let online = Timer.now().saturating_duration_since(start);
-        assert!(
-            raw.refreshed_through.is_none()
-                && matches!(raw.buckets[0].value, AggregateValue::Count(1))
-        );
-        let start = Timer.now();
-        recompute(&f, "fold", &q).await?;
-        let fold = Timer.now().saturating_duration_since(start);
-        let cached = f.store.aggregate(&q, None, deadline()?).await?;
-        assert!(
-            cached.refreshed_through.is_some()
-                && matches!(cached.buckets[0].value, AggregateValue::Count(1))
-        );
-        workload.report("aggregate_boundaries_raw", online, 1);
-        workload.report("aggregate_boundaries_fold", fold, 1);
         Ok(())
-    })
-    .await
+    }).await
 }

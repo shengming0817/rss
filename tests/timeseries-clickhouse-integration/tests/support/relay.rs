@@ -27,31 +27,38 @@ pub enum Stage {
     After,
     LoseAck,
 }
+// The waiting test owns the unopened delivery future. Dropping the gate or
+// cancelling deliver() drops the upstream request before fixture teardown.
+type Delivery = futures::future::BoxFuture<'static, anyhow::Result<()>>;
 struct Barrier {
     point: Point,
     stage: Stage,
-    arrived: oneshot::Sender<anyhow::Result<()>>,
+    arrived: oneshot::Sender<anyhow::Result<Option<Delivery>>>,
     release: oneshot::Receiver<()>,
-    finished: oneshot::Sender<anyhow::Result<()>>,
 }
 pub struct Gate {
     point: Point,
     stage: Stage,
-    arrived: oneshot::Receiver<anyhow::Result<()>>,
+    arrived: oneshot::Receiver<anyhow::Result<Option<Delivery>>>,
+    pending: Option<Delivery>,
     release: oneshot::Sender<()>,
-    finished: oneshot::Receiver<anyhow::Result<()>>,
 }
 impl Gate {
     pub async fn wait(&mut self) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(15), &mut self.arrived)
+        self.pending = tokio::time::timeout(Duration::from_secs(15), &mut self.arrived)
             .await
             .with_context(|| format!("{:?} {:?} barrier timed out", self.point, self.stage))?
             .with_context(|| format!("{:?} {:?} handler closed", self.point, self.stage))??;
         Ok(())
     }
-    pub fn release(self) -> oneshot::Receiver<anyhow::Result<()>> {
+    pub fn release(self) {
         let _ = self.release.send(());
-        self.finished
+    }
+    pub async fn deliver(self) -> anyhow::Result<()> {
+        let request = self.pending.context("expected a held delivery")?;
+        tokio::time::timeout(Duration::from_secs(15), request)
+            .await
+            .context("late delivery timed out")?
     }
 }
 struct State {
@@ -137,7 +144,6 @@ impl Relay {
     pub async fn gate(&self, point: Point, stage: Stage) -> Gate {
         let (arrived, seen) = oneshot::channel();
         let (release, go) = oneshot::channel();
-        let (finished, result) = oneshot::channel();
         assert!(
             self.state
                 .barrier
@@ -148,7 +154,6 @@ impl Relay {
                     stage,
                     arrived,
                     release: go,
-                    finished
                 })
                 .is_none()
         );
@@ -156,8 +161,8 @@ impl Relay {
             point,
             stage,
             arrived: seen,
+            pending: None,
             release,
-            finished: result,
         }
     }
     pub async fn store(&self, pool: PgPool, caps: Limits) -> anyhow::Result<OwnedStore> {
@@ -226,28 +231,18 @@ async fn serve(
         return forward.await;
     };
     if matches!(b.stage, Stage::Before) {
-        // The fixture owns one delayed delivery. The original operation has already
-        // received a transport failure and can release its PG transaction.
-        tokio::spawn(async move {
-            let _ = b.arrived.send(Ok(()));
-            if matches!(
-                tokio::time::timeout(Duration::from_secs(30), b.release).await,
-                Ok(Ok(()))
-            ) {
-                let ok = forward
-                    .await
-                    .map_err(|_| anyhow::anyhow!("late delivery transport failed"))
-                    .and_then(|r| {
-                        anyhow::ensure!(
-                            r.status().is_success(),
-                            "late delivery HTTP {}",
-                            r.status()
-                        );
-                        Ok(())
-                    });
-                let _ = b.finished.send(ok);
-            }
+        let delivery = Box::pin(async move {
+            let response = forward
+                .await
+                .map_err(|_| anyhow::anyhow!("late delivery transport failed"))?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "late delivery HTTP {}",
+                response.status()
+            );
+            Ok(())
         });
+        let _ = b.arrived.send(Ok(Some(delivery)));
         anyhow::bail!("fixture delivery pending registration");
     }
     let response = match forward.await {
@@ -265,9 +260,8 @@ async fn serve(
             anyhow::bail!("fixture request failed before barrier")
         }
     };
-    let _ = b.arrived.send(Ok(()));
+    let _ = b.arrived.send(Ok(None));
     b.release.await?;
-    let _ = b.finished.send(Ok(()));
     if matches!(b.stage, Stage::LoseAck) {
         anyhow::bail!("discarded fixture INSERT acknowledgement");
     }

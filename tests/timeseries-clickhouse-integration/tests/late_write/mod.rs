@@ -34,7 +34,7 @@ async fn dirty_revision_switches_cache_only_when_published_and_fold_resumes() ->
         assert!(
             old.refreshed_through.is_some() && matches!(old.buckets[0].value, AggregateValue::Count(2))
         );
-        drop(gate.release());
+        gate.release();
         confirmed(head.await?)?;
         let raw = f.store.aggregate(&q, None, deadline()?).await?;
         assert!(
