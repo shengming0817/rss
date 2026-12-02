@@ -33,6 +33,16 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 success-output = "final"
 
 [[profile.default.overrides]]
+filter = 'package(=postgres-integration) & (binary(=recovery) | binary(=dr))'
+# Dedicated PG preparation, behavior and teardown have separate deadlines.
+slow-timeout = { period = "60s", terminate-after = 9 }
+
+[[profile.default.overrides]]
+filter = 'package(=archive-integration) & binary(=archive)'
+# RustFS and PG have independent cold-start and cleanup budgets.
+slow-timeout = { period = "60s", terminate-after = 14 }
+
+[[profile.default.overrides]]
 filter = 'package(/-integration$/)'
 # Live-provider assertions normally complete well within one minute, but container and broker
 # startup can cross that boundary under coverage load. Keep the fixture bounded without retrying.

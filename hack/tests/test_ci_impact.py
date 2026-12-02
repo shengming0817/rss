@@ -793,6 +793,8 @@ pub use cases::shared::Original;
                 "identity-postgres", "audit-postgres", "ledger-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
+            "crates/transactional-messaging-recovery-s3/src/lib.rs": {"archive"},
+            "tests/archive-integration/tests/archive/versions.rs": {"archive"},
             "tests/mqtt-integration/tests/scenarios/outbox_wire.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/restart.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/worker_terminal.rs": {"mqtt"},
@@ -806,6 +808,20 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
+        mutation = "crates/transactional-messaging-postgres/src/recovery/mutation.rs"
+        fixtures = "tests/fixtures/recovery_example.rs"
+        more = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", mutation), ("M", fixtures)], facts, groups, set(), more, old=False)
+        pg_owner = "rss-transactional-messaging-postgres"
+        self.assertEqual({groups[k]["id"] for k, rows in more.items()
+                          if groups[k]["owner_package"] == pg_owner and groups[k]["consumer"] == "postgres-integration"
+                          and any(e["changed_input"] == mutation for e in rows)},
+                         {"pg.recovery.receipt", "pg.recovery.window"})
+        self.assertTrue({"postgres-integration", "archive-integration"} <= {
+            e["affected_consumer"] for rows in more.values() for e in rows if e["changed_input"] == fixtures})
+        self.assertEqual({groups[k]["id"] for k, rows in events.items()
+                          if any(e["changed_input"] == "tests/archive-integration/tests/archive/versions.rs" for e in rows)},
+                         {"s3.archive.version"})
         messaging_schema = "crates/transactional-messaging-postgres/migrations/install.sql"
         audit_ledger_profiles = {
             (groups[key]["id"], tuple(groups[key]["features"]))
