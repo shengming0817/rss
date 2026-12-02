@@ -799,7 +799,7 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
-        self.assertEqual({key for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
+        self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.entra"})
 
     def test_unknown_add_and_delete_are_full(self) -> None:

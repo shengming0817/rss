@@ -273,7 +273,14 @@ def exact_filter(rows, available):
     return ' or '.join(expressions)
 
 
+def verify_source(plan):
+    if (run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip() != plan['sha'] or
+            run(['/usr/bin/git', 'status', '--porcelain', '--untracked-files=normal'], capture=True).strip()):
+        raise ValueError('archive build requires the clean candidate checkout')
+
+
 def build(plan):
+    verify_source(plan)
     bundle = ARTIFACTS / 'build'
     if bundle.exists():
         shutil.rmtree(bundle)
@@ -292,7 +299,7 @@ def build(plan):
         archive = bundle / f'{key}.tar.zst'
         output = run(['cargo', 'nextest', 'archive', '--locked', *flags, '--cargo-message-format', 'json',
                       '--archive-file', str(archive)], env=env, capture=True)
-        deps, features = {}, {}
+        deps, features, built_owners = {}, {}, set()
         for line in output.splitlines():
             msg = json.loads(line)
             if msg.get('reason') != 'compiler-artifact':
@@ -300,7 +307,10 @@ def build(plan):
             path = Path(msg['manifest_path'])
             if not path.is_relative_to(ROOT):
                 continue
-            features.setdefault(str(path.relative_to(ROOT)), set()).add(tuple(sorted(msg['features'])))
+            manifest_path = str(path.relative_to(ROOT))
+            if manifest_path not in features:
+                built_owners.add(tomllib.loads(path.read_text())['package']['name'])
+            features.setdefault(manifest_path, set()).add(tuple(sorted(msg['features'])))
             kind = msg['target']['kind']
             if kind == ['test'] and msg.get('executable'):
                 deps[msg['target']['name']] = compiled_sources(msg)
@@ -310,6 +320,9 @@ def build(plan):
                     (bundle / dest).parent.mkdir(exist_ok=True)
                     shutil.copy2(name, bundle / dest)
                     supplemental[str(dest)] = sha(bundle / dest)
+        for group in members:
+            if group['selected'] and group['owner_package'] not in built_owners:
+                raise ValueError(f"{group['id']}: owner missing from actual compiled profile")
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
             extracted = Path(directory)
             run(['cargo', 'nextest', 'list', '--archive-file', str(archive), '--extract-to', str(extracted),
@@ -355,6 +368,7 @@ def build(plan):
             supplemental[str(dest)] = sha(bundle / dest)
     manifest = dict(plan=plan, toolchain=run(['rustc', '-Vv'], capture=True), cargo_home=str(cargo_home),
                     archives=archives, groups=groups, supplemental=supplemental, launcher=launcher)
+    verify_source(plan)
     write(bundle / 'manifest.json', manifest)
     print('ci: selected entries', {g: sum(len(b['tests']) for b in batches) for g,batches in groups.items()})
     return 0
@@ -408,6 +422,10 @@ def run_group(group, bundle, manifest, manifest_digest):
     for key in list(env):
         if key.startswith(('__CARGO_LLVM_COV', 'CARGO_LLVM_COV')) or key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
             env.pop(key)
+    if manifest['plan'].get('measurement'):
+        env['CI_MEASUREMENT'] = json.dumps(manifest['plan']['measurement'])
+    else:
+        env.pop('CI_MEASUREMENT', None)
     start = time.monotonic()
     code, error, phase, outcomes = 0, None, 'test-run', []
     try:

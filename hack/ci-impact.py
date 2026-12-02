@@ -591,7 +591,11 @@ def select(root, base, head):
                 packages.update(groups[k]['consumer'] for k in evidence if k in groups)
                 return selection(False, packages, ['package-change'], decisions(groups, evidence))
         except SelectionError as error:
-            return selection(True, [], [error.reason], decisions(groups, {}))
+            paths = [p for _, p in changes if is_global(p)] if error.reason == 'global-input' else []
+            evidence = {key: [dict(changed_input=path, side='range', affected_consumer=g['consumer'],
+                                   reason=error.reason, compiled_input='') for path in paths]
+                        for key, g in groups.items()}
+            return selection(True, [], [error.reason], decisions(groups, evidence))
 
 
 def main():

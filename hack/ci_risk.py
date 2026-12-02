@@ -55,10 +55,11 @@ def declarations(root, metadata, *, require=True):
                 features = names(row.get('features', []), r'[\w+-]+')
                 default = not row.get('no_default_features', False)
                 brokers = names(row.get('brokers', []), r'amqp|kafka|mqtt')
+                key = (owner, identity, package, default, tuple(features))
                 if (type(row.get('no_default_features', False)) is not bool or
-                        set(features) - member['features'].keys() or identity in groups):
+                        set(features) - member['features'].keys() or key in groups):
                     raise ValueError(f'{source}: duplicate id or invalid feature profile for {identity}')
-                groups[identity] = dict(id=identity, owner_package=owner, consumer=package, binary=target['name'],
+                groups[key] = dict(id=identity, owner_package=owner, consumer=package, binary=target['name'],
                     source=source.as_posix(), role=role, namespace=namespace, features=features, default=default,
                     inputs=paths(row.get('inputs', []), owner_root),
                     scale_inputs=paths(row.get('scale_inputs', []), owner_root) +

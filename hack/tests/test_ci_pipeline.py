@@ -41,6 +41,7 @@ class PipelineTests(unittest.TestCase):
                     calls = []
                     def run(command, **kwargs):
                         calls.append((command, kwargs.get('env')))
+                        if command[:2] == ['/usr/bin/git', 'rev-parse']: return 'sha'
                         if command[:3] == ['cargo', 'nextest', 'archive']:
                             (self.bundle / 'workspace.tar.zst').write_bytes(b'archive')
                         if '--extract-to' in command:
@@ -172,7 +173,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(plan['coverage'], requested == 'all()')
 
     def test_explicit_filter_with_no_matches_fails(self):
-        with patch.object(pipeline, 'archive_specs', return_value=[]), self.assertRaisesRegex(ValueError, 'matched no runnable'):
+        with patch.object(pipeline, 'verify_source'), patch.object(pipeline, 'archive_specs', return_value=[]), self.assertRaisesRegex(ValueError, 'matched no runnable'):
             pipeline.build(self.plan | {'coverage': False, 'requested': 'test(typo)'})
 
     def test_consumer_prepares_downloads_and_records_fetch_failure(self):
