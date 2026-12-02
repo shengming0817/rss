@@ -260,10 +260,10 @@ async fn replay_after_expiry(
     Ok(())
 }
 
-async fn assert_live_claim_blocks_replay(
+async fn assert_live_claim_blocks_replay<H: PgConsumerEffect<Vec<u8>>>(
     db: &Db,
     id: &str,
-    p: &PgLocalProjection<Write, EphemeralKey>,
+    p: &PgLocalProjection<H, EphemeralKey>,
     bound: ExecutionBinding,
 ) -> Result<()> {
     let live:bool = sqlx::query_scalar("SELECT o.lease_until > clock_timestamp() AND i.lease_until > clock_timestamp()
@@ -282,5 +282,99 @@ async fn assert_live_claim_blocks_replay(
         .await?;
     tokio::pin!(stream);
     assert!(stream.next().await.is_none());
+    Ok(())
+}
+
+struct FailAfterWrite;
+impl PgConsumerEffect<Vec<u8>> for FailAfterWrite {
+    async fn apply(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        m: &MessageEnvelope<Vec<u8>>,
+        cutoff: OperationDeadline,
+    ) -> Result<TerminalDisposition, PgConsumerEffectFailure> {
+        Write(TerminalDisposition::Succeeded)
+            .apply(tx, m, cutoff)
+            .await?;
+        Err(PgConsumerEffectFailure::infrastructure(
+            sqlx::Error::Protocol("fixture effect rolled back".into()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn rollback_ack_loss_preserves_original_ownership() -> Result<()> {
+    run(Encoding::Utf8, async |db| {
+        let bound = binding(1)?;
+        effect::table(db).await?;
+        seed(db, "rollback-ack", None, bound).await?;
+        let p = projection(db, bound, FailAfterWrite).await?;
+        p.inject_next_projection_fault(PgTransactionFault::RollbackFailedAfterAck, async {})?;
+        retained_after_failure(db, "rollback-ack", &p, bound, Status::RollbackFailed).await?;
+        let fresh = projection(db, bound, Write(TerminalDisposition::Succeeded)).await?;
+        replay_after_expiry(db, "rollback-ack", &fresh, bound).await
+    })
+    .await
+}
+#[tokio::test]
+async fn settlement_permission_denial_preserves_original_ownership() -> Result<()> {
+    run(Encoding::Utf8,async |db| {
+        let bound=binding(1)?;
+        effect::table(db).await?;
+        seed(db,"permission",None,bound).await?;
+        let p=projection(db,bound,Write(TerminalDisposition::Succeeded)).await?;
+        sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) FROM r5_consumer").execute(&db.owner).await?;
+        retained_after_failure(db,"permission",&p,bound,Status::PermissionDenied).await?;
+        sqlx::raw_sql("GRANT EXECUTE ON FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) TO r5_consumer").execute(&db.owner).await?;
+        replay_after_expiry(db,"permission",&p,bound).await
+    }).await
+}
+async fn retained_after_failure<H: PgConsumerEffect<Vec<u8>>>(
+    db: &Db,
+    id: &str,
+    p: &PgLocalProjection<H, EphemeralKey>,
+    bound: ExecutionBinding,
+    expected: Status,
+) -> Result<()> {
+    let (outcome, recovery, cleanup) = one(p, bound).await?.1.into_parts();
+    assert_eq!(outcome.status(), expected);
+    assert!(cleanup.is_none());
+    assert!(p.resolve(&recovery, deadline()?).await?.is_none());
+    assert_eq!(state(db, id).await?, (0, None, "publishing".into()));
+    assert_live_claim_blocks_replay(db, id, p, bound).await
+}
+
+#[tokio::test]
+async fn committed_unknown_receipt_survives_body_reclamation() -> Result<()> {
+    run(Encoding::Utf8, async |db| {
+        use rss_transactional_messaging::outbox::{OutboxMessage, PendingMessage};
+        let bound = binding(1)?;
+        let id = "reclaimed";
+        effect::table(db).await?;
+        seed(db, id, None, bound).await?;
+        let p = projection(db, bound, Write(TerminalDisposition::Succeeded)).await?;
+        p.inject_next_projection_fault(PgTransactionFault::CommitUnknownAfterAck, async {})?;
+        let (outcome, original, _) = one(&p, bound).await?.1.into_parts();
+        assert_eq!(outcome.status(), Status::CommitUnknown);
+        retire_body(db, id).await?;
+        let goal = OutboxMessage::new(bound, &PendingMessage::new(message(id, TENANT, None)?));
+        for receipt in [
+            p.resolve(&original, deadline()?).await?,
+            p.resolve_message(&goal, deadline()?).await?,
+        ] {
+            assert_eq!(
+                receipt.context("missing reclaimed receipt")?.disposition(),
+                TerminalDisposition::Succeeded
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+async fn retire_body(db: &Db, id: &str) -> Result<()> {
+    sqlx::query("UPDATE rss_transactional_messaging.outbox SET automatic_retry_deadline=clock_timestamp()-interval '1 day' WHERE message_id=$1").bind(id).execute(&db.owner).await?;
+    sqlx::query("SELECT * FROM rss_transactional_messaging.reclaim_published_bodies((extract(epoch FROM clock_timestamp())*1000000)::bigint,0,1024,1048576)").execute(&db.owner).await?;
+    let retired:bool=sqlx::query_scalar("SELECT payload IS NULL AND body_retired FROM rss_transactional_messaging.outbox WHERE message_id=$1").bind(id).fetch_one(&db.owner).await?;
+    assert!(retired);
     Ok(())
 }

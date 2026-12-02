@@ -120,22 +120,27 @@ async fn replace_claim(db: &Db) -> Result<()> {
         store.extend(&original, deadline()?).await?,
         OutboxLeaseStatus::Lost
     ));
-    assert!(
-        store
-            .settle(original, OutboxSettlement::Published(()), deadline()?)
-            .await
-            .into_result()
-            .is_err()
+    let ownership = || {
+        sqlx::query_as::<_,(String,String,i64)>("SELECT status,lease_token::text,claim_epoch FROM rss_transactional_messaging.outbox WHERE message_id='takeover'").fetch_one(&db.owner)
+    };
+    let replacement_row = ownership().await?;
+    let stale = store
+        .settle(original, OutboxSettlement::Published(()), deadline()?)
+        .await
+        .into_result()
+        .err()
+        .context("old token settled")?;
+    assert_eq!(
+        stale.error().kind(),
+        rss_transactional_messaging::error::MessagingErrorKind::OwnershipLost
     );
+    assert_eq!(ownership().await?, replacement_row);
     sqlx::query(
         "UPDATE rss_transactional_messaging.tenant_epoch SET epoch=2 WHERE tenant_id=$1::uuid",
     )
     .bind(TENANT)
     .execute(&db.owner)
     .await?;
-    let ownership = || {
-        sqlx::query_as::<_,(String,String,i64)>("SELECT status,lease_token::text,claim_epoch FROM rss_transactional_messaging.outbox WHERE message_id='takeover'").fetch_one(&db.owner)
-    };
     let before = ownership().await?;
     let rejected = store
         .settle(replacement, OutboxSettlement::Published(()), deadline()?)

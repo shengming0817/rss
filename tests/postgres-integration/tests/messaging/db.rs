@@ -196,33 +196,79 @@ impl Db {
 }
 
 pub async fn run(encoding: Encoding, scenario: impl AsyncFnOnce(&Db) -> Result<()>) -> Result<()> {
-    let (_network, _pg, db) = tokio::time::timeout(Duration::from_secs(300), async {
-        let network = testkit::bridge_network("messaging-pg").await?;
-        let pg = testkit::postgres_tls(
-            testkit::NetworkAttachment {
-                network: network.name(),
-                dns_name: "messaging-pg",
-            },
-            testkit::PgTlsServerIdentity::MatchingHost,
-        )
-        .await?;
-        let db = Db::install(&pg, encoding).await?;
-        Ok::<_, anyhow::Error>((network, pg, db))
-    })
-    .await
-    .context("PG preparation timed out")?
-    .context("PG preparation")?;
-    let behavior = tokio::time::timeout(Duration::from_secs(120), Box::pin(scenario(&db)))
+    use futures::FutureExt;
+    let mut network = None;
+    let mut pg = None;
+    let work = std::panic::AssertUnwindSafe(async {
+        let db = tokio::time::timeout(Duration::from_secs(300), async {
+            let bridge = network.insert(testkit::bridge_network("messaging-pg").await?);
+            let fixture = pg.insert(
+                testkit::postgres_tls(
+                    testkit::NetworkAttachment {
+                        network: bridge.name(),
+                        dns_name: "messaging-pg",
+                    },
+                    testkit::PgTlsServerIdentity::MatchingHost,
+                )
+                .await?,
+            );
+            Db::install(fixture, encoding).await
+        })
         .await
-        .context("PG behavior timed out")
-        .and_then(|r| r.context("PG behavior"));
-    let cleanup = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(db.owner.close(), db.writer.close(), db.worker.close());
+        .context("PG preparation timed out")?
+        .context("PG preparation")?;
+        let behavior = tokio::time::timeout(Duration::from_secs(120), Box::pin(scenario(&db)))
+            .await
+            .context("PG behavior timed out")
+            .and_then(|r| r.context("PG behavior"));
+        let pools = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(db.owner.close(), db.writer.close(), db.worker.close());
+        })
+        .await
+        .context("PG pool cleanup timed out");
+        preserve_result(behavior, pools)
+    })
+    .catch_unwind()
+    .await;
+    // ContainerAsync::drop waits synchronously. A detached OS thread lets the launcher
+    // finish label cleanup after a timeout, even on a current-thread Tokio runtime.
+    let cleanup = teardown(Duration::from_secs(20), move || {
+        drop(pg);
+        drop(network)
     })
     .await;
-    if cleanup.is_err() {
-        behavior.context("PG cleanup also timed out")?;
-        anyhow::bail!("PG cleanup timed out");
+    match work {
+        Ok(result) => preserve_result(result, cleanup),
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                eprintln!("fixture cleanup after panic: {error:#}");
+            }
+            std::panic::resume_unwind(panic)
+        }
     }
-    behavior
+}
+
+fn preserve_result(primary: Result<()>, cleanup: Result<()>) -> Result<()> {
+    match (primary, cleanup) {
+        (Err(first), Err(additional)) => {
+            Err(first.context(format!("fixture cleanup also failed: {additional:#}")))
+        }
+        (Ok(()), result) | (result, Ok(())) => result,
+    }
+}
+
+async fn teardown(budget: Duration, release: impl FnOnce() + Send + 'static) -> Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    let (done, waiter) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("messaging-pg-teardown".into())
+        .spawn(move || {
+            let _entered = runtime.enter();
+            release();
+            let _ = done.send(());
+        })?;
+    tokio::time::timeout(budget, waiter)
+        .await
+        .context("PG container/network cleanup timed out; launcher will sweep")?
+        .context("PG cleanup worker exited")
 }

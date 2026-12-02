@@ -58,8 +58,7 @@ Protocol changes require a new explicit version and a coordinated replacement; v
 accept unknown fields, auto-upgrade, dual-read or guess a legacy format.
 
 `message-wire-v1-vector.json` publishes the ordered frames, canonical hex bytes and SHA-256 for
-the all-fields vector. The [Rust encoder test](tests/message_wire.rs) consumes the vector.
-The [PostgreSQL wire test](../../tests/postgres-integration/tests/messaging/wire.rs) builds frames
-in SQL and checks the digest, replay, conflict and rejection of trailing bytes.
-The [Latin-1 installation test](../../tests/postgres-integration/tests/messaging/latin1.rs)
-checks UTF-8 length limits on partition keys and projection groups.
+the all-fields vector. The Rust `message_wire` test consumes this vector. The PostgreSQL
+`messaging_sql` target independently builds the frames in SQL and checks the digest, replay,
+conflict and rejection of trailing bytes. Its `latin1` module exercises UTF-8 length limits
+on partition keys and projection groups.
