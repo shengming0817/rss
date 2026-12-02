@@ -20,6 +20,7 @@ rss-projection-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
+futures = { workspace = true, features = ["std"] }
 rss-contract.workspace = true
 rss-observation.workspace = true
 rss-observation-postgres.workspace = true

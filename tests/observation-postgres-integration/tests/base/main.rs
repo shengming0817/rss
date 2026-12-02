@@ -29,7 +29,20 @@ no_default_features = true
 owns_containers = true
 test_inputs = ["tests/base/retirement.rs"]
 inputs = ["src/maintenance.rs"]
+[[risk_group]]
+id = "observation-postgres.retention-access"
+owner_package = "rss-observation-postgres"
+namespace = "retention_access"
+no_default_features = true
+owns_containers = true
+role = "scale"
+test_inputs = ["tests/base/retention_access.rs"]
+scale_inputs = ["migrations/","src/maintenance.rs"]
+scale_excludes = ["src/projection/","src/projection.rs"]
 */
+#[path="../support/plan.rs"]
+mod plan;
+mod retention_access;
 #[path = "../../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../support/mod.rs"]

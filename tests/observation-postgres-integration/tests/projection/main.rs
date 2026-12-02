@@ -19,7 +19,25 @@ owner_package = "rss-observation-postgres"
 namespace = "handoff_worker"
 owns_containers = false
 role = "child"
+[[risk_group]]
+id = "observation-postgres.body-access"
+owner_package = "rss-observation-postgres"
+namespace = "body_access"
+owns_containers = true
+role = "scale"
+test_inputs = ["tests/projection/body_access.rs","tests/projection/transfer.rs"]
+scale_inputs = ["migrations/","src/projection/local.rs","src/projection/page.sql","src/projection.rs"]
+[[risk_group]]
+id = "observation-postgres.measurement"
+owner_package = "rss-observation-postgres"
+namespace = "measurement"
+owns_containers = true
+role = "measurement"
+test_inputs = ["tests/projection/measurement.rs","tests/projection/transfer.rs"]
 */
+mod transfer;
+mod measurement;
+mod body_access;
 #[path = "../../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../support/mod.rs"]

@@ -17,7 +17,21 @@ features = ["source"]
 owns_containers = true
 test_inputs = ["tests/source/pages.rs"]
 inputs = ["src/maintenance.rs","src/projection.rs","src/projection/page.sql"]
+[[risk_group]]
+id = "observation-postgres.page-access"
+owner_package = "rss-observation-postgres"
+namespace = "page_access"
+no_default_features = true
+features = ["source"]
+owns_containers = true
+role = "scale"
+test_inputs = ["tests/source/page_access.rs"]
+scale_inputs = ["migrations/","src/projection/page.sql","src/projection.rs"]
+scale_excludes = ["src/projection/local.rs"]
 */
+#[path="../support/plan.rs"]
+mod plan;
+mod page_access;
 #[path = "../../../fixtures/pg_roles.rs"]
 pub mod pg;
 #[path = "../support/mod.rs"]
