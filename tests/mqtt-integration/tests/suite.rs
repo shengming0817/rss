@@ -53,12 +53,12 @@ mod support;
 
 #[path = "scenarios/broker.rs"]
 mod broker;
-#[path = "scenarios/restart.rs"]
-mod restart;
-#[path = "scenarios/outbox_wire.rs"]
-mod outbox_wire;
 #[path = "scenarios/outbox.rs"]
 mod outbox;
+#[path = "scenarios/outbox_wire.rs"]
+mod outbox_wire;
+#[path = "scenarios/restart.rs"]
+mod restart;
 
 #[path = "scenarios/logging.rs"]
 mod logging;

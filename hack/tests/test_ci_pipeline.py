@@ -481,6 +481,7 @@ class PipelineTests(unittest.TestCase):
             pipeline.write(self.bundle / 'manifest.json', self.manifest | {'archives': {'workspace': {'digest': pipeline.sha(archive)}}})
             used = Path(command[command.index('--archive-file') + 1])
             self.assertEqual(used.read_bytes(), b'archive')
+            self.junit(command)
             (self.root / 'results/unit/profiles/0/test.profraw').write_bytes(b'profile')
             return 0
 
