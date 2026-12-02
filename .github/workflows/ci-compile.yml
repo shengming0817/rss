@@ -54,7 +54,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: inputs.part == 'consumer'
         with:
-          name: test-build
+          name: test-build-workspace
           path: .local-ci-runs/current/build
       - name: Install pinned Rust toolchain
         run: |
@@ -63,7 +63,7 @@ jobs:
       - name: Install pinned Cargo tools
         uses: taiki-e/install-action@7b8d4719ee4aaa279bdf55df38dacb9ebfe12a6c # v2.87.6
         with:
-          tool: ${{ inputs.part == 'checks' && 'cargo-deny@0.19.9,sccache@0.15.0' || 'cargo-nextest@0.9.137,cargo-llvm-cov@0.8.7,sccache@0.15.0' }}
+          tool: ${{ inputs.part == 'checks' && 'cargo-deny@0.19.9,cargo-nextest@0.9.137,cargo-llvm-cov@0.8.7,sccache@0.15.0' || 'cargo-nextest@0.9.137,cargo-llvm-cov@0.8.7,sccache@0.15.0' }}
           fallback: none
       - name: Derive immutable cache keys
         id: keys
@@ -121,12 +121,52 @@ jobs:
           make ci CI_PART="$CI_PART" || status=$?
           if [ "$CI_PART" = checks ]; then make ci CI_PART=docs || status=$?; fi
           exit "$status"
-      - name: Upload immutable test build
+      - name: Upload workspace test build
         if: inputs.part == 'build' && steps.execution.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: test-build
-          path: .local-ci-runs/current/build
+          name: test-build-workspace
+          path: |
+            .local-ci-runs/current/build/manifest.json
+            .local-ci-runs/current/build/workspace.tar.zst
+            .local-ci-runs/current/build/profiles/
+            .local-ci-runs/current/build/objects/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload providers test build
+        if: inputs.part == 'build' && steps.execution.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-build-providers
+          path: |
+            .local-ci-runs/current/build/manifest.json
+            .local-ci-runs/current/build/providers-risk-*.tar.zst
+            .local-ci-runs/current/build/rss-test-launcher
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload amqp test build
+        if: inputs.part == 'build' && steps.execution.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-build-amqp
+          path: |
+            .local-ci-runs/current/build/manifest.json
+            .local-ci-runs/current/build/amqp-risk-*.tar.zst
+            .local-ci-runs/current/build/rss-test-launcher
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload kafka test build
+        if: inputs.part == 'build' && steps.execution.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-build-kafka
+          path: |
+            .local-ci-runs/current/build/manifest.json
+            .local-ci-runs/current/build/kafka-risk-*.tar.zst
+            .local-ci-runs/current/build/rss-test-launcher
           include-hidden-files: true
           if-no-files-found: error
           compression-level: 0

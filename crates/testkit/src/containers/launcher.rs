@@ -185,6 +185,34 @@ pub async fn launch(arguments: Vec<String>) -> Result<i32> {
         Ok(Err(_)) => "failed",
         Err(_) => "timeout",
     };
+    if let Some(path) = std::env::var_os("RSS_TEST_LAUNCH_RESULT") {
+        let receipt = serde_json::json!({
+            "preparation": if result.is_err() && failure_class == "fixture-startup-error" { "failed" } else { "ready" },
+            "child_exit": result.as_ref().ok(),
+            "execution_error": result.as_ref().err().map(|_| failure_class),
+            "cleanup": cleanup,
+        });
+        let path = std::path::Path::new(&path);
+        let store = || -> Result<()> {
+            let temporary = tempfile::NamedTempFile::new_in(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            )?;
+            serde_json::to_writer(temporary.as_file(), &receipt)?;
+            temporary.persist(path)?;
+            Ok(())
+        };
+        if let Err(error) = store() {
+            eprintln!("testkit: could not save fixture result: {error}; outcome={receipt}");
+            if let Ok(code) = &result
+                && *code != 0
+            {
+                return Ok(*code);
+            }
+            anyhow::bail!("could not save fixture result; outcome={receipt}");
+        }
+    }
     match (result, cleanup) {
         (result, "success") => result,
         (Ok(code), cleanup) => {

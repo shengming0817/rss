@@ -1,3 +1,10 @@
+/* rss-ci
+[[risk_group]]
+id = "amqp.delivery"
+owner_package = "rss-transactional-messaging-amqp"
+features = ["managed-runtime"]
+brokers = ["amqp"]
+*/
 //! Live AMQP proof for the canonical publisher/delivery/settlement ports.
 
 #![allow(clippy::expect_used)]

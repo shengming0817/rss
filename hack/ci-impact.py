@@ -17,8 +17,11 @@ import tempfile
 import tomllib
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_risk
+
 QUERY_TIMEOUT_SECONDS = 120
-SELECTOR_FILES = {"hack/ci-impact.py", "hack/tests/test_ci_impact.py"}
+SELECTOR_FILES = {"hack/ci-impact.py", "hack/ci_risk.py", "hack/tests/test_ci_impact.py", "hack/tests/test_ci_risk.py"}
 GLOBAL_FILES = {
     "Makefile",
     "clippy.toml",
@@ -49,20 +52,9 @@ ROOT_DOCS = {
 
 
 class SelectionError(Exception):
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, path: str | None = None) -> None:
         self.reason = reason
-
-
-def emit(full: bool, packages: set[str], reasons: set[str], expression: str = "all()",
-         pg_inputs: tuple[str, ...] = ()) -> None:
-    decision = {
-        "full": full,
-        "packages": [] if full else sorted(packages or set()),
-        "reasons": sorted(reasons),
-        "filter": expression,
-        "pg_inputs": pg_inputs,
-    }
-    print(json.dumps(decision, separators=(",", ":"), ensure_ascii=False))
+        self.path = path
 
 
 def query(command: list[str], *, phase: str, cwd=None, env=None) -> subprocess.CompletedProcess[bytes]:
@@ -454,148 +446,199 @@ def fixture_readers(root: Path, revision: str, path: str, roots, macro_sources: 
     return readers
 
 
-MESSAGE_PG = "rss-transactional-messaging-postgres"
+def catalog(root, *, require=True):
+    result = run(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
+                 cwd=root, phase='target-metadata')
+    if result.returncode:
+        raise SelectionError('target-metadata-unavailable')
+    return ci_risk.declarations(root, json.loads(result.stdout), require=require)
 
 
-OUTBOX_SCALE_INPUTS = {
-    "crates/testkit/src/containers/postgres.rs",
-    "crates/transactional-messaging-postgres/migrations/install.sql",
-    "crates/transactional-messaging-postgres/src/outbox.rs",
-    "crates/transactional-messaging-postgres/src/outbox_admission.rs",
-    "crates/transactional-messaging-postgres/src/outbox_storage_probe.sql",
-    "crates/transactional-messaging-postgres/src/projection.rs",
-    "crates/transactional-messaging-postgres/src/transaction.rs",
-    "crates/transactional-messaging/src/outbox.rs",
-    "crates/transactional-messaging-runtime/src/relay.rs",
-    "tests/fixtures/message_fence.rs",
-    "tests/fixtures/message_recovery.rs",
-    "tests/postgres-integration/tests/local_projection.rs",
-    "tests/postgres-integration/tests/local_projection/scale.rs",
-    "tests/postgres-integration/tests/local_projection/claim_progress.rs",
-}
-
-def is_message_pg_input(path: str) -> bool:
-    parent, _, name = path.rpartition("/")
-    return path == "crates/transactional-messaging-postgres/migrations/install.sql" or (
-        parent == "crates/transactional-messaging-postgres/src" and name in {
-            "transaction.rs", "probe.sql", "outbox_policy_probe.sql", "outbox_storage_probe.sql",
-        }
-    )
+def consumer_tree(root, group):
+    # Cargo owns optional, target, build and test dependency resolution for this consumer.
+    command = ['cargo', 'tree', '--locked', '-p', group['consumer'],
+               '--prefix', 'none', '--format', '{p}|{f}', *ci_risk.feature_args(group)]
+    result = run(command, cwd=root, phase='consumer-tree')
+    if result.returncode:
+        raise SelectionError('consumer-tree-unavailable')
+    members = {}
+    for line in result.stdout.decode().splitlines():
+        package, separator, flags = line.removesuffix(' (*)').partition('|')
+        if not separator:
+            continue  # Cargo's dev/build-dependencies headings.
+        match = re.fullmatch(r'(\S+) v\S+ \((.+)\)', package)
+        if match and Path(match[2]).is_relative_to(root):
+            members.setdefault(match[1], set()).update(filter(None, flags.split(',')))
+    if group['consumer'] not in members:
+        raise SelectionError('consumer-tree-invalid')
+    return members
 
 
-def provider_filter(root: Path, packages: set[str], whole: set[str], adapters: set[str],
-                    pg_inputs: set[str]) -> tuple[str, tuple[str, ...]]:
-    providers = {p for p in packages if p.endswith("-integration")}
-    selected = providers & whole
-    for provider in sorted(providers - whole):
-        if not adapters:
+def selection(full, packages, reasons, groups):
+    return dict(full=full, packages=sorted(packages), reasons=sorted(reasons), risk_groups=groups)
+
+
+def decisions(groups, evidence):
+    return [group | {'triggers': sorted(evidence.get(key, []), key=lambda r: tuple(r.values())),
+                     'reason': 'input-match' if evidence.get(key) else 'no-related-input'}
+            for key, group in sorted(groups.items())]
+
+
+def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old):
+    roots, reverse, macros = workspace_graph(root, facts)
+    package_paths = {name: path for path, name in roots}
+    test_only = {p['name'] for p in facts['packages'] if p['id'] in facts['workspace_members']
+                 and all(t['kind'] == ['test'] for t in p['targets'])}
+    readmes = {str(package_paths[p['name']] / p['readme']) for p in facts['packages']
+               if p['id'] in facts['workspace_members'] and p.get('readme')}
+    explicit = {key: [(path, 'workspace-input') for _, path in changes
+                      if ci_risk.hits(path, group['workspace_inputs'])]
+                for key, group in groups.items()}
+    inputs = {}
+    fixtures = {path for _, path in changes if path.startswith('tests/fixtures/')}
+    check_fixture_aliases(root, revision, fixtures)
+    for status, path in changes:
+        if path in ('Cargo.toml', 'Cargo.lock'):
             continue
-        # Features are isolated per consumer. If several changed adapters reach
-        # it, keep the complete provider rather than narrow for only one of them.
-        tree = package_tree(root, provider)
-        used = adapters.intersection(re.findall(r"^\d+([\w-]+) v", tree, re.MULTILINE))
-        if used:
-            selected.add(provider)
-    inputs = () if "postgres-integration" in selected else tuple(sorted(pg_inputs))
-    if inputs:
-        selected.add("postgres-integration")
-    if selected == providers:
-        return "all()", inputs
-    return " or ".join(["not package(/-integration$/)", *(f"package(={p})" for p in sorted(selected))]), inputs
+        if path in fixtures:
+            for package, reader in fixture_readers(root, revision, path, roots, macros):
+                inputs.setdefault(package, []).append((path, reader, status))
+        else:
+            package = owner(path, roots)
+            if package is None:
+                # A positive declaration identifies one reader. Without a Cargo owner,
+                # the set of other readers is unknown, so keep the workspace fallback.
+                raise SelectionError('unowned-deletion' if status == 'D' else 'unknown-path', path)
+            inputs.setdefault(package, []).append((path, '', status))
+    for package in seeds:
+        inputs.setdefault(package, []).extend((path, '', status) for status, path in changes
+                                               if path in ('Cargo.toml', 'Cargo.lock'))
+    affected = package_closure(set(inputs) | seeds, reverse)
+    trees, private, modules = {}, {}, {}
+    targets = {g['source'] for g in groups.values()}
+    for group in groups.values():
+        profile = (group['consumer'], group['default'], tuple(group['features']))
+        private.setdefault((profile, group['owner_package']), []).extend(group['inputs'])
+        modules.setdefault((profile, group['binary']), []).extend(group['test_inputs'])
+    for key, group in groups.items():
+        consumer = group['consumer']
+        if not explicit[key] and consumer not in affected:
+            continue
+        profile = (consumer, group['default'], tuple(group['features']))
+        if profile not in trees:
+            trees[profile] = consumer_tree(root, group)
+        tree = trees[profile]
+        if group['owner_package'] not in tree:
+            raise ValueError(f'{key}: production owner absent from consumer profile')
+        matches = [(path, reason, '') for path, reason in explicit[key]]
+        for package in inputs.keys() & tree.keys():
+            for path, reader, status in inputs[package]:
+                reason, compiled = 'shared-or-unmapped', ''
+                if ci_risk.hits(path, group['scale_inputs']):
+                    reason = 'scale-input'
+                elif group['role'] == 'scale' and (path in readmes or ci_risk.hits(path, group['scale_excludes'])):
+                    continue
+                elif path == group['source']:
+                    reason = 'test-target'
+                elif ci_risk.hits(path, group['test_inputs']):
+                    reason = 'test-module'
+                elif path in targets:
+                    reason, compiled = 'possible-target-reader', path if status != 'D' else ''
+                elif ci_risk.hits(path, modules[profile, group['binary']]):
+                    continue
+                elif ci_risk.hits(path, private[profile, group['owner_package']]):
+                    if not ci_risk.hits(path, group['inputs']):
+                        continue
+                    reason = 'private-production'
+                elif reader and consumer == package:
+                    reason = 'fixture-reader'
+                    if status == 'M' and reader.startswith(str(package_paths[package] / 'tests') + '/'):
+                        compiled = reader
+                elif consumer == package and path.startswith(str(package_paths[package] / 'tests') + '/'):
+                    reason, compiled = 'test-support', path if status != 'D' else ''
+                # A library or build-script reader is outside a test executable's rustc dep-info.
+                if package != consumer or consumer not in test_only:
+                    compiled = ''
+                matches.append((path, reason, compiled))
+        for path, reason, compiled in sorted(set(matches)):
+            event = dict(changed_input=path, side='base' if old else 'head', affected_consumer=consumer,
+                         reason=reason, compiled_input=compiled)
+            evidence.setdefault(key, []).append(event)
+        if matches:
+            affected.add(consumer)
+    return affected, reverse
 
 
-def select(root: Path, base: str, head: str) -> tuple[bool, set[str], set[str], str, tuple[str, ...]]:
-    changes = changed_paths(root, base, head)
-    if not changes:
-        return False, set(), {"no-changes"}, "all()", ()
-    # CI's Python contract tests always run, including when no Cargo package is selected.
-    selector_changed = any(path in SELECTOR_FILES for _, path in changes)
-    changes = [(status, path) for status, path in changes if path not in SELECTOR_FILES]
-    if any(is_global(path) for _, path in changes):
-        return True, set(), {"global-input"}, "all()", ()
-    if all(is_docs(path) for _, path in changes):
-        return False, set(), {"selector-only" if selector_changed else "docs-only"}, "all()", ()
-
+def select(root, base, head):
     with checkout(root, head) as current:
-        facts = metadata(current)
-        roots, reverse, macro_sources = workspace_graph(current, facts)
-        cargo_changed = any(path in ("Cargo.toml", "Cargo.lock") or path.endswith("/Cargo.toml")
-                            for _, path in changes)
-        affected = set()
-        old_roots, old_reverse, old_macro_sources = roots, reverse, macro_sources
-        if cargo_changed:
-            with checkout(root, base) as previous:
-                old_roots, old_reverse, old_macro_sources = workspace_graph(previous, metadata(previous))
-                affected = graph_changes(previous, current, old_roots, roots)
-
-        fixtures = [(status, path) for status, path in changes if path.startswith("tests/fixtures/")]
-        # A package library or build script could introduce readers outside the
-        # test binaries' own rustc dep-info. Retain the whole package in that case.
-        pg_tests_only = any(p["name"] == "postgres-integration" and p["id"] in facts["workspace_members"]
-                            and all(t["kind"] == ["test"] for t in p["targets"]) for p in facts["packages"])
-        check_fixture_aliases(root, base, {path for status, path in fixtures if status != "A"})
-        check_fixture_aliases(root, head, {path for status, path in fixtures if status != "D"})
-        before, after = set(affected), set(affected)
-        whole, adapters, pg_inputs = set(), set(), set()
-        for status, path in changes:
-            if is_docs(path) or path in ("Cargo.toml", "Cargo.lock"):
-                continue
-            if path.startswith("tests/fixtures/"):
-                sides = []
-                if status != "A":
-                    sides.append((base, old_roots, old_macro_sources, before))
-                if status != "D":
-                    sides.append((head, roots, macro_sources, after))
-                for revision, members, macros, seeds in sides:
-                    for package, reader in fixture_readers(root, revision, path, members, macros):
-                        seeds.add(package)
-                        if (package == "postgres-integration" and pg_tests_only and status == "M"
-                                and reader.startswith("tests/postgres-integration/tests/") and reader.endswith(".rs")):
-                            pg_inputs.add(reader)
-                            whole.update(reverse.get(package, ()))
-                        else:
-                            whole.add(package)
-            else:
-                package = owner(path, old_roots if status == "D" else roots)
-                if package is None:
-                    reason = "unowned-deletion" if status == "D" else "unknown-path"
-                    return True, set(), {reason}, "all()", ()
-                (before if status == "D" else after).add(package)
-                if package == MESSAGE_PG and is_message_pg_input(path):
-                    adapters.add(package)
-                else:
-                    whole.add(package)
-        # Removed members can affect surviving callers. Only HEAD packages run.
-        surviving = package_closure(before, old_reverse).intersection(reverse)
-        packages = package_closure(after | surviving, reverse).intersection(reverse)
-        expression, inputs = ("all()", ()) if cargo_changed else provider_filter(
-            current, packages, package_closure(whole, reverse), adapters, pg_inputs)
-        reasons = {"package-change"}
-        if any(path in OUTBOX_SCALE_INPUTS or path.startswith((
-            "crates/transactional-messaging-postgres/src/outbox/",
-            "crates/transactional-messaging-runtime/src/relay/",
-        )) for _, path in changes):
-            reasons.add("outbox-scale")
-        return False, packages, reasons, expression, inputs
-
-
-def main() -> None:
-    try:
-        base, head = parse_args(sys.argv[1:])
-        # Locate the caller first, then isolate all repository-bound children.
-        root_result = query(["/usr/bin/git", "rev-parse", "--show-toplevel"], phase="diff")
-        if root_result.returncode != 0:
-            raise SelectionError("diff-unavailable")
+        groups = catalog(current)
         try:
-            root = Path(os.fsdecode(root_result.stdout.rstrip(b"\n"))).resolve()
-        except (OSError, ValueError) as error:
-            raise SelectionError("invalid-path") from error
-        emit(*select(root, base, head))
+            changes = changed_paths(root, base, head)
+            had_changes = bool(changes)
+            selector = any(path in SELECTOR_FILES for _, path in changes)
+            changes = [(s, p) for s, p in changes if not is_docs(p) and p not in SELECTOR_FILES]
+            if not changes:
+                reason = 'selector-only' if selector else ('docs-only' if had_changes else 'no-changes')
+                return selection(False, [], [reason], decisions(groups, {}))
+            with checkout(root, base) as previous:
+                before, after = metadata(previous), metadata(current)
+                roots, _, _ = workspace_graph(current, after)
+                old_roots, _, _ = workspace_graph(previous, before)
+                cargo_changed = any(p in ('Cargo.toml', 'Cargo.lock') or p.endswith('/Cargo.toml') for _, p in changes)
+                seeds = graph_changes(previous, current, old_roots, roots) if cargo_changed else set()
+                old_groups = ci_risk.declarations(previous, before, require=False)
+                current_targets = {Path(t['src_path']).relative_to(current).as_posix()
+                                   for p in after['packages'] if p['id'] in after['workspace_members']
+                                   for t in p['targets'] if t['kind'] == ['test']}
+                retired = {g['source'] for g in old_groups.values()} - {g['source'] for g in groups.values()}
+                if retired & current_targets:
+                    raise ValueError(f'test target lost its risk declarations: {sorted(retired & current_targets)}')
+                if any(is_global(path) for _, path in changes):
+                    raise SelectionError('global-input')
+                old_evidence, evidence = {}, {}
+                old_affected, _ = analyze_side(previous, base, [(s,p) for s,p in changes if s != 'A'],
+                                              before, old_groups, seeds, old_evidence, old=True)
+                affected, reverse = analyze_side(current, head, [(s,p) for s,p in changes if s != 'D'],
+                                                 after, groups, seeds, evidence, old=False)
+                for key, events in old_evidence.items():
+                    old_group = old_groups[key]
+                    survivors = [key] if key in groups else [k for k, g in groups.items()
+                        if g['consumer'] == old_group['consumer'] or g['owner_package'] == old_group['owner_package']]
+                    for survivor in survivors:
+                        current_events = evidence.setdefault(survivor, [])
+                        compiled = {(e['changed_input'], e['compiled_input']) for e in current_events if e['side'] == 'head'}
+                        current_events.extend(e if (e['changed_input'],e['compiled_input']) in compiled
+                                              else e | {'compiled_input': ''} for e in events)
+                packages = package_closure(affected | old_affected.intersection(reverse), reverse).intersection(reverse)
+                packages.update(groups[k]['consumer'] for k in evidence if k in groups)
+                return selection(False, packages, ['package-change'], decisions(groups, evidence))
+        except SelectionError as error:
+            paths = [p for _, p in changes if is_global(p)] if error.reason == 'global-input' else []
+            if error.path:
+                paths.append(error.path)
+            evidence = {key: [dict(changed_input=path, side='range', affected_consumer=g['consumer'],
+                                   reason=error.reason, compiled_input='') for path in paths]
+                        for key, g in groups.items()}
+            return selection(True, [], [error.reason], decisions(groups, evidence))
+
+
+def main():
+    base, head = parse_args(sys.argv[1:])
+    location = query(['/usr/bin/git', 'rev-parse', '--show-toplevel'], phase='diff')
+    if location.returncode:
+        raise ValueError('workspace unavailable')
+    root = Path(os.fsdecode(location.stdout.rstrip(b'\n'))).resolve()
+    try:
+        head = git(root, 'rev-parse', '--verify', '--end-of-options', head + '^{commit}').decode().strip()
+        base_ref = run(['/usr/bin/git', 'rev-parse', '--verify', '--end-of-options', base + '^{commit}'], cwd=root)
+        if base_ref.returncode == 0:
+            base = base_ref.stdout.decode().strip()
+        result = select(root, base, head)
     except SelectionError as error:
-        emit(True, set(), {error.reason})
-    except Exception:
-        emit(True, set(), {"metadata-invalid"})
+        # An unreadable candidate cannot produce an executable inventory.
+        result = selection(True, [], [error.reason], None)
+    print(json.dumps(result, separators=(',', ':'), ensure_ascii=False))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

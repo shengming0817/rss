@@ -1,3 +1,18 @@
+/* rss-ci
+[[risk_group]]
+id = "pg.projection.consumer"
+owner_package = "rss-transactional-messaging-postgres"
+namespace = "consumer"
+
+[[risk_group]]
+id = "pg.outbox.partition-head"
+owner_package = "rss-transactional-messaging-postgres"
+namespace = "partition_head"
+role = "scale"
+scale_inputs = ["src/outbox.rs", "src/outbox/", "src/outbox_admission.rs", "src/outbox_storage_probe.sql", "src/projection.rs", "src/transaction.rs", "migrations/install.sql"]
+scale_excludes = ["src/archive/", "src/dr.rs", "src/recovery/"]
+workspace_inputs = ["crates/testkit/src/containers/postgres.rs", "crates/transactional-messaging/src/outbox.rs", "crates/transactional-messaging-runtime/src/relay.rs", "crates/transactional-messaging-runtime/src/relay/", "tests/fixtures/message_fence.rs", "tests/fixtures/message_recovery.rs", "tests/postgres-integration/tests/local_projection/scale.rs", "tests/postgres-integration/tests/local_projection/claim_progress.rs"]
+*/
 use anyhow::Context;
 #[path = "local_projection/claim_progress.rs"]
 mod claim_progress;
@@ -224,23 +239,27 @@ async fn run(
     result
 }
 
-#[tokio::test]
-async fn projection_consumer() -> anyhow::Result<()> {
-    let candidate = match std::env::var("RSS_LOCAL_PROJECTION_EXAMPLE") {
-        Ok(binary) => Some(binary),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(e.into()),
-    };
-    let candidate = candidate.as_deref();
-    run(candidate, async |f, pg| {
-        tokio::time::timeout(
-            Duration::from_secs(180),
-            consume_projection(f, pg, candidate),
-        )
+mod consumer {
+    use super::*;
+
+    #[tokio::test]
+    async fn projection_consumer() -> anyhow::Result<()> {
+        let candidate = match std::env::var("RSS_LOCAL_PROJECTION_EXAMPLE") {
+            Ok(binary) => Some(binary),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let candidate = candidate.as_deref();
+        run(candidate, async |f, pg| {
+            tokio::time::timeout(
+                Duration::from_secs(180),
+                consume_projection(f, pg, candidate),
+            )
+            .await
+            .context("projection consumer behavior timed out")?
+        })
         .await
-        .context("projection consumer behavior timed out")?
-    })
-    .await
+    }
 }
 
 async fn consume_projection(
@@ -283,23 +302,27 @@ async fn receipt_matches(f: &Fixture, id: &str, domain: &str, group: &str) -> an
     assert_eq!(matched, 1);
     Ok(())
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn outbox_partition_head_scale() -> anyhow::Result<()> {
-    scale_experiment(scale::full_drain).await
-}
-#[tokio::test]
-async fn outbox_partition_head_scale_profile() -> anyhow::Result<()> {
-    scale_experiment(scale::profile_populations).await
-}
+mod partition_head {
+    use super::*;
 
-#[tokio::test]
-async fn outbox_partition_head_scale_sparse_due() -> anyhow::Result<()> {
-    scale_experiment(scale::sparse_due).await
-}
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn outbox_partition_head_scale() -> anyhow::Result<()> {
+        scale_experiment(scale::full_drain).await
+    }
+    #[tokio::test]
+    async fn outbox_partition_head_scale_profile() -> anyhow::Result<()> {
+        scale_experiment(scale::profile_populations).await
+    }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn outbox_partition_head_scale_long_prefix() -> anyhow::Result<()> {
-    scale_experiment(async |f| claim_progress::run(f, 10_000).await).await
+    #[tokio::test]
+    async fn outbox_partition_head_scale_sparse_due() -> anyhow::Result<()> {
+        scale_experiment(scale::sparse_due).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn outbox_partition_head_scale_long_prefix() -> anyhow::Result<()> {
+        scale_experiment(async |f| claim_progress::run(f, 10_000).await).await
+    }
 }
 
 async fn scale_experiment(

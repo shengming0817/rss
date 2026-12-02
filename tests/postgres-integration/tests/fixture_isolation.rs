@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "pg.fixture_isolation"
+owner_package = "testkit"
+*/
 //! Real Docker regression for network-scoped fixture identity and TLS readiness.
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;

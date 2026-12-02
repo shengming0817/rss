@@ -1,3 +1,9 @@
+/* rss-ci
+[[risk_group]]
+id = "kafka.outbox"
+owner_package = "rss-transactional-messaging-kafka"
+brokers = ["kafka"]
+*/
 #[path = "../../fixtures/message_fence.rs"]
 mod fence_fixture;
 mod support;

@@ -265,3 +265,36 @@ async fn shared_mqtt_receive_maximum_applies_to_deliveries_held_by_the_caller() 
     resource.shutdown(Duration::from_secs(3)).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_mqtt_broker_smoke() -> anyhow::Result<()> {
+    let fixture = testkit::shared_mqtt_tls().await?;
+    let clock = std::sync::Arc::new(super::support::Timer::new());
+    let store = std::sync::Arc::new(super::support::FileStore::new()?);
+    let config = super::support::config(&fixture, "smoke", vec!["smoke/events".into()])?;
+    let (publisher, mut receiver, resource) = rss_mqtt::connect(config, clock.clone(), store)?;
+    publisher
+        .wait_ready(std::time::Duration::from_secs(5))
+        .await?;
+    let outcome = publisher
+        .publish(
+            rss_mqtt::PublishRequest::new("smoke/events", b"test".to_vec())?,
+            super::support::deadline(&*clock),
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        rss_transactional_messaging::transport::PublishOutcome::Confirmed(())
+    ));
+    let delivery = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.next())
+        .await??
+        .ok_or_else(|| anyhow::anyhow!("delivery missing"))?;
+    assert_eq!(delivery.payload(), b"test");
+    delivery
+        .into_parts()
+        .1
+        .ack_after_durable_handoff(super::support::deadline(&*clock))
+        .await?;
+    resource.shutdown(std::time::Duration::from_secs(5)).await?;
+    Ok(())
+}

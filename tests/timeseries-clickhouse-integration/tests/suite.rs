@@ -1,3 +1,8 @@
+/* rss-ci
+[[risk_group]]
+id = "timeseries-clickhouse.consumer"
+owner_package = "rss-timeseries-clickhouse"
+*/
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;
