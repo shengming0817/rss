@@ -2474,6 +2474,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "identity-postgres-integration"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "rss-audit-postgres",
+ "rss-identity-core",
+ "rss-identity-postgres",
+ "rss-ledger",
+ "rss-ledger-postgres",
+ "rss-request-context",
+ "rss-transactional-messaging",
+ "rss-transactional-messaging-postgres",
+ "serde_json",
+ "sqlx",
+ "testkit",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -4,6 +4,7 @@
 resolver = "2"
 members = [
   "tests/identity-oidc-integration",
+  "tests/identity-postgres-integration",
   "crates/identity-core",
   "crates/identity-postgres",
   "crates/identity-oidc",
