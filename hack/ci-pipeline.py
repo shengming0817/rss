@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,13 +30,63 @@ ROOT = Path.cwd().resolve()
 ARTIFACTS = Path(os.environ.get('CI_ARTIFACTS', ROOT / '.local-ci-runs/current')).resolve()
 
 
-def run(command, *, env=None, capture=False):
+class BatchStartError(OSError):
+    """The batch executable never started."""
+
+
+def run_batch(command, env):
+    # nextest and the Rust launcher each forward signals to their own descendants.
+    # Keep the foreground group's signal from reaching the batch twice.
+    cancelled = None
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = signum
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        try:
+            process = subprocess.Popen(command, env=env, start_new_session=True)
+        except OSError as exc:
+            raise BatchStartError() from exc
+        while cancelled is None:
+            try:
+                code = process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                continue
+            if cancelled is None:
+                return code
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, cancelled)
+            except ProcessLookupError:
+                pass
+            try:
+                # Launcher allows 20 s to reap nextest and 30 s for labelled resource cleanup.
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+        raise KeyboardInterrupt(cancelled)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def run(command, *, env=None, capture=False, batch=False):
     started = time.monotonic()
-    result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE if capture else None)
-    print(f'ci: phase={command[0]} operation={command[1] if len(command)>1 else ""} seconds={time.monotonic()-started:.3f} exit={result.returncode}', file=sys.stderr)
-    if capture and result.returncode:
+    if batch:
+        result = subprocess.CompletedProcess(command, run_batch(command, env))
+    else:
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE if capture else None)
+    code = result.returncode
+    print(f'ci: phase={command[0]} operation={command[1] if len(command)>1 else ""} seconds={time.monotonic()-started:.3f} exit={code}', file=sys.stderr)
+    if capture and code:
         raise RuntimeError(f'command failed: {command[0]} {command[1]}')
-    return result.stdout if capture else result.returncode
+    return result.stdout if capture else code
 
 
 def semver_module():
@@ -520,6 +571,7 @@ def run_group(group, bundle, manifest, manifest_digest):
     outcomes = [dict(archive=b['archive'], role=b['role'], exit=None, fixture=None, profiles={},
                      entries=ci_evidence.planned_entries(b)) for b in batches]
     code, error, phase = 0, None, 'test-run'
+    interrupted = None
     try:
         if batches and group == 'consumer':
             phase = 'fetch'
@@ -565,14 +617,18 @@ def run_group(group, bundle, manifest, manifest_digest):
                 # Testkit rejects an empty run label before starting a container or creating a bridge.
                 batch_env['RSS_TEST_RUN_ID'] = ''
             try:
-                outcome['exit'] = run(command, env=batch_env)
-            finally:
-                # An interrupted runner may already have persisted a fixture receipt or partial test report.
+                outcome['exit'] = run(command, env=batch_env, batch=True)
+            except BatchStartError:
+                phase = 'batch-start'
+                raise
+            except (KeyboardInterrupt, OSError):
                 ci_evidence.reconcile(batch, outcome, receipt, report)
+                raise
+            ci_evidence.reconcile(batch, outcome, receipt, report)
             if not ci_evidence.batch_passed(batch, outcome):
                 code = outcome['exit'] or code or 2
-    except KeyboardInterrupt:
-        code, error = None, 'cancelled'
+    except KeyboardInterrupt as exc:
+        code, error, interrupted = None, 'cancelled', exc
     except (OSError, ValueError):
         code, error = None, phase
     profile_error = False
@@ -588,8 +644,8 @@ def run_group(group, bundle, manifest, manifest_digest):
             if problem := outcome.get(field):
                 print(f"ci: group={group} batch={i} archive={outcome['archive']} role={outcome['role']} "
                       f"{field}={problem}; see {output / 'result.json'}", file=sys.stderr)
-    if error == 'cancelled':
-        raise KeyboardInterrupt
+    if interrupted is not None:
+        raise interrupted
     fixture_summary(output, [i for i, batch in enumerate(batches) if batch['launcher']])
     return 2 if (error and code is None) or profile_error else code
 
@@ -805,8 +861,8 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(install_toolchain() if sys.argv[1:] == ['--install-toolchain'] else main())
-    except KeyboardInterrupt:
-        sys.exit(130)
+    except KeyboardInterrupt as exc:
+        sys.exit(128 + (exc.args[0] if exc.args else signal.SIGINT))
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         print(f'ci: {error}', file=sys.stderr)
         sys.exit(2)

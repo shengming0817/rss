@@ -4,7 +4,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -331,15 +334,63 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([[e['status'] for e in b['entries']] for b in result['batches']],
                          [['passed', 'unconfirmed'], ['not-run', 'not-run']])
 
+    def test_batch_signals_wait_for_receipt_before_recording_cancellation(self):
+        batch, = self.manifest['groups']['providers']
+        batch['launcher'] = True
+        self.manifest['groups']['providers'].append(batch)
+        pipeline.write(self.bundle/'manifest.json', self.manifest)
+        launcher = self.bundle/'rss-test-launcher'
+        launcher.write_text(f'#!{sys.executable}\n' + """import json, os, signal, sys, time, tomllib
+from pathlib import Path
+
+def cleanup(sig, _):
+    time.sleep(0.4)
+    report = sys.argv[sys.argv.index('--tool-config-file') + 1].removeprefix('rss:')
+    junit = tomllib.loads(Path(report).read_text())['profile']['default']['junit']['path']
+    Path(junit).write_text('<testsuites><testsuite name="sample"><testcase classname="sample" name="test"/></testsuite></testsuites>')
+    Path(os.environ['RSS_TEST_LAUNCH_RESULT']).write_text(json.dumps(dict(
+        preparation='ready', child_exit=None, execution_error='child-execution-error', cleanup='success')))
+    sys.exit(1)
+
+signal.signal(signal.SIGINT, cleanup)
+signal.signal(signal.SIGTERM, cleanup)
+print('ready', flush=True)
+time.sleep(8)
+""")
+        script = """import json, runpy, sys
+from pathlib import Path
+ci = runpy.run_path(sys.argv[1])
+bundle = Path(sys.argv[2])
+try:
+    ci['run_group']('providers', bundle, json.loads((bundle/'manifest.json').read_text()), 'digest')
+except KeyboardInterrupt as exc:
+    sys.exit(128 + exc.args[0])
+"""
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig), subprocess.Popen(
+                    [sys.executable, '-c', script, pipeline.__file__, str(self.bundle)],
+                    env=os.environ | {'CI_ARTIFACTS':str(self.root)}, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, start_new_session=True) as parent:
+                self.assertTrue(select.select([parent.stdout], [], [], 8)[0])
+                self.assertEqual(parent.stdout.readline().strip(), 'ready')
+                os.killpg(parent.pid, sig)
+                _, stderr = parent.communicate(timeout=8)
+                self.assertEqual(parent.returncode, 128 + sig, stderr)
+                result = json.loads((self.root/'results/providers/result.json').read_text())
+                current, pending = result['batches']
+                self.assertEqual(result['execution_error'], 'cancelled')
+                self.assertEqual(current['fixture']['cleanup'], 'success')
+                self.assertEqual(current['entries'][0]['status'], 'passed')
+                self.assertEqual(pending['entries'][0]['status'], 'not-run')
+
     def test_execution_start_failure_keeps_formal_result(self):
-        def run(command, **kwargs):
-            if kwargs.get('capture'): return 'rustc'
-            raise OSError('sensitive-command-text')
-        with patch.object(pipeline, 'run', run):
-            self.assertEqual(pipeline.execute(self.plan, 'unit'), 2)
+        with patch.dict(os.environ, {'PATH': str(self.root/'missing')}):
+            self.assertEqual(pipeline.run_group('unit', self.bundle, self.manifest, 'digest'), 2)
         result = json.loads((self.root / 'results/unit/result.json').read_text())
         self.assertIsNone(result['exit'])
-        self.assertEqual(result['execution_error'], 'test-run')
+        self.assertEqual(result['execution_error'], 'batch-start')
+        self.assertEqual(result['batches'][0]['entries'][0]['status'], 'not-run')
+        self.assertNotIn('junit_error', result['batches'][0])
         self.assertNotIn('sensitive', json.dumps(result))
 
     def test_complete_and_failed_groups_still_generate_report(self):
