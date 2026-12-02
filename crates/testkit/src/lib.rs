@@ -13,12 +13,13 @@ pub use wait::{await_delay, await_try};
 mod containers;
 #[cfg(feature = "containers")]
 pub use containers::{
-    BridgeNetwork, ClickHouseFixture, FixtureError, KafkaTlsFixture, KafkaTlsServerIdentity,
-    KeycloakFixture, MqttTlsFixture, NetworkAttachment, PgConnParams, PgTlsFixture,
-    PgTlsServerIdentity, RabbitFixture, RabbitTlsFixture, RedisFixture, S3ArchiveFixture,
-    bridge_network, clickhouse_tls, exclusive_kafka_tls, exclusive_mqtt_tls, exclusive_rabbitmq,
-    keycloak_tls, launch, managed_redis, postgres_tls, rabbitmq_tls, s3_tls_archive,
-    shared_kafka_tls, shared_mqtt_tls, shared_rabbitmq, timescaledb_tls,
+    BridgeNetwork, ClickHouseFixture, DedicatedPg, FixtureError, KafkaTlsFixture,
+    KafkaTlsServerIdentity, KeycloakFixture, MqttTlsFixture, NetworkAttachment, PgConnParams,
+    PgTlsFixture, PgTlsServerIdentity, RabbitFixture, RabbitTlsFixture, RedisFixture,
+    S3ArchiveFixture, bridge_network, clickhouse_tls, dedicated_postgres_tls, exclusive_kafka_tls,
+    exclusive_mqtt_tls, exclusive_rabbitmq, keycloak_tls, launch, managed_redis, postgres_tls,
+    rabbitmq_tls, s3_tls_archive, shared_kafka_tls, shared_mqtt_tls, shared_rabbitmq,
+    timescaledb_tls,
 };
 
 /// A bounded readiness probe exhausted its total deadline.

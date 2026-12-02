@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tracing::{
     Event, Subscriber,
@@ -26,11 +26,13 @@ struct Sql {
     candidates: AtomicUsize,
     transactions: AtomicUsize,
     writes: AtomicUsize,
+    pending_write: AtomicBool,
 }
 struct Observer(Arc<Sql>);
 #[derive(Default)]
 struct Observed {
     commit: bool,
+    rollback: bool,
     scan: bool,
     rows: usize,
     write: bool,
@@ -50,8 +52,8 @@ impl Visit for Observed {
             self.scan |=
                 sql.contains("fromidentity_authority.providers") && sql.contains("provider_id<=$3");
             self.commit |= sql.trim_end_matches(';') == "commit";
-            self.write |=
-                sql.contains("fromidentity_authority.tenants") && sql.contains("forupdate");
+            self.rollback |= sql.trim_end_matches(';') == "rollback";
+            self.write |= sql.starts_with("updateidentity_authority.providersset");
         }
     }
 }
@@ -65,12 +67,20 @@ impl<S: Subscriber> Layer<S> for Observer {
                 self.0.candidates.fetch_add(q.rows, Ordering::Relaxed);
                 self.0.scans.fetch_add(1, Ordering::Relaxed);
             }
-            self.0
-                .transactions
-                .fetch_add(usize::from(q.commit), Ordering::Relaxed);
-            self.0
-                .writes
-                .fetch_add(usize::from(q.write), Ordering::Relaxed);
+            // This subscriber follows one serial operation. Count the settled transaction
+            // once even when its batch updates several providers.
+            if q.write {
+                self.0.pending_write.store(true, Ordering::Relaxed);
+            }
+            if q.commit || q.rollback {
+                let wrote = self.0.pending_write.swap(false, Ordering::Relaxed);
+                if q.commit {
+                    self.0.transactions.fetch_add(1, Ordering::Relaxed);
+                    self.0
+                        .writes
+                        .fetch_add(usize::from(wrote), Ordering::Relaxed);
+                }
+            }
         }
     }
 }

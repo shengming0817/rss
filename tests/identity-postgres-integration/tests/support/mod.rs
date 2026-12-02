@@ -83,7 +83,7 @@ pub struct Fixture {
     pub store: Authority,
     pub kdf: Arc<PasswordKdf>,
     actor_secret: SessionSecret,
-    pg: Arc<testkit::PgTlsFixture>,
+    pg: Arc<testkit::DedicatedPg>,
 }
 impl Fixture {
     #[allow(
@@ -91,7 +91,7 @@ impl Fixture {
         reason = "assemble service logins and Authority in dependency order"
     )]
     async fn start(
-        pg: Arc<testkit::PgTlsFixture>,
+        pg: Arc<testkit::DedicatedPg>,
         integrity: Integrity,
         oidc: Option<Arc<dyn UpstreamOidc>>,
     ) -> Result<Self> {
@@ -264,7 +264,7 @@ pub async fn grant_ledger(c: &mut sqlx::PgConnection, trusted_roles: &'static st
     Ok(())
 }
 async fn runtime_as(
-    pg: &testkit::PgTlsFixture,
+    pg: &testkit::DedicatedPg,
     role: &str,
     timer: impl rss_request_context::ExecutionTimer + 'static,
 ) -> Result<Arc<PgRuntime>> {
@@ -295,21 +295,11 @@ pub async fn run(
     let end = tokio::time::Instant::from_std(rss_request_context::Clock::now(&TestClock))
         + Duration::from_secs(100);
     use futures::FutureExt;
-    let (pg, network) = tokio::time::timeout_at(end, async {
-        let network = testkit::bridge_network("identity-authority").await?;
-        let pg = testkit::postgres_tls(
-            testkit::NetworkAttachment {
-                network: network.name(),
-                dns_name: "identity-pg",
-            },
-            testkit::PgTlsServerIdentity::MatchingHost,
-        )
-        .await?;
-
-        anyhow::Ok((Arc::new(pg), network))
-    })
-    .await
-    .context("Identity PG provider preparation timed out")??;
+    let cleanup_budget = Duration::from_secs(15);
+    let pg = Arc::new(
+        testkit::dedicated_postgres_tls("identity-authority", "identity-pg", end, cleanup_budget)
+            .await?,
+    );
     let scenario = async {
         let f = tokio::time::timeout_at(end, Box::pin(Fixture::start(pg.clone(), integrity, oidc)))
             .await
@@ -334,7 +324,7 @@ pub async fn run(
         .await;
     let pg = Arc::try_unwrap(pg)
         .map_err(|_| anyhow::anyhow!("Identity PG fixture retained after scenario"))?;
-    let cleanup = tokio::time::timeout(Duration::from_secs(15), pg.remove_with_network(network))
+    let cleanup = tokio::time::timeout(cleanup_budget, pg.remove())
         .await
         .context("Identity PG physical cleanup timed out")
         .and_then(|r| r.context("Identity PG physical cleanup"));

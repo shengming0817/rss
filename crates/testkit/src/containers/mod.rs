@@ -156,7 +156,15 @@ async fn start_on_network<I: testcontainers::Image>(
     // the fixture. An attachment failure drops only this owned container.
     let provider = request.image().name().to_owned();
     let container = runtime::start(request).await?;
-    let mut stage = runtime::Stage::new("network-attach", &provider, 0);
+    attach(&container, attachment, &provider).await?;
+    Ok(container)
+}
+async fn attach<I: testcontainers::Image>(
+    container: &ContainerAsync<I>,
+    attachment: NetworkAttachment<'_>,
+    provider: &str,
+) -> Result<()> {
+    let mut stage = runtime::Stage::new("network-attach", provider, 0);
     let output = runtime::run_command_output(
         tokio::process::Command::new("docker").args([
             "network",
@@ -177,7 +185,7 @@ async fn start_on_network<I: testcontainers::Image>(
         output.exit_code.map(|code| code as i32),
         output.stderr.as_bytes(),
     )?;
-    Ok(container)
+    Ok(())
 }
 
 fn check_docker_output(
@@ -287,7 +295,8 @@ mod redis;
 
 pub use kafka::{KafkaTlsFixture, KafkaTlsServerIdentity, exclusive_kafka_tls, shared_kafka_tls};
 pub use postgres::{
-    PgConnParams, PgTlsFixture, PgTlsServerIdentity, postgres_tls, timescaledb_tls,
+    DedicatedPg, PgConnParams, PgTlsFixture, PgTlsServerIdentity, dedicated_postgres_tls,
+    postgres_tls, timescaledb_tls,
 };
 pub use rabbitmq::{
     RabbitFixture, RabbitTlsFixture, exclusive_rabbitmq, rabbitmq_tls, shared_rabbitmq,
