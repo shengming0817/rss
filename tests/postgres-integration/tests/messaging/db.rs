@@ -164,15 +164,18 @@ impl Db {
         };
         opts = opts.database(database);
         let owner = pool().connect_with(opts.clone()).await?;
-        sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE r5_writer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE r5_consumer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS").execute(&owner).await?;
+        sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE r5_writer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS").execute(&owner).await?;
         sqlx::raw_sql(MIGRATION_SQL).execute(&owner).await?;
         sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO r5_writer;
             GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO r5_writer;
             GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO r5_writer").execute(&owner).await?;
+        fence::provision(&owner).await?;
         let mut tx = owner.begin().await?;
+        sqlx::raw_sql("CREATE ROLE r5_consumer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS")
+            .execute(&mut *tx)
+            .await?;
         grant_consumer(&mut tx, "r5_consumer").await?;
         tx.commit().await?;
-        fence::provision(&owner).await?;
         let config = PgConfig::new(
             &p.host,
             p.port,

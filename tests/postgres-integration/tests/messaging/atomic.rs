@@ -17,6 +17,24 @@ impl Gate {
         self.resume.notified().await;
     }
 }
+async fn at_gate(
+    gate: &Gate,
+    operation: impl Future<Output = Result<(String, PgProjectionAttempt)>>,
+    observe: impl Future<Output = Result<()>>,
+) -> Result<PgProjectionAttempt> {
+    tokio::pin!(operation);
+    tokio::select! {
+        result = &mut operation => {
+            let (_, attempt) = result?;
+            anyhow::bail!("projection finished before reaching gate: {:?}", attempt.into_parts().0.status())
+        }
+        reached = tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()) => {
+            reached.context("effect did not reach gate")?;
+        }
+    }
+    let ((_, attempt), ()) = tokio::try_join!(operation, observe)?;
+    Ok(attempt)
+}
 enum Stage {
     Apply,
     AfterPublish,
@@ -85,12 +103,11 @@ async fn rollback_and_reject(db: &Db) -> Result<()> {
     )
     .await?;
     let observe = async {
-        gate.entered.notified().await;
         assert_eq!(state(db, "callback").await?, (0, None, "publishing".into()));
         gate.resume.notify_one();
         Ok::<_, anyhow::Error>(())
     };
-    let ((_, attempt), ()) = tokio::try_join!(one(&p, bound), observe)?;
+    let attempt = at_gate(&gate, one(&p, bound), observe).await?;
     let (outcome, _, cleanup) = attempt.into_parts();
     assert_eq!(outcome.status(), Status::InfrastructureTransient);
     assert!(cleanup.is_none());
@@ -124,10 +141,17 @@ async fn in_flight_effect_requires_both_live_leases() -> Result<()> {
     run(Encoding::Utf8, renew_and_lose).await
 }
 
+const EXPIRE_OUTBOX: &str = "UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id=$1";
+const EXPIRE_INBOX: &str = "UPDATE rss_transactional_messaging.inbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id=$1";
+
 async fn renew_and_lose(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     effect::table(db).await?;
-    for (id, expire) in [("renew", false), ("lost", true)] {
+    for (id, expiry) in [
+        ("renew", None),
+        ("lost-outbox", Some(EXPIRE_OUTBOX)),
+        ("lost-inbox", Some(EXPIRE_INBOX)),
+    ] {
         seed(db, id, None, bound).await?;
         let gate = Arc::new(Gate::default());
         let p = projection(
@@ -140,9 +164,8 @@ async fn renew_and_lose(db: &Db) -> Result<()> {
         )
         .await?;
         let observe = async {
-            gate.entered.notified().await;
-            if expire {
-                sqlx::query("UPDATE rss_transactional_messaging.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE message_id=$1").bind(id).execute(&db.owner).await?;
+            if let Some(query) = expiry {
+                sqlx::query(query).bind(id).execute(&db.owner).await?;
             } else {
                 let prior = leases(db, id).await?;
                 tokio::time::timeout(Duration::from_secs(8), async {
@@ -160,10 +183,10 @@ async fn renew_and_lose(db: &Db) -> Result<()> {
             gate.resume.notify_one();
             Ok::<_, anyhow::Error>(())
         };
-        let ((_, attempt), ()) = tokio::try_join!(one(&p, bound), observe)?;
+        let attempt = at_gate(&gate, one(&p, bound), observe).await?;
         let status = attempt.into_parts().0.status();
-        if expire {
-            assert_ne!(status, Status::Committed);
+        if expiry.is_some() {
+            assert_eq!(status, Status::Fenced, "{id}");
             assert_eq!(state(db, id).await?, (0, None, "publishing".into()));
         } else {
             assert_eq!(status, Status::Committed);
@@ -173,5 +196,55 @@ async fn renew_and_lose(db: &Db) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_commit_requires_fresh_ownership_before_effect_replay() -> Result<()> {
+    run(Encoding::Utf8, pending_commit).await
+}
+
+async fn pending_commit(db: &Db) -> Result<()> {
+    let bound = binding(1)?;
+    let id = "pending-commit";
+    effect::table(db).await?;
+    seed(db, id, None, bound).await?;
+    let p = projection(db, bound, Write(TerminalDisposition::Succeeded)).await?;
+    p.inject_next_projection_fault(PgTransactionFault::CommitPending, async {})?;
+    let (_, attempt) = one_with_budget(&p, bound, Duration::from_secs(1)).await?;
+    let (outcome, original, cleanup) = attempt.into_parts();
+    assert_eq!(outcome.status(), Status::CommitUnknown);
+    assert!(cleanup.is_none());
+    assert!(p.resolve(&original, deadline()?).await?.is_none());
+    assert_eq!(state(db, id).await?, (0, None, "publishing".into()));
+    let live:bool = sqlx::query_scalar("SELECT o.lease_until > clock_timestamp() AND i.lease_until > clock_timestamp()
+        FROM rss_transactional_messaging.outbox o JOIN rss_transactional_messaging.inbox i USING(tenant_id,message_id) WHERE o.message_id=$1")
+        .bind(id).fetch_one(&db.owner).await?;
+    assert!(live);
+    let validator = effect::Bound(bound);
+    let stream = p
+        .project_batch(
+            bound,
+            &validator,
+            NonZeroUsize::MIN,
+            deadline()?,
+            Duration::from_secs(1),
+        )
+        .await?;
+    tokio::pin!(stream);
+    assert!(stream.next().await.is_none());
+    let mut tx = db.owner.begin().await?;
+    for query in [EXPIRE_OUTBOX, EXPIRE_INBOX] {
+        sqlx::query(query).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    assert_eq!(
+        one(&p, bound).await?.1.into_parts().0.status(),
+        Status::Committed
+    );
+    assert_eq!(
+        state(db, id).await?,
+        (1, Some("succeeded".into()), "published".into())
+    );
     Ok(())
 }

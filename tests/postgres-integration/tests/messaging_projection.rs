@@ -60,15 +60,17 @@ async fn one<H: PgConsumerEffect<Vec<u8>>>(
     p: &PgLocalProjection<H, EphemeralKey>,
     binding: ExecutionBinding,
 ) -> Result<(String, PgProjectionAttempt)> {
+    one_with_budget(p, binding, Duration::from_secs(15)).await
+}
+
+async fn one_with_budget<H: PgConsumerEffect<Vec<u8>>>(
+    p: &PgLocalProjection<H, EphemeralKey>,
+    binding: ExecutionBinding,
+    budget: Duration,
+) -> Result<(String, PgProjectionAttempt)> {
     let validator = effect::Bound(binding);
     let stream = p
-        .project_batch(
-            binding,
-            &validator,
-            NonZeroUsize::MIN,
-            deadline()?,
-            Duration::from_secs(15),
-        )
+        .project_batch(binding, &validator, NonZeroUsize::MIN, deadline()?, budget)
         .await?;
     tokio::pin!(stream);
     let item = stream.next().await.context("missing projected source")?;

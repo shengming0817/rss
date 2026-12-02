@@ -22,25 +22,8 @@ async fn sample(db: &Db) -> Result<f64> {
     Ok(examined)
 }
 
-async fn append_hot(db: &Db, start: usize, end: usize) -> Result<()> {
-    let bodies = (start..end)
-        .map(|n| Ok(message(&format!("hot-{n}"), TENANT, Some("hot"))?.canonical_bytes()))
-        .collect::<Result<Vec<_>>>()?;
-    let mut tx = db.writer.begin().await?;
-    prepare(&mut tx, "orders", "hot").await?;
-    sqlx::query(
-        "SELECT rss_transactional_messaging.append_outbox(body,$2) FROM unnest($1::bytea[]) body",
-    )
-    .bind(bodies)
-    .bind(serde_json::json!({"trace":null,"tenant_authority":null}))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 #[tokio::test]
-async fn physical_work_tracks_eligible_heads_as_hot_successors_grow() -> Result<()> {
+async fn empty_allocators_do_not_expand_eligible_head_work() -> Result<()> {
     run(Encoding::Utf8, scenario).await
 }
 
@@ -49,13 +32,14 @@ async fn scenario(db: &Db) -> Result<()> {
         let id = format!("cold-{n}");
         seed(db, &id, Some(&id), binding(1)?).await?;
     }
-    append_hot(db, 0, 128).await?;
     let small = sample(db).await?;
-    append_hot(db, 128, 1152).await?;
+    sqlx::query("INSERT INTO rss_transactional_messaging.outbox_partitions(tenant_id,domain,partition_key,prepared_by)
+        SELECT $1::uuid,'orders','empty-'||n,pg_current_xact_id() FROM generate_series(1,2000) n")
+        .bind(TENANT).execute(&db.owner).await?;
     let large = sample(db).await?;
     anyhow::ensure!(
         large < small * 2.0 + 100.0,
-        "hot successors increased examined rows from {small} to {large}"
+        "empty allocators increased examined rows from {small} to {large}"
     );
     Ok(())
 }
