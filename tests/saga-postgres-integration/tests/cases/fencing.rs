@@ -3,7 +3,7 @@ use crate::{
     pg,
     support::*,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rss_saga::{ErrorKind, Lease, Store};
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ async fn late_completion_and_release_cannot_overwrite_successor() -> Result<()> 
             anyhow::Ok((old, successor))
         };
         let (error, (old, successor)) = tokio::try_join!(
-            async { anyhow::Ok(a.run(s, 1, &c).await.expect_err("old writer advanced")) },
+            async { anyhow::Ok(a.run(s, 1, &c).await.err().context("old writer advanced")?) },
             takeover
         )?;
         ensure!(
@@ -43,7 +43,8 @@ async fn late_completion_and_release_cannot_overwrite_successor() -> Result<()> 
         ensure!(
             b.release(&old, &c)
                 .await
-                .expect_err("released successor")
+                .err()
+                .context("released successor")?
                 .kind()
                 == ErrorKind::Fenced
         );

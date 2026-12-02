@@ -3,7 +3,7 @@ use crate::{
     pg,
     support::*,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rss_saga::*;
 use rss_saga_postgres::CloseOutcome;
 use std::sync::{Arc, OnceLock};
@@ -68,7 +68,8 @@ async fn reopened_pending_undo_uses_original_receipt_and_key() -> Result<()> {
             worker
                 .run(s, 9, &c)
                 .await
-                .expect_err("unconfirmed undo acknowledged")
+                .err()
+                .context("unconfirmed undo acknowledged")?
                 .kind()
                 == ErrorKind::EffectUnknown
         );

@@ -3,7 +3,7 @@ use crate::{
     pg,
     support::*,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rss_request_context::TenantId;
 use rss_saga::{Executor, Scope, Status};
 use std::sync::Arc;
@@ -48,7 +48,8 @@ async fn same_instance_id_isolated_by_tenant_and_direct_write_denied() -> Result
                 .bind(s.id())
                 .execute(&mut *tx)
                 .await
-                .expect_err("direct journal delete allowed");
+                .err()
+                .context("direct journal delete allowed")?;
             ensure!(err.as_database_error().and_then(|e| e.code()).as_deref() == Some("42501"));
             tx.rollback().await?;
         }

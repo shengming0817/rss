@@ -4,7 +4,7 @@ use crate::{
     pg,
     support::*,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rss_saga::{ErrorKind, Store};
 use sqlx::types::Json;
 
@@ -42,7 +42,8 @@ async fn concurrent_first_definitions_choose_one_body_without_an_orphan() -> Res
                     worker
                         .register(other, &conflicting, history_capacity()?, &c)
                         .await
-                        .expect_err("competing body accepted"),
+                        .err()
+                        .context("competing body accepted")?,
                 )
             },
             commit

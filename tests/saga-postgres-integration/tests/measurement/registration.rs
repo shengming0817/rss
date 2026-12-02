@@ -29,7 +29,10 @@ struct Plans(Arc<Mutex<Vec<String>>>);
 impl Visit for Plans {
     fn record_str(&mut self, f: &Field, v: &str) {
         if f.name() == "message" && v.contains("plan:") {
-            self.0.lock().expect("plan recorder").push(v.to_owned())
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(v.to_owned())
         }
     }
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}

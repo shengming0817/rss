@@ -85,7 +85,8 @@ async fn lost_completion_ack_reopens_the_already_committed_receipt() -> Result<(
                     worker
                         .run(s, 1, &c)
                         .await
-                        .expect_err("lost COMMIT was acknowledged"),
+                        .err()
+                        .context("lost COMMIT was acknowledged")?,
                 )
             },
             fault
