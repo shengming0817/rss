@@ -30,20 +30,18 @@ fn department_ids_are_exact_bounded_and_never_display_name_normalized() {
     clippy::cognitive_complexity,
     reason = "test fixture and ordered assertions"
 )]
-fn department_mapping_is_complete_validated_and_has_no_default_age() {
-    for seconds in [1, 300] {
-        let mapping =
-            DepartmentSnapshotClaim::new("organization_snapshot".into(), seconds).unwrap();
-        assert_eq!(mapping.claim(), "organization_snapshot");
-        assert_eq!(mapping.max_age_seconds(), seconds);
-        assert_eq!(
-            mapping.expires_at(1000, 2000, 1000, 30).unwrap(),
-            1000 + seconds
-        );
-    }
-    for seconds in [0, -1] {
-        assert!(DepartmentSnapshotClaim::new("organization_snapshot".into(), seconds).is_err());
-    }
+fn department_mapping_selects_a_validated_claim() {
+    let mapping = DepartmentSnapshotClaim::new("organization_snapshot".into()).unwrap();
+    assert_eq!(mapping.claim(), "organization_snapshot");
+    assert_eq!(
+        serde_json::to_value(&mapping).unwrap(),
+        json!({"claim":"organization_snapshot"})
+    );
+    assert_eq!(
+        serde_json::from_value::<DepartmentSnapshotClaim>(json!({"claim":"organization_snapshot"}))
+            .unwrap(),
+        mapping
+    );
     for claim in [
         "",
         "department.name",
@@ -55,28 +53,15 @@ fn department_mapping_is_complete_validated_and_has_no_default_age() {
         "preferred_username",
         "phone_number",
     ] {
-        assert!(DepartmentSnapshotClaim::new(claim.into(), 60).is_err());
+        assert!(DepartmentSnapshotClaim::new(claim.into()).is_err());
     }
     for value in [
-        json!({"claim":"organization_snapshot"}),
-        json!({"max_age_seconds":60}),
-        json!({"claim":"organization_snapshot","max_age_seconds":0}),
-        json!({"claim":"email","max_age_seconds":60}),
-        json!({"claim":"sid","max_age_seconds":60}),
-        json!({"claim":"organization_snapshot","max_age_seconds":60,"other":true}),
+        json!({}),
+        json!({"claim":"email"}),
+        json!({"claim":"organization_snapshot","other":true}),
     ] {
         assert!(serde_json::from_value::<DepartmentSnapshotClaim>(value).is_err());
     }
-    let mapping = DepartmentSnapshotClaim::new("organization_snapshot".into(), 60).unwrap();
-    assert_eq!(mapping.expires_at(1000, 1020, 1000, 30).unwrap(), 1020);
-    assert_eq!(mapping.expires_at(1000, 2000, 1500, 30).unwrap(), 1060);
-    assert_eq!(mapping.expires_at(1030, 2000, 1000, 30).unwrap(), 1090);
-    assert!(mapping.expires_at(1031, 2000, 1000, 30).is_err());
-    assert!(
-        mapping
-            .expires_at(i64::MAX - 1, i64::MAX, i64::MAX - 1, 30)
-            .is_err()
-    );
 }
 
 #[test]
@@ -99,7 +84,7 @@ fn department_mapping_cannot_reuse_extension_or_group_claims() {
                     },
                     groups,
                     department_snapshot: Some(
-                        DepartmentSnapshotClaim::new("custom".into(), 60).unwrap()
+                        DepartmentSnapshotClaim::new("custom".into()).unwrap()
                     )
                 },
             })
