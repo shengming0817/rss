@@ -808,7 +808,22 @@ pub use cases::shared::Original;
         self.assertTrue(any(groups[key]["id"] == "mqtt.examples" and any(e["changed_input"] == "crates/mqtt/src/outbox.rs" for e in rows)
                             for key, rows in events.items()))
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
-                                                                          for e in triggers)}, {"oidc.entra"})
+                                                                          for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
+
+    def test_scale_triggers_known_or_unknown_outbox_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        owner = 'crates/transactional-messaging-postgres/'
+        related = {'src/outbox.rs', 'src/new_storage_seam.rs'}
+        unrelated = {'README.md', 'src/archive/mod.rs', 'src/dr.rs', 'src/recovery/mod.rs'}
+        events = {}
+        impact.analyze_side(RSS_ROOT, 'HEAD', [('M', owner + p) for p in related | unrelated],
+                            facts, groups, set(), events, old=False)
+        actual = {e['changed_input'] for k, rows in events.items() if groups[k]['role'] == 'scale' for e in rows}
+        self.assertEqual(actual, {owner + p for p in related})
 
     def test_declared_target_move_and_exit(self):
         old = 'tests/leaf-integration/tests/provider.rs'

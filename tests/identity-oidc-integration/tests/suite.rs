@@ -10,7 +10,6 @@ id = "oidc.entra"
 owner_package = "rss-identity-oidc"
 namespace = "cases::entra"
 test_inputs = ["tests/cases/entra.rs"]
-inputs = ["src/entra.rs"]
 
 [[risk_group]]
 id = "oidc.jwks_rotation"

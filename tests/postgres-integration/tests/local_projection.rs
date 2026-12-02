@@ -10,6 +10,7 @@ owner_package = "rss-transactional-messaging-postgres"
 namespace = "partition_head"
 role = "scale"
 scale_inputs = ["src/outbox.rs", "src/outbox/", "src/outbox_admission.rs", "src/outbox_storage_probe.sql", "src/projection.rs", "src/transaction.rs", "migrations/install.sql"]
+scale_excludes = ["src/archive/", "src/dr.rs", "src/recovery/"]
 workspace_inputs = ["crates/testkit/src/containers/postgres.rs", "crates/transactional-messaging/src/outbox.rs", "crates/transactional-messaging-runtime/src/relay.rs", "crates/transactional-messaging-runtime/src/relay/", "tests/fixtures/message_fence.rs", "tests/fixtures/message_recovery.rs", "tests/postgres-integration/tests/local_projection/scale.rs", "tests/postgres-integration/tests/local_projection/claim_progress.rs"]
 */
 use anyhow::Context;

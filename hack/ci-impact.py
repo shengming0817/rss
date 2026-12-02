@@ -485,6 +485,13 @@ def decisions(groups, evidence):
 
 def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old):
     roots, reverse, macros = workspace_graph(root, facts)
+    package_paths = {name: path for path, name in roots}
+    readmes = {str(package_paths[p['name']] / p['readme']) for p in facts['packages']
+               if p['id'] in facts['workspace_members'] and p.get('readme')}
+    explicit = {key: [(path, 'workspace-input') for _, path in changes
+                      if ci_risk.hits(path, group['workspace_inputs'])]
+                for key, group in groups.items()}
+    named = {path for matches in explicit.values() for path, _ in matches}
     inputs = {}
     fixtures = {path for _, path in changes if path.startswith('tests/fixtures/')}
     check_fixture_aliases(root, revision, fixtures)
@@ -497,19 +504,23 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
         else:
             package = owner(path, roots)
             if package is None:
+                if path in named:
+                    continue
                 raise SelectionError('unowned-deletion' if status == 'D' else 'unknown-path')
             inputs.setdefault(package, []).append((path, '', status))
     for package in seeds:
         inputs.setdefault(package, []).extend((path, '', status) for status, path in changes
                                                if path in ('Cargo.toml', 'Cargo.lock'))
     affected = package_closure(set(inputs) | seeds, reverse)
-    trees = {}
-    private = [rule for g in groups.values() for rule in g['inputs']]
-    test_inputs = [rule for g in groups.values() for rule in g['test_inputs']]
+    trees, private, modules = {}, {}, {}
     targets = {g['source'] for g in groups.values()}
+    for group in groups.values():
+        profile = (group['consumer'], group['default'], tuple(group['features']))
+        private.setdefault(profile, []).extend(group['inputs'])
+        modules.setdefault((profile, group['binary']), []).extend(group['test_inputs'])
     for key, group in groups.items():
         consumer = group['consumer']
-        if consumer not in affected:
+        if not explicit[key] and consumer not in affected:
             continue
         profile = (consumer, group['default'], tuple(group['features']))
         if profile not in trees:
@@ -517,36 +528,39 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
         tree = trees[profile]
         if group['owner_package'] not in tree:
             raise ValueError(f'{key}: production owner absent from consumer profile')
+        matches = [(path, reason, '') for path, reason in explicit[key]]
         for package in inputs.keys() & tree.keys():
-            package_path = next(p for p, n in roots if n == package)
             for path, reader, status in inputs[package]:
                 reason, compiled = 'shared-or-unmapped', ''
-                if path in targets:
-                    if path != group['source']:
-                        continue
+                if ci_risk.hits(path, group['scale_inputs']):
+                    reason = 'scale-input'
+                elif group['role'] == 'scale' and (path in readmes or ci_risk.hits(path, group['scale_excludes'])):
+                    continue
+                elif path == group['source']:
                     reason = 'test-target'
-                elif ci_risk.hits(path, test_inputs):
-                    if not ci_risk.hits(path, group['test_inputs']):
-                        continue
+                elif ci_risk.hits(path, group['test_inputs']):
                     reason = 'test-module'
-                elif ci_risk.hits(path, private):
+                elif path in targets:
+                    reason, compiled = 'possible-target-reader', path if status != 'D' else ''
+                elif ci_risk.hits(path, modules[profile, group['binary']]):
+                    continue
+                elif ci_risk.hits(path, private[profile]):
                     if not ci_risk.hits(path, group['inputs']):
                         continue
                     reason = 'private-production'
                 elif reader and consumer == package:
                     reason = 'fixture-reader'
-                    if status == 'M' and reader.startswith(str(package_path / 'tests') + '/'):
+                    if status == 'M' and reader.startswith(str(package_paths[package] / 'tests') + '/'):
                         compiled = reader
-                elif consumer == package and path.startswith(str(package_path / 'tests') + '/'):
-                    reason = 'test-support'
-                    if status != 'D':
-                        compiled = path
-                if ci_risk.hits(path, group['scale_inputs']):
-                    reason, compiled = 'scale-input', ''
-                event = dict(changed_input=path, side='base' if old else 'head', affected_consumer=consumer,
-                             reason=reason, compiled_input=compiled)
-                if event not in evidence.setdefault(key, []):
-                    evidence[key].append(event)
+                elif consumer == package and path.startswith(str(package_paths[package] / 'tests') + '/'):
+                    reason, compiled = 'test-support', path if status != 'D' else ''
+                matches.append((path, reason, compiled))
+        for path, reason, compiled in sorted(set(matches)):
+            event = dict(changed_input=path, side='base' if old else 'head', affected_consumer=consumer,
+                         reason=reason, compiled_input=compiled)
+            evidence.setdefault(key, []).append(event)
+        if matches:
+            affected.add(consumer)
     return affected, reverse
 
 

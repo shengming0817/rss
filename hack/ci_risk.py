@@ -39,7 +39,7 @@ def declarations(root, metadata, *, require=True):
                 raise ValueError(f'{source}: invalid risk header')
             for row in data['risk_group']:
                 allowed = {'id', 'owner_package', 'namespace', 'inputs', 'workspace_inputs',
-                           'scale_inputs', 'test_inputs', 'role', 'features', 'no_default_features', 'brokers'}
+                           'scale_inputs', 'scale_excludes', 'test_inputs', 'role', 'features', 'no_default_features', 'brokers'}
                 if not isinstance(row, dict) or row.keys() - allowed:
                     raise ValueError(f'{source}: unknown risk field')
                 identity, owner = row['id'], row['owner_package']
@@ -62,10 +62,12 @@ def declarations(root, metadata, *, require=True):
                 groups[key] = dict(id=identity, owner_package=owner, consumer=package, binary=target['name'],
                     source=source.as_posix(), role=role, namespace=namespace, features=features, default=default,
                     inputs=paths(row.get('inputs', []), owner_root),
-                    scale_inputs=paths(row.get('scale_inputs', []), owner_root) +
-                                 paths(row.get('workspace_inputs', []), PurePosixPath()),
+                    scale_inputs=paths(row.get('scale_inputs', []), owner_root),
+                    scale_excludes=paths(row.get('scale_excludes', []), owner_root),
+                    workspace_inputs=paths(row.get('workspace_inputs', []), PurePosixPath()),
                     test_inputs=paths(row.get('test_inputs', []), consumer_root), brokers=brokers)
-                for rule in groups[key]['inputs'] + groups[key]['test_inputs'] + groups[key]['scale_inputs']:
+                for rule in (rule for field in ('inputs','test_inputs','scale_inputs','scale_excludes','workspace_inputs')
+                             for rule in groups[key][field]):
                     if not (root / rule).exists() or (rule.endswith('/') != (root / rule).is_dir()):
                         raise ValueError(f'{source}: stale input rule {rule}')
     return groups
