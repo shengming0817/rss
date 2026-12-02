@@ -155,10 +155,13 @@ JSON result reports committed samples per second, elapsed time, small-write p99,
 process RSS and effective limits. For example, substitute the accepted baseline SHA and host:
 
 ```sh
-CI_MEASUREMENT='{"baseline":"<sha>","load":{"pairs":64,"large_samples":256,"concurrency":8},"configuration":{"host":"<host>","connections":2,"prepare_batches":4,"hold_ms":100}}' \
-  make ci CI_PART=tests CI_FILTER='binary(=pg_storage) and test(=measurement::mixed_write_load)'
+export CI_MEASUREMENT='{"baseline":"<sha>","load":{"pairs":64,"large_samples":256,"concurrency":8},"configuration":{"host":"<host>","connections":2,"prepare_batches":4,"hold_ms":100}}'
+python3 hack/timeseries-write-comparison.py --candidate HEAD --harness HEAD \
+  --output .local-ci-runs/write-comparison.json
 ```
 
+The comparison extracts both committed workspaces, overlays the pinned test harness on each,
+checks external dependency pins, and records both library revisions, the harness revision and results.
 Optional `configuration.prepare_bytes` overrides the adapter's minimum preparation budget.
 A run accepts at most 262,144 samples. Ordinary test runs skip this measurement.
 

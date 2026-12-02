@@ -73,25 +73,62 @@ async fn incomplete_partition_rolls_back_the_batch_and_sample_identities() -> an
 
 #[tokio::test]
 async fn waiting_writer_observes_committed_retirement() -> anyhow::Result<()> {
-    let f = postgres("pg-ts-retire").await?;
+    let f =
+        Fixture::with_connections("pg-ts-retire", StorageProfile::PostgreSQL, limits()?, 3).await?;
     let d = definition(TENANT)?;
     f.register(&d).await?;
+    let register = |version| -> anyhow::Result<_> {
+        let mut spec = d.spec().clone();
+        spec.version = version;
+        Ok(Authorized::<DefinitionMutation>::verify(
+            &authority(TENANT)?,
+            DefinitionMutation::Register {
+                definition: Definition::new(spec)?,
+                expected_latest: Some(d.digest()?),
+            },
+        )?)
+    };
+    let (v2, v3) = (register(2)?, register(3)?);
+    let cutoff = deadline()?;
+    let (a, b) = tokio::join!(f.store.change(&v2, cutoff), f.store.change(&v3, cutoff));
+    assert!(matches!(
+        (a, b),
+        (Ok(Outcome::Accepted(_)), Err(Error::Conflict))
+            | (Err(Error::Conflict), Ok(Outcome::Accepted(_)))
+    ));
     let original = batch("before", vec![sample(&d, "seed", 1, 1)?])?;
     confirmed(f.write(&original).await?)?;
-    let mut retire = f.admin.begin().await?;
-    sqlx::query(
-        "UPDATE rss_timeseries.definitions SET retired=true WHERE tenant_id=$1::text::uuid",
-    )
-    .bind(TENANT)
-    .execute(&mut *retire)
-    .await?;
+    let mut gate = f.admin.begin().await?;
+    sqlx::query("SELECT 1 FROM rss_timeseries.definitions WHERE version=1 FOR UPDATE")
+        .execute(&mut *gate)
+        .await?;
+    let retire = Authorized::<DefinitionMutation>::verify(
+        &authority(TENANT)?,
+        DefinitionMutation::Retire {
+            id: DefinitionId {
+                scope: d.spec().scope.clone(),
+                key: d.spec().key.clone(),
+                version: NonZeroU64::MIN,
+            },
+            expected: d.digest()?,
+        },
+    )?;
     let b = batch("after", vec![sample(&d, "new", 2, 2)?])?;
-    let release = async {
+    let writer = async {
+        f.pid_waiting("transactionid", "%put_definition%").await?;
+        anyhow::Ok(f.write(&b).await)
+    };
+    let unlock = async {
         f.pid_waiting("transactionid", "%admit_batch%").await?;
-        retire.commit().await?;
+        gate.commit().await?;
         anyhow::Ok(())
     };
-    let (result, ()) = tokio::try_join!(async { anyhow::Ok(f.write(&b).await) }, release)?;
+    let (retired, result, ()) = tokio::try_join!(
+        async { anyhow::Ok(confirmed(f.store.change(&retire, deadline()?).await?)?) },
+        writer,
+        unlock
+    )?;
+    assert_eq!(retired.state, DefinitionState::Retired);
     assert_eq!(result.err(), Some(Error::Retired));
     assert!(matches!(f.write(&original).await?, Outcome::Replay(_)));
     assert_eq!(f.count().await?, 1);

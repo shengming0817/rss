@@ -71,13 +71,17 @@ CREATE TABLE rss_timeseries.summaries (
  delete_from bigint NOT NULL CHECK(delete_from BETWEEN lower(impact) AND hi),
  gap_sensitive boolean NOT NULL CHECK(NOT gap_sensitive OR delete_from<lo),
  dirty boolean NOT NULL DEFAULT false, data bytea NOT NULL,
- -- Bit width of the positive dependency length, 1..63; each band has a finite upper bound.
- span_band integer GENERATED ALWAYS AS (length(ltrim((hi-lower(impact))::bit(64)::text,'0'))) STORED,
+ -- Smallest aligned power-of-two cell containing both inclusive endpoints.
+ -- Every non-singleton interval crosses its cell's midpoint.
+ split_bits integer GENERATED ALWAYS AS (length(ltrim((lower(impact) # (hi-1))::bit(64)::text,'0'))) STORED,
+ impact_lo bigint GENERATED ALWAYS AS (lower(impact)) STORED,
  PRIMARY KEY(tenant_id,namespace,spec_digest,lo)
 );
 CREATE INDEX summaries_semantics ON rss_timeseries.summaries(tenant_id,namespace,semantics,lo,hi DESC) WHERE NOT dirty;
 CREATE INDEX summaries_stream_end ON rss_timeseries.summaries
- (tenant_id,namespace,source,generation,series_digest,span_band,hi) WHERE NOT dirty;
+ (tenant_id,namespace,source,generation,series_digest,split_bits,hi) WHERE NOT dirty;
+CREATE INDEX summaries_stream_start ON rss_timeseries.summaries
+ (tenant_id,namespace,source,generation,series_digest,split_bits,impact_lo) WHERE NOT dirty;
 CREATE INDEX summaries_impact ON rss_timeseries.summaries USING gist (impact) WHERE NOT dirty;
 DO $$ DECLARE n text; BEGIN
  FOREACH n IN ARRAY ARRAY['namespaces','fences','plans','summary_ranges','summaries'] LOOP

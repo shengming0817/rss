@@ -159,8 +159,46 @@ async fn delete_while_refresh_is_in_flight_fences_its_old_revision() -> anyhow::
     assert_eq!(count, 0);
     complete_after(&f.store, &req, None).await?;
     assert!(matches!(
-        aggregate(&f.store, sp, 0, 10).await?.buckets[0].value,
+        aggregate(&f.store, sp.clone(), 0, 10).await?.buckets[0].value,
         AggregateValue::Missing
     ));
+    let physical = || {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT sum(total)::text FROM rss_timeseries.gauge_10",
+        )
+        .fetch_one(&f.admin)
+    };
+    assert_eq!(physical().await?, None);
+    complete(
+        &f.store,
+        plan(
+            "restore",
+            MaintenanceAction::Restore {
+                selection: sp.selection(),
+                window: window(0, 10)?,
+                deletion_fence: id("delete")?,
+            },
+            1,
+        )?,
+    )
+    .await?;
+    complete(
+        &f.store,
+        plan(
+            "restored-refresh",
+            MaintenanceAction::Recompute {
+                spec: sp.clone(),
+                window: window(0, 10)?,
+            },
+            2,
+        )?,
+    )
+    .await?;
+    assert_eq!(physical().await?.as_deref(), Some("11"));
+    let page = aggregate(&f.store, sp, 0, 10).await?;
+    assert_eq!(page.refreshed_through, Some(Timestamp::new(10)?));
+    assert!(
+        matches!(page.buckets[0].value, AggregateValue::Mean { sum: Sum::U128(11), count } if count.get()==1)
+    );
     Ok(())
 }

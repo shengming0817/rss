@@ -85,30 +85,37 @@ BEGIN
    INSERT INTO rss_timeseries.samples(tenant_id,namespace,source,generation,sample_id,observed_at,sequence,series_digest,key,version,subject,resource,raw,received_at)
    SELECT t,n,s,g,id,at_time,(j->>'sequence')::numeric,series_hash,key,version,j#>>'{series,subject}',j#>>'{series,resource}',raw,(SELECT micros FROM admission_time)
    FROM admitted JOIN identities ON sample_id=id RETURNING sample_id
-  ), affected AS MATERIALIZED (
-   SELECT series_hash,range_agg(int8range(at_time,at_time+1,'[)')) AS changes
-   FROM admitted GROUP BY series_hash
-  ), bands(series_hash,changes,band) AS (
-   -- FORCE RLS prevents pushing range overlap into GiST. Visit only occupied
-   -- length bands by seeking the next index key, including when a series has no summaries.
-   SELECT series_hash,changes,0 FROM affected
+  ), levels(series_hash,bits) AS (
+   -- Seek only occupied tree levels in this stream's clean summaries (0..63).
+   SELECT DISTINCT series_hash,-1 FROM admitted
    UNION ALL
-   SELECT b.series_hash,b.changes,next.span_band FROM bands b CROSS JOIN LATERAL (
-    SELECT m.span_band FROM rss_timeseries.summaries m
-    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,b.series_hash)
-      AND NOT m.dirty AND m.span_band>b.band ORDER BY m.span_band LIMIT 1
-   ) next
+   SELECT l.series_hash,child.split_bits FROM levels l CROSS JOIN LATERAL (
+    SELECT m.split_bits FROM ONLY rss_timeseries.summaries m
+    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,l.series_hash)
+      AND NOT m.dirty AND m.split_bits>l.bits ORDER BY m.split_bits LIMIT 1
+   ) child
+  ), probes AS MATERIALIZED (
+   -- Within a cell every stored interval crosses the midpoint. The nearest
+   -- changed point on each side therefore represents all changes on that side.
+   SELECT l.series_hash,l.bits,x.at_time >> l.bits AS cell,
+    max(x.at_time) FILTER (WHERE side.is_left) AS left_at,
+    min(x.at_time) FILTER (WHERE NOT side.is_left) AS right_at
+   FROM levels l JOIN admitted x ON x.series_hash=l.series_hash
+   CROSS JOIN LATERAL (SELECT l.bits=0 OR ((x.at_time >> greatest(l.bits-1,0)) & 1)=0 AS is_left) side
+   WHERE l.bits>=0 GROUP BY l.series_hash,l.bits,(x.at_time >> l.bits)
   ), dirtied AS (
-   UPDATE rss_timeseries.summaries target SET dirty=true
-   FROM bands a CROSS JOIN LATERAL unnest(a.changes) w(r)
-   CROSS JOIN LATERAL (
-    SELECT m.ctid FROM rss_timeseries.summaries m
-    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest)=(t,n,s,g,a.series_hash)
-      AND a.band>0 AND NOT m.dirty AND m.span_band=a.band AND m.hi>lower(w.r)
-      AND m.hi<=upper(w.r)-1+least(9223372036854775807 >> (63-a.band),9223372036854775807-(upper(w.r)-1))
-      AND m.impact && w.r
-    -- Keep the index probe parameterized by this disjoint range.
-    OFFSET 0
+   UPDATE ONLY rss_timeseries.summaries target SET dirty=true
+   FROM probes p CROSS JOIN LATERAL (
+    -- Scalar endpoint comparisons can enter a B-tree scan under FORCE RLS.
+    SELECT m.ctid FROM ONLY rss_timeseries.summaries m
+    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest,m.split_bits)=(t,n,s,g,p.series_hash,p.bits)
+      AND NOT m.dirty AND m.impact_lo BETWEEN (p.cell << p.bits) AND p.left_at
+    UNION ALL
+    SELECT m.ctid FROM ONLY rss_timeseries.summaries m
+    WHERE (m.tenant_id,m.namespace,m.source,m.generation,m.series_digest,m.split_bits)=(t,n,s,g,p.series_hash,p.bits)
+      AND NOT m.dirty AND m.hi>p.right_at
+      AND m.hi<=CASE WHEN p.cell=(9223372036854775807 >> p.bits) THEN 9223372036854775807
+                     ELSE (p.cell+1) << p.bits END
    ) candidates WHERE target.ctid=candidates.ctid
   )
   SELECT r.error_code,(SELECT count(*) FROM samples),(SELECT micros FROM admission_time),b.raw,b.digest

@@ -21,7 +21,7 @@ test_inputs = ["tests/capacity/"]
 id = "pg.isolation"
 owner_package = "rss-timeseries-postgres"
 namespace = "isolation"
-inputs = ["src/probe.rs", "src/probe.sql", "src/catalog.sql"]
+inputs = ["src/read.rs", "src/read/query.rs", "src/probe.rs", "src/probe.sql", "src/catalog.sql"]
 test_inputs = ["tests/isolation/"]
 [[risk_group]]
 id = "pg.pages"
@@ -39,7 +39,7 @@ test_inputs = ["tests/rollup/"]
 id = "pg.lifecycle"
 owner_package = "rss-timeseries-postgres"
 namespace = "lifecycle"
-inputs = ["src/maintain/prune.rs"]
+inputs = ["src/read.rs", "src/read/query.rs", "src/maintain/prune.rs"]
 test_inputs = ["tests/lifecycle/"]
 [[risk_group]]
 id = "pg.scale-expiry"

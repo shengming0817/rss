@@ -44,5 +44,9 @@ async fn new_chunks_remain_private_and_parent_reads_follow_the_tenant() -> anyho
         .execute(&f.admin)
         .await?;
     f.reopen().await?;
+    sqlx::query("CREATE TABLE public.extra_summary () INHERITS (rss_timeseries.summaries)")
+        .execute(&f.admin)
+        .await?;
+    assert!(matches!(f.reopen().await, Err(Error::Invariant)));
     Ok(())
 }

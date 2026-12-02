@@ -164,17 +164,6 @@ async fn dirty_rollups_and_replay_guarantees_block_physical_reclamation() -> any
     assert!(
         matches!(aggregate(&f.store,sp,0,10).await?.buckets[0].value,AggregateValue::Mean{sum:Sum::U128(17),count} if count.get()==3)
     );
-    complete(
-        &f.store,
-        plan(
-            "close",
-            MaintenanceAction::CloseStream {
-                stream: b.stream().clone(),
-            },
-            1,
-        )?,
-    )
-    .await?;
     let expiry = plan(
         "expire",
         MaintenanceAction::ExpireReceipts {
@@ -193,6 +182,30 @@ async fn dirty_rollups_and_replay_guarantees_block_physical_reclamation() -> any
         .execute(&f.admin)
         .await?;
     complete(&f.store, expiry).await?;
+    let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&b)?)?;
+    assert!(matches!(
+        f.store.receipt(&q, deadline()?).await?,
+        Lookup::Expired
+    ));
+    let changed = batch("original", vec![sample(&d, "different", 22, 9)?])?;
+    let wrong = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&changed)?)?;
+    assert_eq!(
+        f.store.receipt(&wrong, deadline()?).await.err(),
+        Some(Error::Conflict)
+    );
+    assert_eq!(f.write(&b).await.err(), Some(Error::HistoryExpired));
+    assert_eq!(f.write(&changed).await.err(), Some(Error::Conflict));
+    complete(
+        &f.store,
+        plan(
+            "close",
+            MaintenanceAction::CloseStream {
+                stream: b.stream().clone(),
+            },
+            1,
+        )?,
+    )
+    .await?;
     let reclaim = plan(
         "reclaim",
         MaintenanceAction::Reclaim {
@@ -219,5 +232,56 @@ async fn dirty_rollups_and_replay_guarantees_block_physical_reclamation() -> any
             .err(),
         Some(Error::HistoryExpired)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_fence_serializes_the_first_write_of_a_new_stream() -> anyhow::Result<()> {
+    let f = Fixture::with_connections(
+        "pg-ts-first-stream",
+        StorageProfile::PostgreSQL,
+        limits()?,
+        2,
+    )
+    .await?;
+    let d = definition(TENANT)?;
+    f.register(&d).await?;
+    confirmed(
+        f.write(&batch("seed", vec![sample(&d, "old", 80, 1)?])?)
+            .await?,
+    )?;
+    let mut input = sample(&d, "new", 2, 2)?.input().clone();
+    input.stream = Stream::new(d.spec().scope.clone(), id("new-source")?, id("first")?);
+    let first = batch("first", vec![Sample::new(input)?])?;
+    let mut gate = f.admin.begin().await?;
+    sqlx::query("LOCK TABLE rss_timeseries.fences IN SHARE MODE")
+        .execute(&mut *gate)
+        .await?;
+    let action = plan(
+        "resource-fence",
+        MaintenanceAction::Delete {
+            selection: query(&d, QueryMode::History, 1)?.selection().clone(),
+            window: window(0, 10)?,
+            restore_until: Timestamp::new(i64::MAX)?,
+        },
+        1,
+    )?;
+    let writer = async {
+        f.pid_waiting("relation", "%put_fence%").await?;
+        anyhow::Ok(f.write(&first).await)
+    };
+    let release = async {
+        f.pid_waiting("transactionid", "%admit_batch%").await?;
+        gate.commit().await?;
+        anyhow::Ok(())
+    };
+    let ((), result, ()) = tokio::try_join!(complete(&f.store, action), writer, release)?;
+    assert_eq!(result.err(), Some(Error::HistoryExpired));
+    assert_eq!(f.count().await?, 1);
+    let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&first)?)?;
+    assert!(matches!(
+        f.store.receipt(&q, deadline()?).await?,
+        Lookup::NotVisible
+    ));
     Ok(())
 }

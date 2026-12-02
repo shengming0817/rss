@@ -32,5 +32,9 @@ async fn a_reused_backend_enforces_rls_and_readmission_checks_partitions() -> an
         .execute(&f.admin)
         .await?;
     f.reopen().await?;
+    sqlx::query("CREATE TABLE public.extra_summary () INHERITS (rss_timeseries.summaries)")
+        .execute(&f.admin)
+        .await?;
+    assert!(matches!(f.reopen().await, Err(Error::Invariant)));
     Ok(())
 }

@@ -8,37 +8,59 @@ async fn lost_commit_ack_recovers_exact_receipt_on_new_connection() -> anyhow::R
     let b = batch("original", vec![sample(&d, "a", 1, 77)?])?;
     // PostgreSQL 17 syncrep.c: SyncRep waits after local WAL commit. Terminating
     // precisely here suppresses the acknowledgement without undoing that commit.
+    sqlx::query("CREATE TABLE public.ack_probe (n integer)")
+        .execute(&f.admin)
+        .await?;
     sqlx::query("ALTER SYSTEM SET synchronous_standby_names = 'missing_fixture_standby'")
         .execute(&f.admin)
         .await?;
     sqlx::query("SELECT pg_reload_conf()")
         .execute(&f.admin)
         .await?;
-    let mut runtime = f.pool.acquire().await?;
-    testkit::await_try(Duration::from_secs(5), async || {
-        let names: String = sqlx::query_scalar("SHOW synchronous_standby_names")
-            .fetch_one(&mut *runtime)
-            .await?;
-        anyhow::Ok((names == "missing_fixture_standby").then_some(()))
-    })
-    .await?;
-    drop(runtime);
-    let interrupt = async {
-        let pid = f.pid_waiting("SyncRep", "COMMIT%").await?;
-        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1,5000)")
-            .bind(pid)
-            .fetch_one(&f.admin)
-            .await?;
-        anyhow::ensure!(terminated, "target commit backend did not terminate");
-        sqlx::query("ALTER SYSTEM RESET synchronous_standby_names")
-            .execute(&f.admin)
-            .await?;
-        sqlx::query("SELECT pg_reload_conf()")
-            .execute(&f.admin)
-            .await?;
-        anyhow::Ok(())
+    let (finished, mut stop) = tokio::sync::oneshot::channel();
+    // A committed WAL-writing probe establishes checkpointer readiness. SHOW
+    // alone can see a new setting before the replication queue starts waiting.
+    let probe = async {
+        let mut lease = f.admin.acquire().await?;
+        loop {
+            sqlx::query("INSERT INTO public.ack_probe VALUES (1)")
+                .execute(&mut *lease)
+                .await?;
+            if stop.try_recv().is_ok() {
+                return anyhow::Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
     };
-    let (out, ()) = tokio::try_join!(async { anyhow::Ok(f.write(&b).await?) }, interrupt)?;
+    let fault = async {
+        f.pid_waiting("SyncRep", "INSERT INTO public.ack_probe%")
+            .await?;
+        let interrupt = async {
+            let pid = f.pid_waiting("SyncRep", "COMMIT%").await?;
+            let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1,5000)")
+                .bind(pid)
+                .fetch_one(&f.admin)
+                .await?;
+            anyhow::ensure!(terminated, "target commit backend did not terminate");
+            finished
+                .send(())
+                .map_err(|_| anyhow::anyhow!("replication probe ended early"))?;
+            sqlx::query("ALTER SYSTEM RESET synchronous_standby_names")
+                .execute(&f.admin)
+                .await?;
+            sqlx::query("SELECT pg_reload_conf()")
+                .execute(&f.admin)
+                .await?;
+            anyhow::Ok(())
+        };
+        let (out, ()) = tokio::try_join!(async { anyhow::Ok(f.write(&b).await?) }, interrupt)?;
+        anyhow::Ok(out)
+    };
+    // The probe returns only after the shared replication wait has been cleared.
+    let ((), out) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(probe, fault)
+    })
+    .await??;
     assert!(matches!(out, Outcome::Unknown));
     let reopened = f.reopen().await?;
     let q = Authorized::<ReceiptQuery>::verify(&authority(TENANT)?, receipt_query(&b)?)?;
