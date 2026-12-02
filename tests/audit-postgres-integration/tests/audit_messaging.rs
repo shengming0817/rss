@@ -1,0 +1,172 @@
+/* rss-ci
+[[risk_group]]
+id = "audit.messaging"
+owner_package = "rss-audit-postgres"
+no_default_features = true
+features = ["messaging"]
+inputs = ["src/messaging.rs"]
+
+[[risk_group]]
+id = "audit.messaging"
+owner_package = "rss-audit-postgres"
+no_default_features = true
+features = ["ledger","messaging"]
+inputs = ["src/messaging.rs"]
+*/
+#[path = "../../fixtures/pg_roles.rs"]
+pub mod pg;
+#[path = "../../fixtures/pg_clock.rs"]
+pub mod pg_clock;
+pub mod support;
+#[path = "../../fixtures/pg_message_owner.rs"]
+pub mod message_owner;
+
+use message_owner::{deadline,execution};
+use rss_audit_core::PreparedAuditV1;
+use rss_audit_postgres::{Integrity,PgAudit};
+use rss_contract::{Timepoint,ContractId,ContractVersion,SchemaDigest};
+use rss_request_context::TenantId;
+use rss_transactional_messaging::{inbox::{ConsumerGroup,IdempotencyDisposition,InboxStore},message::*,
+    policy::{LeaseRenewalPolicy,OperationDeadline},transaction::*,observability::TransactionalMessagingTransactionStatus as Status};
+use rss_transactional_messaging_postgres::*;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+struct Effect {
+    capacity: rss_audit_postgres::WriteBudget,
+    integrity: Integrity,
+    request: PreparedAuditV1,
+    reject: bool,
+}
+impl PgConsumerEffect<Vec<u8>> for Effect {
+    async fn apply(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        _: &MessageEnvelope<Vec<u8>>,
+        _: OperationDeadline,
+    ) -> Result<TerminalDisposition, PgConsumerEffectFailure> {
+        rss_audit_postgres::lock_head_in(tx, &self.integrity)
+            .await
+            .map_err(PgConsumerEffectFailure::infrastructure)?;
+        self.capacity
+            .append_in(tx, &self.integrity, &self.request)
+            .await
+            .map_err(PgConsumerEffectFailure::infrastructure)?;
+        let id = self.request.identity().event_id().as_str().to_owned();
+        tx.with_connection(move |c| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO public.business_changes VALUES ($1)")
+                    .bind(id)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(PgConsumerEffectFailure::infrastructure)?;
+        if self.reject {
+            Err(PgConsumerEffectFailure::infrastructure(
+                std::io::Error::other("fixture business rejection"),
+            ))
+        } else {
+            Ok(TerminalDisposition::Succeeded)
+        }
+    }
+}
+struct Validator;
+impl IngressValidator<Vec<u8>> for Validator {
+    fn validate(
+        &self,
+        challenge: IngressChallenge<'_, Vec<u8>>,
+    ) -> Result<VerifiedIngress, EnvelopeValidationFailure> {
+        // Explicit fixture authority; production source authentication remains host-owned.
+        Ok(challenge
+            .verified(execution().map_err(|_| EnvelopeValidationFailure::MalformedIdentity)?))
+    }
+}
+fn message(id: &str, payload: Vec<u8>) -> anyhow::Result<MessageEnvelope<Vec<u8>>> {
+    Ok(MessageEnvelope::new(
+        MessageId::parse(id)?,
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                TenantId::parse(pg::TENANT)?,
+                Timepoint::try_from(1_i64)?,
+                MessagingDomain::parse("audit-test")?,
+                MessageRoute::parse("recorded")?,
+                ContractIdentity::new(
+                    ContractId::parse("audit-fixture.recorded")?,
+                    ContractVersion::from_major(1)?,
+                    SchemaDigest::parse(&format!("sha256:{}", "a".repeat(64)))?,
+                ),
+            ),
+            MessageMetadataExtensions::default(),
+        ),
+        payload,
+    ))
+}
+
+
+async fn claim_inbox(
+    inbox: &PgInboxStore,
+    binding: &VerifiedConsumerBinding,
+) -> anyhow::Result<IdempotencyDisposition<PgInboxClaim>> {
+    let permit = inbox
+        .reserve_claim(binding.execution(), binding.identity(), deadline()?)?
+        .acquire()
+        .await?;
+    Ok(inbox.claim(permit).await?)
+}
+
+
+#[tokio::test]
+async fn original_receipt_and_audit_share_commit_rollback_and_unknown_recovery() -> anyhow::Result<()> {
+    #[cfg(feature="ledger")]
+    let (schemas,integrity)=(&[support::AUDIT,support::LEDGER][..],support::integrity()?);
+    #[cfg(not(feature="ledger"))]
+    let (schemas,integrity)=(&[support::AUDIT][..],Integrity::Plain);
+    pg::prove_with(schemas,message_owner::install,async |db| {
+        let cancel=CancellationToken::new();
+        let c=support::control(&cancel)?;
+        let store=PgAudit::new(db.writer.clone(),integrity.clone(),support::budget()?,&c).await?;
+        let runtime=message_owner::connect(db).await?;
+        let inbox=PgInboxStore::new(runtime.clone(),LeaseRenewalPolicy::from_ttl(Duration::from_secs(30))?)?;
+        for (id,status) in [("commit",Status::Committed),("rollback",Status::InfrastructureTransient),("unknown",Status::CommitUnknown)] {
+            let record=support::record(pg::TENANT,id,b"exact")?;
+            let message=message(id,record.canonical_bytes().to_vec())?;
+            let meta=message.metadata();
+            let route=SubscriptionIdentity::new(meta.domain().clone(),meta.route().clone(),meta.contract().clone());
+            let binding=verify_ingress(&Validator,ConsumerGroup::parse("audit-test")?,&route,&message)
+                .map_err(|_|anyhow::anyhow!("fixture ingress rejected"))?;
+            let IdempotencyDisposition::Acquired(claim)=claim_inbox(&inbox,&binding).await? else {anyhow::bail!("expected new claim")};
+            let rolled_back=status==Status::InfrastructureTransient;
+            if status==Status::CommitUnknown { runtime.inject_next_transaction_fault(PgTransactionFault::CommitUnknownAfterAck); }
+            let result=PgConsumerTx::receipt_only(runtime.clone(),Effect{capacity:support::budget()?,integrity:integrity.clone(),
+                request:record.clone(),reject:rolled_back}).execute(&claim,&message,binding.receipt_intent(),deadline()?).await;
+            assert_eq!(result.status(),status);
+            let receipt=inbox.read_terminal(execution()?,binding.identity(),deadline()?).await?;
+            assert_eq!(receipt.is_some(),!rolled_back);
+            if let Some(receipt)=receipt { binding.validate_terminal(receipt).map_err(|_|anyhow::anyhow!("receipt identity mismatch"))?; }
+            let effects:i64=sqlx::query_scalar("SELECT count(*) FROM public.business_changes WHERE id=$1").bind(id).fetch_one(&db.admin).await?;
+            assert_eq!(effects,i64::from(!rolled_back));
+            let row:Option<(i64,Option<i64>,Vec<u8>)>=sqlx::query_as("SELECT position,ledger_sequence,canonical FROM rss_audit.records WHERE source_id='message' AND event_id=$1 AND tenant_id=$2::uuid")
+                .bind(id).bind(pg::TENANT).fetch_optional(&db.admin).await?;
+            assert_eq!(row.is_some(),!rolled_back);
+            #[cfg(feature="ledger")] {
+                let links:Vec<i64>=sqlx::query_scalar("SELECT seq FROM rss_ledger.entries WHERE tenant_id=$1::uuid AND chain_id='rss.audit.v1' AND record_id=$2")
+                    .bind(pg::TENANT).bind(format!("v1:message:{id}")).fetch_all(&db.admin).await?;
+                assert_eq!(links.len(),usize::from(!rolled_back));
+                assert_eq!(links.as_slice(),row.as_ref().and_then(|r|r.1).as_slice());
+            }
+            if let Some((position,sequence,bytes))=row {
+                let replay=support::committed(store.append(&record,&c).await)?;
+                assert!(!replay.inserted());
+                assert_eq!(bytes,record.canonical_bytes());
+                assert_eq!(replay.record().position(),u64::try_from(position)?);
+                assert_eq!(replay.record().ledger_sequence(),sequence.map(u64::try_from).transpose()?);
+                assert!(matches!(claim_inbox(&inbox,&binding).await?,IdempotencyDisposition::Terminal(_)));
+            }
+        }
+        assert_eq!(pg::count(&db.admin,"SELECT count(*) FROM rss_audit.records").await?,2);
+        runtime.close().await;
+        Ok(())
+    }).await
+}

@@ -19,8 +19,8 @@ async fn interrupted_commit_returns_unknown_and_original_identity_recovers_once(
         let (result,interrupted)=tokio::join!(attempt,barrier::interrupt_commit(&db.admin,blocker));
         interrupted?;
         assert!(result.fold(|_|false,|_|false,|_|false,|_|false,|_|true,|_|false));
-        for relation in ["rss_ledger.heads","rss_ledger.entries","public.business_changes"] {
-            assert_eq!(pg::count(&db.admin,&format!("SELECT count(*) FROM {relation}")).await?,0);
+        for sql in ["SELECT count(*) FROM rss_ledger.heads","SELECT count(*) FROM rss_ledger.entries","SELECT count(*) FROM public.business_changes"] {
+            assert_eq!(pg::count(&db.admin,sql).await?,0);
         }
         let first=committed(store.append(&item,&c).await)?;
         let replay=committed(store.append(&item,&c).await)?;

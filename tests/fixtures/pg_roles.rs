@@ -33,10 +33,10 @@ impl Database {
         for (schema, migration) in schemas {
             sqlx::raw_sql("SET ROLE proof_owner").execute(&mut *conn).await?;
             sqlx::raw_sql(migration).execute(&mut *conn).await?;
-            sqlx::raw_sql(&format!("RESET ROLE;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("RESET ROLE;
                 GRANT USAGE ON SCHEMA {schema} TO proof_writer,proof_reader;
                 GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO proof_writer,proof_reader;
-                GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO proof_writer;"))
+                GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO proof_writer;")))
                 .execute(&mut *conn).await?;
         }
         drop(conn);
@@ -54,7 +54,15 @@ impl Database {
 }
 
 pub async fn prove(schemas: &[(&str, &str)], scenario: impl AsyncFnOnce(&Database) -> anyhow::Result<()>) -> anyhow::Result<()> {
-    let db = tokio::time::timeout(Duration::from_secs(65), Database::install(schemas)).await
+    prove_with(schemas, async |_| Ok(()), scenario).await
+}
+
+pub async fn prove_with(schemas: &[(&str, &str)], prepare: impl AsyncFnOnce(&Database) -> anyhow::Result<()>, scenario: impl AsyncFnOnce(&Database) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let db = tokio::time::timeout(Duration::from_secs(65), async {
+        let db = Database::install(schemas).await?;
+        prepare(&db).await?;
+        Ok::<_,anyhow::Error>(db)
+    }).await
         .context("PG preparation timed out")?.context("PG preparation failed")?;
     let behavior = tokio::time::timeout(Duration::from_secs(40), scenario(&db)).await
         .context("PG behavior timed out").and_then(|result| result.context("PG behavior failed"));
@@ -75,7 +83,7 @@ pub async fn begin(pool: &PgPool, tenant: &str) -> anyhow::Result<Transaction<'s
     Ok(tx)
 }
 
-pub async fn count(pool: &PgPool, sql: &str) -> anyhow::Result<i64> {
+pub async fn count(pool: &PgPool, sql: &'static str) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(sql).fetch_one(pool).await?)
 }
 
