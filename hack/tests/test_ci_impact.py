@@ -792,6 +792,8 @@ pub use cases::shared::Original;
                 "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
+            "tests/webhook-integration/tests/postgres.rs": {"webhook"},
+            "tests/identity-oidc-integration/tests/cases/jwks_rotation.rs": {"identity-oidc"},
         }
         events = {}
         impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in cases], facts, groups, set(), events, old=False)
@@ -800,6 +802,9 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
+        for source, expected in [('tests/webhook-integration/tests/postgres.rs', {'webhook.postgres','webhook.examples'}),
+                                 ('tests/identity-oidc-integration/tests/cases/jwks_rotation.rs', {'oidc.cache','oidc.jwks_rotation'})]:
+            self.assertEqual({groups[k]['id'] for k, rows in events.items() if any(e['changed_input'] == source for e in rows)}, expected)
         self.assertTrue(any(groups[key]["id"] == "mqtt.examples" and any(e["changed_input"] == "crates/mqtt/src/outbox.rs" for e in rows)
                             for key, rows in events.items()))
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")

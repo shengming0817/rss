@@ -3,7 +3,7 @@
 id = "oidc.cache"
 owner_package = "rss-identity-oidc"
 namespace = "cases::cache"
-test_inputs = ["tests/cases/cache.rs"]
+test_inputs = ["tests/cases/cache.rs", "tests/cases/jwks_rotation.rs"]
 
 [[risk_group]]
 id = "oidc.entra"

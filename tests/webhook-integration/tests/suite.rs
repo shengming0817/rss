@@ -21,7 +21,7 @@ test_inputs = ["tests/postgres.rs"]
 id = "webhook.examples"
 owner_package = "rss-transactional-messaging-webhook"
 namespace = "examples"
-test_inputs = ["tests/examples.rs"]
+test_inputs = ["tests/examples.rs", "tests/postgres.rs"]
 */
 mod examples;
 mod https;
