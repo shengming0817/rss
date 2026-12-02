@@ -287,7 +287,7 @@ def archived_tests(plan, members, args, dep_info, available, decisions):
                 selected.append(g)
         if selected:
             rows.append(dict(package=package, binary=binary, name=name, risks=sorted({risk_ref(g) for g in selected}),
-                             ignored=ignored, brokers=sorted({b for g in selected for b in g['brokers']})))
+                             ignored=ignored, brokers=sorted({b for g in owners for b in g['brokers']})))
     for g in members:
         if g['selected'] and (risk_ref(g), g['binary'], g['namespace']) not in matched:
             raise ValueError(f"selected risk group {g['id']} has zero runnable entries")
@@ -330,10 +330,28 @@ def exact_filter(rows, available):
     return ' or '.join(expressions)
 
 
+def generated_output(path):
+    if not path.is_relative_to(ARTIFACTS):
+        return False
+    name = path.relative_to(ARTIFACTS).as_posix()
+    if name in ('plan.json', 'measurement.json', 'build/manifest.json', 'build/rss-test-launcher'):
+        return True
+    return bool(re.fullmatch(r'build/(?:workspace|(?:amqp|kafka|providers)-risk-\d+)\.tar\.zst|'
+                             r'build/(?:objects/[^/]+|profiles/[^/]+\.profraw)|'
+                             r'results/[^/]+/(?:result\.json|fixture[^/]*\.json|fixture-metrics/[^/]+\.jsonl|'
+                             r'profiles/\d+/[^/]+\.profraw)|coverage/.+', name))
+
+
 def verify_source(plan):
-    if (run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip() != plan['sha'] or
-            run(['/usr/bin/git', 'status', '--porcelain', '--untracked-files=normal'], capture=True).strip()):
+    status = run(['/usr/bin/git', 'status', '--porcelain=v1', '-z', '--untracked-files=all'], capture=True)
+    dirty = any(not (entry.startswith('?? ') and generated_output(ROOT / entry[3:]))
+                for entry in status.split('\0') if entry)
+    if dirty or run(['/usr/bin/git', 'rev-parse', 'HEAD'], capture=True).strip() != plan['sha']:
         raise ValueError('archive build requires the clean candidate checkout')
+    if ARTIFACTS.is_relative_to(ROOT) and run(
+            ['/usr/bin/git', 'ls-files', '--', ':(literal)' + str(ARTIFACTS.relative_to(ROOT))],
+            capture=True).strip():
+        raise ValueError('CI_ARTIFACTS must be a dedicated output directory')
 
 
 def build(plan):
@@ -476,8 +494,7 @@ def run_group(group, bundle, manifest, manifest_digest):
         shutil.rmtree(output)
     profiles = output / 'profiles'
     profiles.mkdir(parents=True)
-    env = os.environ | {'LLVM_PROFILE_FILE': str(profiles / '%p-%m.profraw'),
-                        'RSS_TEST_METRICS_DIR': str(output / 'fixture-metrics')}
+    env = os.environ | {'RSS_TEST_METRICS_DIR': str(output / 'fixture-metrics')}
     for key in list(env):
         if key.startswith(('__CARGO_LLVM_COV', 'CARGO_LLVM_COV')) or key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
             env.pop(key)
@@ -498,6 +515,11 @@ def run_group(group, bundle, manifest, manifest_digest):
             if error:
                 break
             phase = 'test-run'
+            batch_profiles = profiles / str(i)
+            batch_profiles.mkdir()
+            env['LLVM_PROFILE_FILE'] = str(batch_profiles / '%p-%m.profraw')
+            outcome = dict(archive=batch['archive'], exit=None, fixture=None, profiles={})
+            outcomes.append(outcome)
             command = ['cargo', 'nextest', 'run', '--ignore-default-filter', '--archive-file',
                        str(bundle / (batch['archive'] + '.tar.zst')), '--workspace-remap', str(ROOT),
                        '-E', batch['expression'], '--no-fail-fast', '--no-tests', 'fail']
@@ -513,23 +535,25 @@ def run_group(group, bundle, manifest, manifest_digest):
                 launcher.chmod(0o755)
                 command = [str(launcher), *batch['brokers'], '--', *command]
             status = run(command, env=env)
-            evidence = json.loads(receipt.read_text()) if batch['launcher'] and receipt.exists() else None
-            if batch['launcher'] and evidence is None:
+            outcome['exit'] = status
+            if batch['launcher'] and receipt.exists():
+                outcome['fixture'] = json.loads(receipt.read_text())
+            if batch['launcher'] and outcome['fixture'] is None:
+                error = 'launcher-setup' if status == 0 else error
                 status = status or 2
-            outcomes.append(dict(archive=batch['archive'], exit=status, fixture=evidence))
             code = status or code
     except KeyboardInterrupt:
         code, error = None, 'cancelled'
     except (OSError, ValueError):
         code, error = None, phase
-    digests, profile_error = {}, False
-    try:
-        for profile in profiles.glob('*.profraw'):
-            digests[profile.name] = sha(profile)
-    except OSError:
-        profile_error = True
+    profile_error = False
+    for i, outcome in enumerate(outcomes):
+        try:
+            outcome['profiles'] = {p.name: sha(p) for p in (profiles / str(i)).glob('*.profraw')}
+        except OSError:
+            profile_error = True
     write(output / 'result.json', dict(group=group, manifest=manifest_digest, exit=code, execution_error=error,
-          batches=outcomes, profile_error=profile_error, profiles=digests, seconds=time.monotonic()-start))
+          batches=outcomes, profile_error=profile_error, seconds=time.monotonic()-start))
     if error == 'cancelled':
         raise KeyboardInterrupt
     fixture_summary(output)
@@ -619,23 +643,29 @@ def coverage_report(bundle, manifest, manifest_digest):
         folder = ARTIFACTS / 'results' / group
         try:
             result = json.loads((folder / 'result.json').read_text())
-            if not isinstance(result, dict) or type(result.get('exit')) is not int or not isinstance(result.get('profiles'), dict) or type(result.get('profile_error')) is not bool or result.get('execution_error') not in (None, 'test-run', 'fetch', 'launcher-setup'):
+            if (not isinstance(result, dict) or type(result.get('exit')) is not int or
+                    not isinstance(result.get('batches'), list) or type(result.get('profile_error')) is not bool
+                    or result.get('execution_error') not in (None, 'test-run', 'fetch', 'launcher-setup')):
                 raise ValueError('invalid test result schema')
-            if not all(isinstance(name, str) and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) for name, digest in result['profiles'].items()):
-                raise ValueError('invalid profile manifest')
             if result['group'] != group or result['manifest'] != manifest_digest:
                 raise ValueError('test result identity mismatch')
             if result['exit'] != 0 or result['execution_error'] is not None or result['profile_error']:
                 status = 1
-            if chosen and not result['profiles']:
-                raise ValueError('missing required raw profiles')
-            for name, digest in result['profiles'].items():
-                if Path(name).name != name or not name.endswith('.profraw'):
-                    raise ValueError('invalid profile filename')
-                source = folder / 'profiles' / name
-                if sha(source) != digest:
-                    raise ValueError('corrupt raw profile')
-                shutil.copyfile(source, target / f'{group}-{name}')
+            for i, (batch, outcome) in enumerate(zip(chosen, result['batches'], strict=True)):
+                if (not isinstance(outcome, dict) or outcome.get('archive') != batch['archive'] or
+                        type(outcome.get('exit')) is not int or outcome['exit'] != 0):
+                    raise ValueError('missing or failed archive batch')
+                digests = outcome.get('profiles')
+                if not isinstance(digests, dict) or (batch['tests'] and not digests):
+                    raise ValueError('missing required raw profiles for archive ' + batch['archive'])
+                for name, digest in digests.items():
+                    if (Path(name).name != name or not name.endswith('.profraw') or
+                            not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+                        raise ValueError('invalid batch profile')
+                    source = folder / 'profiles' / str(i) / name
+                    if sha(source) != digest:
+                        raise ValueError('corrupt raw profile')
+                    shutil.copyfile(source, target / f'{group}-{i}-{name}')
         except (OSError, ValueError, KeyError) as error:
             print(f'ci: coverage group={group}: {error}', file=sys.stderr)
             status = 1

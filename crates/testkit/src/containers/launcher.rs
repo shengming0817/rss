@@ -192,7 +192,24 @@ pub async fn launch(arguments: Vec<String>) -> Result<i32> {
             "execution_error": result.as_ref().err().map(|_| failure_class),
             "cleanup": cleanup,
         });
-        std::fs::write(path, receipt.to_string())?;
+        let path = std::path::Path::new(&path);
+        let store = || -> Result<()> {
+            let temporary = tempfile::NamedTempFile::new_in(
+                path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+            )?;
+            serde_json::to_writer(temporary.as_file(), &receipt)?;
+            temporary.persist(path)?;
+            Ok(())
+        };
+        if let Err(error) = store() {
+            eprintln!("testkit: could not save fixture result: {error}; outcome={receipt}");
+            if let Ok(code) = &result
+                && *code != 0
+            {
+                return Ok(*code);
+            }
+            anyhow::bail!("could not save fixture result; outcome={receipt}");
+        }
     }
     match (result, cleanup) {
         (result, "success") => result,
