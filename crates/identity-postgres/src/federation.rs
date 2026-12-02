@@ -19,7 +19,6 @@ pub struct Federation {
     pub(crate) authority: Authority,
     pub(crate) oidc: Arc<dyn UpstreamOidc>,
     pub(crate) signer: Arc<StateSigner>,
-    pub(crate) group_policy: rss_identity_core::groups::GroupFactsMaxAge,
     pub(crate) credential_keys: Arc<CredentialKeys>,
     pub(crate) callback: String,
     targets: Arc<BTreeMap<String, String>>,
@@ -115,7 +114,6 @@ pub(crate) fn event(
 }
 impl Federation {
     pub fn new(
-        group_policy: rss_identity_core::groups::GroupFactsMaxAge,
         authority: Authority,
         signer: StateSigner,
         config: FederationConfig,
@@ -135,7 +133,6 @@ impl Federation {
         Ok(Self {
             callback,
             credential_keys,
-            group_policy,
             authority,
             oidc,
             signer: Arc::new(signer),

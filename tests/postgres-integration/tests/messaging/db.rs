@@ -129,7 +129,7 @@ pub enum Encoding {
 }
 
 impl Db {
-    async fn install(pg: &testkit::PgTlsFixture, encoding: Encoding) -> Result<Self> {
+    async fn install(pg: &testkit::DedicatedPg, encoding: Encoding) -> Result<Self> {
         let p = pg.params();
         let mut opts = PgConnectOptions::new()
             .host(&p.host)
@@ -197,26 +197,19 @@ impl Db {
 
 pub async fn run(encoding: Encoding, scenario: impl AsyncFnOnce(&Db) -> Result<()>) -> Result<()> {
     use futures::FutureExt;
-    let mut network = None;
-    let mut pg = None;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "The fixture shares one preparation deadline across Docker and SQL."
+    )]
+    let end = tokio::time::Instant::now() + Duration::from_secs(300);
+    let cleanup_budget = Duration::from_secs(20);
+    let pg = testkit::dedicated_postgres_tls("messaging-pg", "messaging-pg", end, cleanup_budget)
+        .await?;
     let work = std::panic::AssertUnwindSafe(async {
-        let db = tokio::time::timeout(Duration::from_secs(300), async {
-            let bridge = network.insert(testkit::bridge_network("messaging-pg").await?);
-            let fixture = pg.insert(
-                testkit::postgres_tls(
-                    testkit::NetworkAttachment {
-                        network: bridge.name(),
-                        dns_name: "messaging-pg",
-                    },
-                    testkit::PgTlsServerIdentity::MatchingHost,
-                )
-                .await?,
-            );
-            Db::install(fixture, encoding).await
-        })
-        .await
-        .context("PG preparation timed out")?
-        .context("PG preparation")?;
+        let db = tokio::time::timeout_at(end, Db::install(&pg, encoding))
+            .await
+            .context("PG preparation timed out")?
+            .context("PG preparation")?;
         let behavior = tokio::time::timeout(Duration::from_secs(120), Box::pin(scenario(&db)))
             .await
             .context("PG behavior timed out")
@@ -230,13 +223,10 @@ pub async fn run(encoding: Encoding, scenario: impl AsyncFnOnce(&Db) -> Result<(
     })
     .catch_unwind()
     .await;
-    // ContainerAsync::drop waits synchronously. A detached OS thread lets the launcher
-    // finish label cleanup after a timeout, even on a current-thread Tokio runtime.
-    let cleanup = teardown(Duration::from_secs(20), move || {
-        drop(pg);
-        drop(network)
-    })
-    .await;
+    let cleanup = tokio::time::timeout(cleanup_budget, pg.remove())
+        .await
+        .context("PG container/network cleanup timed out; launcher will sweep")
+        .and_then(|r| r);
     match work {
         Ok(result) => preserve_result(result, cleanup),
         Err(panic) => {
@@ -255,20 +245,4 @@ fn preserve_result(primary: Result<()>, cleanup: Result<()>) -> Result<()> {
         }
         (Ok(()), result) | (result, Ok(())) => result,
     }
-}
-
-async fn teardown(budget: Duration, release: impl FnOnce() + Send + 'static) -> Result<()> {
-    let runtime = tokio::runtime::Handle::current();
-    let (done, waiter) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("messaging-pg-teardown".into())
-        .spawn(move || {
-            let _entered = runtime.enter();
-            release();
-            let _ = done.send(());
-        })?;
-    tokio::time::timeout(budget, waiter)
-        .await
-        .context("PG container/network cleanup timed out; launcher will sweep")?
-        .context("PG cleanup worker exited")
 }

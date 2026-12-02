@@ -23,3 +23,5 @@ Authority 接收可信 ExecutionBinding，签发后在原 scope 下复核会话�
 `identity_session_references` 为宿主的集合查询提供数据库中账户、成员、会话期限及来源代际有效的定位行。宿主更换 OIDC 信任后、同步 Provider 之前，旧会话仍可能出现在集合中。会话摘要及 `recheck_session_reference` 直接使用当前 Authority 的信任配置，平台来源还需要宿主复验平台资格。
 
 FederationConfig.callback 由宿主按生产路由生成。变更回调后，已有 provider 需要更新注册才能继续登录。配置需要带主机的 HTTPS URL，排除用户信息、查询和 fragment；注册的 redirect_uri 必须与这个完整字符串匹配。WebAuthn 的可信 RP、Origin 和代际由宿主在装配时提供，挑战与操作证明在事务内消费。WebAuthn 0.5.5 的验证路径使用系统 OpenSSL，独立构建环境需提供其开发库和构建工具。
+
+组和部门授权事实固定在签发它们的登录会话内，没有独立 TTL，也不随原 ID token 的后续到期失效；读取仍要求当前请求证明有效并复核原账户、成员和来源资格。新登录使用新声明，空集合与缺失声明分别保留，普通会话续期不取新事实。后台人员与部门目录沿用各来源的最新登录观察，不以目录替换在线会话事实；只有资料仍参与观察有效期及时间变化计算。

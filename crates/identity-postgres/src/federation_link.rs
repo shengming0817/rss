@@ -287,7 +287,6 @@ impl Federation {
                 ),
             )
             .await?;
-        let group_policy = self.group_policy;
         let future_skew_seconds = self.authority.future_skew_seconds;
         let max_auth_facts_bytes = self.authority.max_auth_facts_bytes;
         let instance = self.authority.instance.as_uuid();
@@ -332,17 +331,21 @@ impl Federation {
                     {
                         return Err(FederationError::Claims.into());
                     }
+                    let expires_at = super::federation_login::callback_expiry(
+                        claims.issued_at,
+                        claims.expires_at,
+                        attempt.expiry,
+                        now,
+                        future_skew_seconds,
+                    )?;
                     let facts = crate::auth_facts::AuthenticationFacts::collect(
                         claims,
                         source.version,
-                        group_policy,
                         current_source
                             .settings
                             .claims()
                             .department_snapshot
                             .as_ref(),
-                        now,
-                        future_skew_seconds,
                     )?;
                     let written = sqlx::query(concat!(
                         "WITH candidate(facts, budget) AS (VALUES ($3::jsonb, $5::bigint))",
@@ -379,6 +382,9 @@ impl Federation {
                         },
                     )
                     .await?;
+                    if session_storage::now(c).await? >= expires_at {
+                        return Err(FederationError::Claims.into());
+                    }
                     Ok((
                         (),
                         vec![event(
