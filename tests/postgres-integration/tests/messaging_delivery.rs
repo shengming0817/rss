@@ -34,15 +34,15 @@ inputs = ["src/grants-consumer.sql"]
 */
 #[path = "messaging/db.rs"]
 pub mod db;
-#[path = "messaging/ordering.rs"]
-mod ordering;
-#[path = "messaging/progress.rs"]
-mod progress;
-#[path = "messaging/head_plan.rs"]
-mod head_plan;
-#[path = "messaging/outbox_settlement.rs"]
-mod outbox_settlement;
-#[path = "messaging/inbox_settlement.rs"]
-mod inbox_settlement;
 #[path = "messaging/effect.rs"]
 mod effect;
+#[path = "messaging/head_plan.rs"]
+mod head_plan;
+#[path = "messaging/inbox_settlement.rs"]
+mod inbox_settlement;
+#[path = "messaging/ordering.rs"]
+mod ordering;
+#[path = "messaging/outbox_settlement.rs"]
+mod outbox_settlement;
+#[path = "messaging/progress.rs"]
+mod progress;

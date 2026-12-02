@@ -23,9 +23,9 @@ inputs = ["src/grants-consumer.sql"]
 */
 #[path = "messaging/db.rs"]
 pub mod db;
-#[path = "messaging/wire.rs"]
-mod wire;
-#[path = "messaging/tenant.rs"]
-mod tenant;
 #[path = "messaging/latin1.rs"]
 mod latin1;
+#[path = "messaging/tenant.rs"]
+mod tenant;
+#[path = "messaging/wire.rs"]
+mod wire;

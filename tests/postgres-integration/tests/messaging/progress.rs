@@ -1,12 +1,15 @@
 use crate::db::*;
-use anyhow::{Context,Result};
+use anyhow::{Context, Result};
 use rss_examples::recovery::deadline;
-use rss_transactional_messaging::{message::MessagingDomain,outbox::{OutboxRelayStore,OutboxSettlement,OutboxScanProgress}};
-use rss_transactional_messaging_postgres::{PgOutboxStore,PgOutboxScanBudget};
+use rss_transactional_messaging::{
+    message::MessagingDomain,
+    outbox::{OutboxRelayStore, OutboxScanProgress, OutboxSettlement},
+};
+use rss_transactional_messaging_postgres::{PgOutboxScanBudget, PgOutboxStore};
 use std::num::NonZeroUsize;
 
 #[tokio::test]
-async fn cold_key_progresses_across_locked_window_then_hot_head_resumes()->Result<()> {
+async fn cold_key_progresses_across_locked_window_then_hot_head_resumes() -> Result<()> {
     run(Encoding::Utf8,async |db| {
         let bound=binding(1)?;
         for (id,key) in [("hot-head","hot"),("hot-tail","hot"),("cold","cold")] {seed(db,id,Some(key),bound).await?;}

@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::time::Duration;
 
 #[tokio::test]
-async fn partition_allocator_hands_off_after_original_transaction()->Result<()> {
+async fn partition_allocator_hands_off_after_original_transaction() -> Result<()> {
     run(Encoding::Utf8,async |db| {
         for commit in [false,true] {
             let key=if commit {"commit"} else {"rollback"};

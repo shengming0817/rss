@@ -1,16 +1,24 @@
 use crate::db::*;
-use anyhow::{Context,Result};
+use anyhow::{Context, Result};
 use rss_examples::recovery::deadline;
-use rss_transactional_messaging::{fence::ExecutionBinding,message::MessagingDomain,outbox::*,policy::OperationDeadline};
+use rss_transactional_messaging::{
+    fence::ExecutionBinding, message::MessagingDomain, outbox::*, policy::OperationDeadline,
+};
 use rss_transactional_messaging_postgres::*;
-use std::{num::NonZeroUsize,time::Duration};
+use std::{num::NonZeroUsize, time::Duration};
 
-async fn claim(store:&PgOutboxStore<()>,bound:ExecutionBinding)->Result<PgOutboxClaim>{
-    store.claim_partition_heads(bound,NonZeroUsize::MIN,deadline()?).await.into_result()?.into_iter().next().context("missing claim")
+async fn claim(store: &PgOutboxStore<()>, bound: ExecutionBinding) -> Result<PgOutboxClaim> {
+    store
+        .claim_partition_heads(bound, NonZeroUsize::MIN, deadline()?)
+        .await
+        .into_result()?
+        .into_iter()
+        .next()
+        .context("missing claim")
 }
 
 #[tokio::test]
-async fn only_original_durable_attempt_confirms_unknown_settlement()->Result<()> {
+async fn only_original_durable_attempt_confirms_unknown_settlement() -> Result<()> {
     run(Encoding::Utf8,async |db|{
         let bound=binding(1)?;
         let runtime=db.runtime(bound).await?;
@@ -36,7 +44,7 @@ async fn only_original_durable_attempt_confirms_unknown_settlement()->Result<()>
 }
 
 #[tokio::test]
-async fn replaced_claim_cannot_renew_or_settle_and_deadline_stays_frozen()->Result<()> {
+async fn replaced_claim_cannot_renew_or_settle_and_deadline_stays_frozen() -> Result<()> {
     run(Encoding::Utf8,async |db|{
         let first=binding(1)?;
         seed(db,"takeover",None,first).await?;

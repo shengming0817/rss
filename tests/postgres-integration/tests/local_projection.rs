@@ -21,12 +21,12 @@ use anyhow::Context;
 mod claim_progress;
 #[path = "../../fixtures/message_fence.rs"]
 mod fence_fixture;
+#[path = "messaging/plan_rows.rs"]
+mod plan_rows;
 #[path = "../../../crates/examples/probes/local-projection.rs"]
 mod probe;
 #[path = "local_projection/scale.rs"]
 mod scale;
-#[path = "messaging/plan_rows.rs"]
-mod plan_rows;
 use plan_rows::examined;
 #[path = "../../fixtures/message_recovery.rs"]
 mod support;

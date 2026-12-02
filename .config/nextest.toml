@@ -23,6 +23,11 @@ filter = 'package(=postgres-integration) & (binary(=consumers) | (binary(=local_
 slow-timeout = { period = "60s", terminate-after = 14 }
 
 [[profile.default.overrides]]
+filter = 'package(=postgres-integration) & binary(/^messaging_(sql|delivery|projection)$/)'
+# Cold PG preparation (300s), behavior (120s) and pool cleanup (20s).
+slow-timeout = { period = "60s", terminate-after = 8 }
+
+[[profile.default.overrides]]
 filter = 'package(/-integration$/)'
 # Live-provider assertions normally complete well within one minute, but container and broker
 # startup can cross that boundary under coverage load. Keep the fixture bounded without retrying.

@@ -1,13 +1,19 @@
-use crate::{db::*,effect::{self,Bound,Write}};
-use anyhow::{Context,Result};
+use crate::{
+    db::*,
+    effect::{self, Bound, Write},
+};
+use anyhow::{Context, Result};
 use rss_examples::recovery::deadline;
-use rss_transactional_messaging::{error::MessagingErrorKind,inbox::*,message::SubscriptionIdentity,
-    observability::TransactionalMessagingTransactionStatus as Status,policy::LeaseRenewalPolicy,transaction::*};
+use rss_transactional_messaging::{
+    error::MessagingErrorKind, inbox::*, message::SubscriptionIdentity,
+    observability::TransactionalMessagingTransactionStatus as Status, policy::LeaseRenewalPolicy,
+    transaction::*,
+};
 use rss_transactional_messaging_postgres::*;
 use std::time::Duration;
 
 #[tokio::test]
-async fn stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated()->Result<()>{
+async fn stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated() -> Result<()> {
     run(Encoding::Utf8,async |db|{
         let bound=binding(1)?;
         let runtime=db.runtime(bound).await?;

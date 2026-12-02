@@ -2,12 +2,12 @@ use crate::db::*;
 use anyhow::{Context, Result};
 use sqlx::PgConnection;
 
-fn sqlstate(error: &sqlx::Error)->Option<std::borrow::Cow<'_,str>> {
-    error.as_database_error().and_then(|e|e.code())
+fn sqlstate(error: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
+    error.as_database_error().and_then(|e| e.code())
 }
 
 #[tokio::test]
-async fn installation_preserves_utf8_identity_limits_on_latin1()->Result<()> {
+async fn installation_preserves_utf8_identity_limits_on_latin1() -> Result<()> {
     run(Encoding::Latin1,async |db|{
         let settings:(String,String)=sqlx::query_as("SELECT current_setting('server_encoding'),current_setting('standard_conforming_strings')").fetch_one(&db.writer).await?;
         assert_eq!(settings,("LATIN1".into(),"off".into()));
@@ -41,7 +41,13 @@ async fn installation_preserves_utf8_identity_limits_on_latin1()->Result<()> {
         Ok(())
     }).await
 }
-async fn local_settlement(c:&mut PgConnection,seq:i64,token:&str,until:i64,group:&str)->Result<String,sqlx::Error>{
+async fn local_settlement(
+    c: &mut PgConnection,
+    seq: i64,
+    token: &str,
+    until: i64,
+    group: &str,
+) -> Result<String, sqlx::Error> {
     sqlx::query_scalar("SELECT rss_transactional_messaging.settle_outbox($1::uuid,$2,$3::uuid,$4,'local_succeeded',NULL,$5)")
         .bind(TENANT).bind(seq).bind(token).bind(until).bind(group).fetch_one(c).await
 }

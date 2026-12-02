@@ -2,12 +2,21 @@
 use anyhow::{Context, Result};
 use rss_examples::recovery::Timer;
 use rss_request_context::TenantId;
-use rss_transactional_messaging::{fence::{Epoch,ExecutionBinding},message::*,policy::DeliveryBudget};
-use rss_transactional_messaging_postgres::{grant_consumer,PgConfig,PgPassword,PgPrivateCa,PgRuntime,MIGRATION_SQL};
-use sqlx::{postgres::{PgConnectOptions,PgPoolOptions,PgSslMode},PgPool,PgConnection};
-use std::{sync::Arc,time::Duration};
+use rss_transactional_messaging::{
+    fence::{Epoch, ExecutionBinding},
+    message::*,
+    policy::DeliveryBudget,
+};
+use rss_transactional_messaging_postgres::{
+    MIGRATION_SQL, PgConfig, PgPassword, PgPrivateCa, PgRuntime, grant_consumer,
+};
+use sqlx::{
+    PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
+use std::{sync::Arc, time::Duration};
 
-#[path="../../../fixtures/message_fence.rs"]
+#[path = "../../../fixtures/message_fence.rs"]
 mod fence;
 pub const TENANT: &str = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
 pub const OTHER: &str = "f47ac10b-58cc-4372-a567-0e02b2c3d480";
@@ -20,103 +29,197 @@ pub struct Db {
 }
 
 pub fn binding(epoch: i64) -> Result<ExecutionBinding> {
-    Ok(ExecutionBinding::new(fence::storage(),TenantId::parse(TENANT)?,Epoch::new(epoch)?))
+    Ok(ExecutionBinding::new(
+        fence::storage(),
+        TenantId::parse(TENANT)?,
+        Epoch::new(epoch)?,
+    ))
 }
 
 pub fn budget() -> Result<DeliveryBudget> {
-    Ok(DeliveryBudget::new(Duration::from_secs(20), Duration::from_secs(2), Duration::from_secs(1), Duration::from_secs(1))?)
+    Ok(DeliveryBudget::new(
+        Duration::from_secs(20),
+        Duration::from_secs(2),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )?)
 }
 
 impl Db {
     pub async fn runtime(&self, binding: ExecutionBinding) -> Result<Arc<PgRuntime>> {
-        Ok(Arc::new(PgRuntime::connect(self.config.clone(),Timer,binding.storage()).await?))
+        Ok(Arc::new(
+            PgRuntime::connect(self.config.clone(), Timer, binding.storage()).await?,
+        ))
     }
 }
 
-pub fn message(id:&str, tenant:&str, key:Option<&str>) -> Result<MessageEnvelope<Vec<u8>>> {
-    use rss_contract::{ContractId,ContractVersion,SchemaDigest,Timepoint};
-    Ok(MessageEnvelope::new(MessageId::parse(id)?, MessageMetadata::new(
-        AuthoredMessageMetadata::new(TenantId::parse(tenant)?,Timepoint::try_from(1)?, MessagingDomain::parse("orders")?,
-        MessageRoute::parse("created")?,ContractIdentity::new(ContractId::from_static("orders.created"),
-        ContractVersion::from_static_major(1), SchemaDigest::from_static("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))),
-        MessageMetadataExtensions::new(None,key.map(PartitionKey::parse).transpose()?,None,Default::default())),
-        vec![0,255]))
+pub fn message(id: &str, tenant: &str, key: Option<&str>) -> Result<MessageEnvelope<Vec<u8>>> {
+    use rss_contract::{ContractId, ContractVersion, SchemaDigest, Timepoint};
+    Ok(MessageEnvelope::new(
+        MessageId::parse(id)?,
+        MessageMetadata::new(
+            AuthoredMessageMetadata::new(
+                TenantId::parse(tenant)?,
+                Timepoint::try_from(1)?,
+                MessagingDomain::parse("orders")?,
+                MessageRoute::parse("created")?,
+                ContractIdentity::new(
+                    ContractId::from_static("orders.created"),
+                    ContractVersion::from_static_major(1),
+                    SchemaDigest::from_static(
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    ),
+                ),
+            ),
+            MessageMetadataExtensions::new(
+                None,
+                key.map(PartitionKey::parse).transpose()?,
+                None,
+                Default::default(),
+            ),
+        ),
+        vec![0, 255],
+    ))
 }
 
-pub async fn prepare(c:&mut PgConnection, domain:&str,key:&str)->Result<()> {
+pub async fn prepare(c: &mut PgConnection, domain: &str, key: &str) -> Result<()> {
     sqlx::query("SELECT rss_transactional_messaging.prepare_outbox_partitions($1)")
-       .bind(serde_json::json!([[domain,key]])).execute(c).await?;
+        .bind(serde_json::json!([[domain, key]]))
+        .execute(c)
+        .await?;
     Ok(())
 }
 
-pub async fn append(c:&mut PgConnection, bytes:&[u8], trace:Option<&str>)->Result<String,sqlx::Error> {
+pub async fn append(
+    c: &mut PgConnection,
+    bytes: &[u8],
+    trace: Option<&str>,
+) -> Result<String, sqlx::Error> {
     sqlx::query_scalar("SELECT rss_transactional_messaging.append_outbox($1,$2)")
-        .bind(bytes).bind(serde_json::json!({"trace":trace,"tenant_authority":null})).fetch_one(c).await
+        .bind(bytes)
+        .bind(serde_json::json!({"trace":trace,"tenant_authority":null}))
+        .fetch_one(c)
+        .await
 }
 
-pub async fn seed(db:&Db,id:&str,key:Option<&str>,binding:ExecutionBinding)->Result<()> {
-    let m=message(id,&binding.tenant().to_string(),key)?;
-    let mut tx=db.writer.begin().await?;
+pub async fn seed(db: &Db, id: &str, key: Option<&str>, binding: ExecutionBinding) -> Result<()> {
+    let m = message(id, &binding.tenant().to_string(), key)?;
+    let mut tx = db.writer.begin().await?;
     sqlx::query("SELECT set_config('rss.tenant_id',$1,true),set_config('rss.execution_epoch',$2,true),set_config('rss.storage_target',$3,true),set_config('rss.storage_lineage',$4,true)")
         .bind(binding.tenant().to_string()).bind(binding.epoch().get().to_string())
         .bind(hex(&binding.storage().target())).bind(hex(&binding.storage().lineage())).execute(&mut *tx).await?;
-    if let Some(k)=key {prepare(&mut tx,"orders",k).await?;}
-    anyhow::ensure!(append(&mut tx,&m.canonical_bytes(),None).await?=="inserted","fixture message already present");
+    if let Some(k) = key {
+        prepare(&mut tx, "orders", k).await?;
+    }
+    anyhow::ensure!(
+        append(&mut tx, &m.canonical_bytes(), None).await? == "inserted",
+        "fixture message already present"
+    );
     tx.commit().await?;
     Ok(())
 }
-fn hex(bytes:&[u8])->String {bytes.iter().map(|b|format!("{b:02x}")).collect()}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
-#[derive(Clone,Copy)]
-pub enum Encoding { Utf8, Latin1 }
+#[derive(Clone, Copy)]
+pub enum Encoding {
+    Utf8,
+    Latin1,
+}
 
 impl Db {
-    async fn install(pg:&testkit::PgTlsFixture,encoding:Encoding)->Result<Self>{
-        let p=pg.params();
-        let mut opts=PgConnectOptions::new().host(&p.host).port(p.port).database(&p.database)
-            .username(&p.username).password(&p.password).ssl_mode(PgSslMode::VerifyFull)
+    async fn install(pg: &testkit::PgTlsFixture, encoding: Encoding) -> Result<Self> {
+        let p = pg.params();
+        let mut opts = PgConnectOptions::new()
+            .host(&p.host)
+            .port(p.port)
+            .database(&p.database)
+            .username(&p.username)
+            .password(&p.password)
+            .ssl_mode(PgSslMode::VerifyFull)
             .ssl_root_cert_from_pem(pg.ca_pem().as_bytes().to_vec())
-            .options([("rss.tenant_id",TENANT),("rss.storage_target","01010101010101010101010101010101"),
-                      ("rss.storage_lineage","02020202020202020202020202020202"),("rss.execution_epoch","1")]);
-        let pool=||PgPoolOptions::new().max_connections(5).acquire_timeout(Duration::from_secs(5));
-        let database=match encoding {
-            Encoding::Utf8=>p.database.as_str(),
-            Encoding::Latin1=>{
-                let admin=pool().connect_with(opts.clone()).await?;
+            .options([
+                ("rss.tenant_id", TENANT),
+                ("rss.storage_target", "01010101010101010101010101010101"),
+                ("rss.storage_lineage", "02020202020202020202020202020202"),
+                ("rss.execution_epoch", "1"),
+            ]);
+        let pool = || {
+            PgPoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(Duration::from_secs(5))
+        };
+        let database = match encoding {
+            Encoding::Utf8 => p.database.as_str(),
+            Encoding::Latin1 => {
+                let admin = pool().connect_with(opts.clone()).await?;
                 sqlx::raw_sql("CREATE DATABASE wire_latin1 TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'").execute(&admin).await?;
-                sqlx::raw_sql("ALTER DATABASE wire_latin1 SET standard_conforming_strings=off").execute(&admin).await?;
+                sqlx::raw_sql("ALTER DATABASE wire_latin1 SET standard_conforming_strings=off")
+                    .execute(&admin)
+                    .await?;
                 admin.close().await;
                 "wire_latin1"
             }
         };
-        opts=opts.database(database);
-        let owner=pool().connect_with(opts.clone()).await?;
+        opts = opts.database(database);
+        let owner = pool().connect_with(opts.clone()).await?;
         sqlx::raw_sql("CREATE ROLE rss_tmsg_relay NOLOGIN NOBYPASSRLS; CREATE ROLE r5_writer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS; CREATE ROLE r5_consumer LOGIN PASSWORD 'fixture-only' NOBYPASSRLS").execute(&owner).await?;
         sqlx::raw_sql(MIGRATION_SQL).execute(&owner).await?;
         sqlx::raw_sql("GRANT USAGE ON SCHEMA rss_transactional_messaging TO r5_writer;
             GRANT SELECT ON rss_transactional_messaging.policy,rss_transactional_messaging.outbox TO r5_writer;
             GRANT EXECUTE ON FUNCTION rss_transactional_messaging.prepare_outbox_partitions(jsonb),rss_transactional_messaging.append_outbox(bytea,jsonb) TO r5_writer").execute(&owner).await?;
-        let mut tx=owner.begin().await?;
-        grant_consumer(&mut tx,"r5_consumer").await?;
+        let mut tx = owner.begin().await?;
+        grant_consumer(&mut tx, "r5_consumer").await?;
         tx.commit().await?;
         fence::provision(&owner).await?;
-        let config=PgConfig::new(&p.host,p.port,database,"r5_consumer",PgPassword::new("fixture-only"),PgPrivateCa::from_pem(pg.ca_pem().as_bytes().to_vec())?);
-        let role=|name|pool().connect_lazy_with(opts.clone().username(name).password("fixture-only"));
-        Ok(Self{owner,writer:role("r5_writer"),worker:role("r5_consumer"),config})
+        let config = PgConfig::new(
+            &p.host,
+            p.port,
+            database,
+            "r5_consumer",
+            PgPassword::new("fixture-only"),
+            PgPrivateCa::from_pem(pg.ca_pem().as_bytes().to_vec())?,
+        );
+        let role =
+            |name| pool().connect_lazy_with(opts.clone().username(name).password("fixture-only"));
+        Ok(Self {
+            owner,
+            writer: role("r5_writer"),
+            worker: role("r5_consumer"),
+            config,
+        })
     }
 }
 
-pub async fn run(encoding:Encoding, scenario:impl AsyncFnOnce(&Db)->Result<()>) -> Result<()> {
-    let (_network,_pg,db)=tokio::time::timeout(Duration::from_secs(300),async {
-        let network=testkit::bridge_network("messaging-pg").await?;
-        let pg=testkit::postgres_tls(testkit::NetworkAttachment{network:network.name(),dns_name:"messaging-pg"}, testkit::PgTlsServerIdentity::MatchingHost).await?;
-        let db=Db::install(&pg,encoding).await?;
-        Ok::<_,anyhow::Error>((network,pg,db))
-    }).await.context("PG preparation timed out")?.context("PG preparation")?;
-    let behavior=tokio::time::timeout(Duration::from_secs(120),Box::pin(scenario(&db))).await.context("PG behavior timed out").and_then(|r|r.context("PG behavior"));
-    let cleanup=tokio::time::timeout(Duration::from_secs(20),async {
-        tokio::join!(db.owner.close(),db.writer.close(),db.worker.close());
-    }).await;
-    if cleanup.is_err(){behavior.context("PG cleanup also timed out")?; anyhow::bail!("PG cleanup timed out");}
+pub async fn run(encoding: Encoding, scenario: impl AsyncFnOnce(&Db) -> Result<()>) -> Result<()> {
+    let (_network, _pg, db) = tokio::time::timeout(Duration::from_secs(300), async {
+        let network = testkit::bridge_network("messaging-pg").await?;
+        let pg = testkit::postgres_tls(
+            testkit::NetworkAttachment {
+                network: network.name(),
+                dns_name: "messaging-pg",
+            },
+            testkit::PgTlsServerIdentity::MatchingHost,
+        )
+        .await?;
+        let db = Db::install(&pg, encoding).await?;
+        Ok::<_, anyhow::Error>((network, pg, db))
+    })
+    .await
+    .context("PG preparation timed out")?
+    .context("PG preparation")?;
+    let behavior = tokio::time::timeout(Duration::from_secs(120), Box::pin(scenario(&db)))
+        .await
+        .context("PG behavior timed out")
+        .and_then(|r| r.context("PG behavior"));
+    let cleanup = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(db.owner.close(), db.writer.close(), db.worker.close());
+    })
+    .await;
+    if cleanup.is_err() {
+        behavior.context("PG cleanup also timed out")?;
+        anyhow::bail!("PG cleanup timed out");
+    }
     behavior
 }

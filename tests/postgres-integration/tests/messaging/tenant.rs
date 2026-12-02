@@ -1,10 +1,10 @@
 use crate::db::*;
-use anyhow::{Context,Result};
+use anyhow::{Context, Result};
 use rss_request_context::TenantId;
 use rss_transactional_messaging::fence::ExecutionBinding;
 
 #[tokio::test]
-async fn same_id_is_independent_under_restricted_logins()->Result<()> {
+async fn same_id_is_independent_under_restricted_logins() -> Result<()> {
     run(Encoding::Utf8,async |db|{
         let first=binding(1)?;
         let second=ExecutionBinding::new(first.storage(),TenantId::parse(OTHER)?,first.epoch());
