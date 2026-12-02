@@ -66,7 +66,7 @@ impl Drop for BridgeNetwork {
     }
 }
 impl BridgeNetwork {
-    fn remove(mut self) -> std::io::Result<()> {
+    pub fn remove(mut self) -> std::io::Result<()> {
         remove_bridge(&std::mem::take(&mut self.name))
     }
 }

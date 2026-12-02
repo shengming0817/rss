@@ -45,6 +45,10 @@ pub struct PgTlsFixture {
 }
 
 impl PgTlsFixture {
+    pub async fn remove(self) -> Result<()> {
+        Ok(self._container.rm().await?)
+    }
+
     pub fn params(&self) -> &PgConnParams {
         &self.params
     }

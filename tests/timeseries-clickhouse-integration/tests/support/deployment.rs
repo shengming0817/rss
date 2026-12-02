@@ -1,0 +1,181 @@
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use std::time::Duration;
+pub const TENANT: &str = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+pub const OTHER: &str = "11111111-1111-4111-8111-111111111111";
+const ROLES: &str = "CREATE ROLE ch_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE ch_runtime LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; CREATE ROLE ch_guard LOGIN PASSWORD 'fixture-only' NOSUPERUSER NOBYPASSRLS; GRANT CREATE ON DATABASE rss_test TO ch_owner;";
+const GRANTS: &str = "GRANT USAGE ON SCHEMA rss_ts_ch TO ch_runtime,ch_guard; GRANT SELECT ON rss_ts_ch.installation TO ch_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON rss_ts_ch.namespaces,rss_ts_ch.definitions,rss_ts_ch.streams,rss_ts_ch.batches,rss_ts_ch.identities,rss_ts_ch.attempts,rss_ts_ch.fences,rss_ts_ch.plans,rss_ts_ch.summaries,rss_ts_ch.ranges TO ch_runtime; GRANT SELECT ON rss_ts_ch.active_attempts,rss_ts_ch.guard_identity TO ch_guard;";
+pub struct Deployment<'a> {
+    pub ch: &'a testkit::ClickHouseFixture,
+    pub pg: &'a testkit::PgTlsFixture,
+}
+
+pub async fn run(
+    name: &str,
+    scenario: impl AsyncFnOnce(&Deployment<'_>, &PgPool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use futures::FutureExt;
+    let mut bridge = None;
+    let mut pg = None;
+    let mut ch = None;
+    let mut admin = None;
+    let pg_name = format!("{name}-pg");
+    let prepare = async {
+        let network = bridge.insert(testkit::bridge_network(name).await?);
+        let postgres = pg.insert(
+            testkit::postgres_tls(
+                testkit::NetworkAttachment {
+                    network: network.name(),
+                    dns_name: &pg_name,
+                },
+                testkit::PgTlsServerIdentity::MatchingHost,
+            )
+            .await?,
+        );
+        let p = postgres.params();
+        let base = PgConnectOptions::new()
+            .host(&p.host)
+            .port(p.port)
+            .database(&p.database)
+            .ssl_mode(PgSslMode::VerifyFull)
+            .ssl_root_cert_from_pem(postgres.ca_pem().as_bytes().to_vec());
+        let pool = admin.insert(
+            PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(base.clone().username(&p.username).password(&p.password))
+                .await?,
+        );
+        let instance: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
+            .fetch_one(&*pool)
+            .await?;
+        let installation = schema(&instance).await?;
+        install_control(pool, &installation.control, &instance).await?;
+        let server = ch.insert(
+            testkit::clickhouse_tls(
+                testkit::NetworkAttachment {
+                    network: network.name(),
+                    dns_name: name,
+                },
+                &pg_name,
+                postgres.ca_pem(),
+            )
+            .await?,
+        );
+        install_data(server, &installation.clickhouse).await?;
+        anyhow::Ok(())
+    };
+    let prepared = tokio::time::timeout(Duration::from_secs(540), prepare)
+        .await
+        .context("PG/CH preparation timed out")
+        .and_then(|r| r.context("PG/CH preparation failed"));
+    let result = match (prepared, &pg, &ch, &admin) {
+        (Ok(()), Some(pg), Some(ch), Some(admin)) => {
+            let deployment = Deployment { pg, ch };
+            std::panic::AssertUnwindSafe(tokio::time::timeout(
+                Duration::from_secs(150),
+                scenario(&deployment, admin),
+            ))
+            .catch_unwind()
+            .await
+            .map_err(|_| anyhow::anyhow!("PG/CH behavior assertion panicked"))
+            .and_then(|r| r.context("PG/CH behavior timed out"))
+            .and_then(|r| r.context("PG/CH behavior failed"))
+        }
+        (Err(e), ..) => Err(e),
+        _ => Err(anyhow::anyhow!("PG/CH preparation lost a resource")),
+    };
+    let cleanup = tokio::time::timeout(Duration::from_secs(35), async {
+        if let Some(pool) = admin {
+            pool.close().await;
+        }
+        let ch = match ch {
+            Some(c) => c.remove().await,
+            None => Ok(()),
+        };
+        let pg = match pg {
+            Some(p) => p.remove().await,
+            None => Ok(()),
+        };
+        let bridge = bridge.map(testkit::BridgeNetwork::remove).transpose();
+        anyhow::ensure!(
+            ch.is_ok() && pg.is_ok() && bridge.is_ok(),
+            "resource removal: CH {ch:?}, PG {pg:?}, bridge {bridge:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("PG/CH cleanup timed out")
+    .and_then(|r| r);
+    match (result, cleanup) {
+        (Err(e), Err(clean)) => Err(e.context(format!("PG/CH cleanup also failed: {clean:#}"))),
+        (r, Ok(())) => r,
+        (Ok(()), Err(e)) => Err(e.context("PG/CH cleanup failed")),
+    }
+}
+async fn install_control(admin: &PgPool, control: &str, instance: &str) -> anyhow::Result<()> {
+    sqlx::raw_sql(ROLES).execute(admin).await?;
+    let mut owner = admin.acquire().await?;
+    sqlx::query("SET ROLE ch_owner")
+        .execute(&mut *owner)
+        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(control))
+        .execute(&mut *owner)
+        .await?;
+    // External fresh-install owner binds both stores before granting runtime access.
+    sqlx::query("UPDATE rss_ts_ch.installation SET id=$1::text::uuid")
+        .bind(instance)
+        .execute(&mut *owner)
+        .await?;
+    sqlx::raw_sql(GRANTS).execute(&mut *owner).await?;
+    sqlx::query("RESET ROLE").execute(&mut *owner).await?;
+    drop(owner);
+    Ok(())
+}
+async fn install_data(
+    ch: &testkit::ClickHouseFixture,
+    statements: &[String],
+) -> anyhow::Result<()> {
+    for sql in statements {
+        ch.sql(sql).await?;
+    }
+    ch.sql("CREATE USER ch_reader IDENTIFIED WITH sha256_password BY 'fixture-only'; CREATE USER ch_other IDENTIFIED WITH sha256_password BY 'fixture-only'; CREATE USER ch_writer IDENTIFIED WITH sha256_password BY 'fixture-only'; CREATE USER ch_maint IDENTIFIED WITH sha256_password BY 'fixture-only'; GRANT SELECT ON rss_ts_ch.installation TO ch_reader,ch_other,ch_writer,ch_maint; GRANT SELECT ON rss_ts_ch.raw TO ch_reader,ch_other,ch_maint; GRANT SELECT ON rss_ts_ch.summaries TO ch_reader,ch_other,ch_maint; GRANT SELECT ON rss_ts_ch.active_attempts TO ch_writer; GRANT SELECT ON rss_ts_ch.guard_identity TO ch_writer; GRANT INSERT ON rss_ts_ch.raw TO ch_writer; GRANT INSERT ON rss_ts_ch.summaries TO ch_writer; GRANT CREATE TEMPORARY TABLE ON *.* TO ch_writer; GRANT ALTER DELETE ON rss_ts_ch.raw TO ch_maint; GRANT ALTER DELETE ON rss_ts_ch.summaries TO ch_maint; GRANT SELECT ON system.* TO ch_maint; GRANT SHOW ACCESS ON *.* TO ch_maint; GRANT SHOW COLUMNS ON rss_ts_ch.* TO ch_maint; GRANT KILL QUERY ON *.* TO ch_maint;").await?;
+    for table in ["raw", "summaries"] {
+        ch.sql(&format!("CREATE ROW POLICY tenant_{table} ON rss_ts_ch.{table} USING tenant='{TENANT}' TO ch_reader; CREATE ROW POLICY other_{table} ON rss_ts_ch.{table} USING tenant='{OTHER}' TO ch_other; CREATE ROW POLICY maintain_{table} ON rss_ts_ch.{table} USING 1 TO ch_maint,default;")).await?;
+    }
+    Ok(())
+}
+#[derive(serde::Deserialize)]
+struct Schema {
+    control: String,
+    clickhouse: Vec<String>,
+}
+async fn schema(instance: &str) -> anyhow::Result<Schema> {
+    match std::env::var("RSS_CH_SCHEMA") {
+        Ok(binary) => {
+            use tokio::io::AsyncWriteExt;
+            let mut child = tokio::process::Command::new(&binary)
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
+            stdin.write_all(&serde_json::to_vec(instance)?).await?;
+            drop(stdin);
+            let output =
+                tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await??;
+            anyhow::ensure!(
+                output.status.success() && output.stdout.len() < 131072,
+                "schema consumer failed"
+            );
+            eprintln!("external-provider-consumer PASS {binary}");
+            Ok(serde_json::from_slice(&output.stdout)?)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(Schema {
+            control: rss_timeseries_clickhouse::CONTROL_SQL.into(),
+            clickhouse: rss_timeseries_clickhouse::installation_sql(instance)?,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
