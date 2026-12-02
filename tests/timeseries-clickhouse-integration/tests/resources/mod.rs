@@ -91,27 +91,61 @@ async fn public_read_keeps_one_deadline_across_owner_queue_and_network() -> anyh
 
 #[tokio::test]
 async fn cancelled_owner_close_rejects_new_work_and_finishes_draining() -> anyhow::Result<()> {
-    prove("ch-close",async |f|{
-        let d=definition(TENANT)?;f.register(&d).await?;
-        let relay=Relay::new(f.ch).await?;
-        let pool=f.pool(2).await?;
-        let store=relay.store(pool.clone(),limits()?).await?;
-        let mut gate=relay.gate(Point::RawInsert,Stage::After).await;
-        let b=stream_batch(&d,"source","closing",1)?;
-        let mut writing=Box::pin(write(&store,b.clone()));
-        tokio::select!{r=&mut writing=>anyhow::bail!("write escaped response gate: {r:?}"),r=gate.wait()=>r?}
-        {
-            let mut close=Box::pin(store.owner.close(deadline()?));
-            tokio::select!{biased; r=&mut close=>anyhow::bail!("owner closed with active write: {r:?}"),()=std::future::ready(())=>{}}
+    prove("ch-close", async |f| {
+        let d = definition(TENANT)?;
+        f.register(&d).await?;
+        let relay = Relay::new(f.ch).await?;
+        let pool = f.pool(2).await?;
+        let mut caps = limits()?;
+        caps.max_in_flight = NonZeroU32::MIN;
+        caps.max_waiters = 1;
+        let store = relay.store(pool.clone(), caps).await?;
+        let tenant = bind(&store.owner, OTHER, "ch_other").await?;
+        let request = read_request(&definition(OTHER)?, 1)?;
+        let mut gate = relay.gate(Point::RawInsert, Stage::After).await;
+        let batch = stream_batch(&d, "source", "closing", 1)?;
+        let mut writing = Box::pin(write(&store, batch.clone()));
+        tokio::select! {
+            result = &mut writing => anyhow::bail!("write escaped response gate: {result:?}"),
+            arrived = gate.wait() => arrived?,
         }
+
+        let (entered, queued) = tokio::sync::oneshot::channel();
+        let mut readers = tokio::task::JoinSet::new();
+        readers.spawn(async move {
+            let mut read = Box::pin(tenant.query(&request, None, deadline()?));
+            tokio::select! {
+                biased;
+                result = &mut read => anyhow::bail!("reader did not queue: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            entered.send(()).map_err(|_| anyhow::anyhow!("queue observer dropped"))?;
+            anyhow::Ok(read.await)
+        });
+        queued.await?;
+        // One admitted write and one queued reader fill this owner's two limits.
+        let query = read_request(&d, 1)?;
+        assert!(matches!(store.query(&query, None, deadline()?).await, Err(Error::Unavailable)));
+        {
+            let mut closing = Box::pin(store.owner.close(deadline()?));
+            tokio::select! {
+                biased;
+                result = &mut closing => anyhow::bail!("close escaped the active write: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        let woken = tokio::time::timeout(Duration::from_secs(2), readers.join_next()).await?
+            .ok_or(Error::Invariant)???;
+        assert!(matches!(woken, Err(Error::Unavailable)));
         assert!(!pool.is_closed());
-        assert!(matches!(store.query(&read_request(&d,1)?,None,deadline()?).await,Err(Error::Unavailable)));
+        assert!(matches!(store.query(&query, None, deadline()?).await, Err(Error::Unavailable)));
+
         gate.release();
         confirmed(writing.await?)?;
         store.owner.close(deadline()?).await?;
         assert!(pool.is_closed());
-        assert!(matches!(pool.acquire().await,Err(sqlx::Error::PoolClosed)));
-        assert!(matches!(f.store.receipt(&authorized_receipt(&b)?,deadline()?).await?,Lookup::Found(_)));
+        assert!(matches!(pool.acquire().await, Err(sqlx::Error::PoolClosed)));
+        assert!(matches!(f.store.receipt(&authorized_receipt(&batch)?, deadline()?).await?, Lookup::Found(_)));
         Ok(())
     }).await
 }
