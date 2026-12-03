@@ -3129,13 +3129,21 @@ name = "observation-postgres-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
+ "rss-contract",
  "rss-examples",
+ "rss-observation",
  "rss-observation-postgres",
+ "rss-projection",
  "rss-projection-postgres",
+ "rss-request-context",
  "serde_json",
  "sqlx",
+ "tempfile",
  "testkit",
  "tokio",
+ "tokio-util",
+ "tracing-subscriber",
 ]
 
 [[package]]
