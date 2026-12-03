@@ -8,11 +8,35 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["example"]
+example = ["dep:rss-examples"]
+messaging = ["rss-reconcile-postgres/transactional-messaging", "dep:rss-contract", "dep:rss-transactional-messaging", "dep:rss-transactional-messaging-postgres"]
+
+[dependencies]
+rss-examples = { path = "../../crates/examples", optional = true, features = ["reconcile-pg"] }
+rss-contract = { workspace = true, optional = true }
+rss-transactional-messaging = { workspace = true, optional = true }
+rss-transactional-messaging-postgres = { workspace = true, optional = true }
+
 [dev-dependencies]
 anyhow.workspace = true
-rss-examples = { path = "../../crates/examples", features = ["reconcile-pg"] }
+rss-reconcile.workspace = true
 rss-reconcile-postgres.workspace = true
+rss-request-context.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[test]]
+name = "suite"
+required-features = ["example"]
+
+[[test]]
+name = "reconcile_messaging"
+required-features = ["messaging"]

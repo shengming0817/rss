@@ -1,23 +1,10 @@
 //! The component owns provisioning and post-run durable assertions.
-use super::*;
+use crate::pg;
+use std::time::Duration;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn example_consumer() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(120), async {
-        let network = testkit::bridge_network("saga-example").await?;
-        let fixture = testkit::postgres_tls(
-            testkit::NetworkAttachment {
-                network: network.name(),
-                dns_name: "saga-example",
-            },
-            testkit::PgTlsServerIdentity::MatchingHost,
-        )
-        .await?;
-        let owner = provision(&fixture).await?;
-        let input = testkit::example_process::pg_input(
-            &fixture,
-            "saga_runtime",
-            "11111111-2222-4333-8444-555555555555",
-        );
+    pg::prove(async |db| {
+        let input = db.login.example_input(pg::TENANT);
         match std::env::var("RSS_SAGA_EXAMPLE") {
             Ok(binary) => {
                 anyhow::ensure!(!binary.is_empty(), "empty external example selection");
@@ -32,12 +19,10 @@ async fn example_consumer() -> anyhow::Result<()> {
         }
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM rss_saga.journal WHERE protected IS NOT NULL")
-                .fetch_one(&owner)
+                .fetch_one(&db.admin)
                 .await?;
         anyhow::ensure!(count == 2, "durable example result missing");
-        owner.close().await;
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })
-    .await??;
-    Ok(())
+    .await
 }
