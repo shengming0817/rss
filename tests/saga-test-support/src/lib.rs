@@ -20,6 +20,11 @@ impl Clock {
         Self(Instant::now())
     }
 }
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Timer for Clock {
     #[allow(clippy::disallowed_methods)] // reason: elapsed time comes from this injected origin.
     fn now(&self) -> Duration {

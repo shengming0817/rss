@@ -32,6 +32,7 @@ members = [
   "crates/saga",
   "crates/saga-postgres",
   "tests/saga-postgres-integration",
+  "tests/saga-test-support",
   "crates/device-command",
   "crates/device-command-postgres",
   "tests/device-command-postgres-integration",

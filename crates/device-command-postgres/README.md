@@ -132,3 +132,31 @@ a command or outbox row. A new command with the old coordinate remains fenced.
 The final `PgStore::new` argument selects authority-supersede page size using `BatchLimit` (1–1024).
 `BatchLimit::default()` retains 64. All pages share the caller's transaction and deadline; recovery
 cursors become usable only after the caller confirms commit.
+
+### Reproducing authority takeover measurements
+
+Use an isolated PostgreSQL fixture on the same host and choose the comparison revision, active
+command counts and supersession page size explicitly. For PostgreSQL 17.6 and page size 64:
+
+```sh
+export CI_MEASUREMENT='{"baseline":"<40-hex-comparison-commit>","load":{"active":[0,1,64,65,256,1024]},"configuration":{"pg_version_num":170006,"page_size":64}}'
+python3 tests/device-command-postgres-integration/compare_authority.py --ci \
+  --output .local-ci-runs/authority-ci-01
+```
+
+This runs the explicit `make ci CI_PART=tests` measurement on the current checkout. The
+exporter verifies the successful provider verdict against the exact build manifest, then
+saves both and a `measurement.json` containing the candidate, archive digest, executed
+binary and test name, Cargo arguments, resolved features, target platforms and samples.
+
+To measure a revision that predates this harness, use the same `CI_MEASUREMENT` and run:
+
+```sh
+python3 tests/device-command-postgres-integration/compare_authority.py \
+  --candidate HEAD --output .local-ci-runs/authority-comparison-01
+```
+
+Choose a new output directory. The comparison runs the candidate's test code with each
+revision's production libraries. It fetches dependencies under each original lockfile,
+checks external versions and checksums after overlaying the harness, and runs both revisions on the same host. It validates every
+requested sample and retains separate baseline and candidate JSON and process logs.
