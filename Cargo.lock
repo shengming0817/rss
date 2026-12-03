@@ -132,10 +132,16 @@ name = "archive-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-sdk-s3",
+ "base64 0.22.1",
+ "futures",
  "ring",
  "rss-examples",
+ "rss-request-context",
  "rss-transactional-messaging",
+ "rss-transactional-messaging-postgres",
  "rss-transactional-messaging-recovery",
+ "rss-transactional-messaging-recovery-s3",
  "serde_json",
  "sqlx",
  "testkit",
@@ -3510,6 +3516,7 @@ dependencies = [
  "rss-request-context",
  "rss-transactional-messaging",
  "rss-transactional-messaging-postgres",
+ "rss-transactional-messaging-recovery",
  "rss-transactional-messaging-runtime",
  "rss-transactional-messaging-testkit",
  "serde_json",
@@ -4708,6 +4715,7 @@ name = "rss-transactional-messaging-recovery-s3"
 version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
+ "aws-smithy-runtime-api",
  "base64 0.22.1",
  "rss-transactional-messaging",
  "rss-transactional-messaging-recovery",

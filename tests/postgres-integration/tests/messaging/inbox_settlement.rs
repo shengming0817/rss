@@ -24,7 +24,7 @@ async fn stale_claim_cannot_finish_replacement_and_unknown_is_deduplicated() -> 
 async fn scenario(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     let runtime = db.runtime(bound).await?;
-    effect::table(db).await?;
+    effect::table(&db.owner).await?;
     let inbox = PgInboxStore::new(
         runtime.clone(),
         LeaseRenewalPolicy::from_ttl(Duration::from_secs(10))?,

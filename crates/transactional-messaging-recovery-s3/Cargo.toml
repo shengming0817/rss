@@ -17,5 +17,8 @@ base64.workspace = true
 sha2.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true, features = ["time"] }
+[dev-dependencies]
+aws-smithy-runtime-api.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 [lints]
 workspace = true

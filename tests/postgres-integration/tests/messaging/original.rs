@@ -66,7 +66,7 @@ async fn original_claim_wakeup_and_dead_letters_follow_each_append_coordinate() 
 }
 
 async fn scenario(db: &Db) -> Result<()> {
-    effect::table(db).await?;
+    effect::table(&db.owner).await?;
     let old = binding(1)?;
     let epoch = binding(2)?;
     let target = ExecutionBinding::new(
@@ -133,7 +133,7 @@ async fn authorized_member(db: &Db) -> Result<()> {
     let old = binding(1)?;
     let current = binding(2)?;
     let id = "dr-member";
-    effect::table(db).await?;
+    effect::table(&db.owner).await?;
     seed(db, id, None, old).await?;
     let prior = projection(db, old, Write(TerminalDisposition::Succeeded)).await?;
     assert_eq!(
