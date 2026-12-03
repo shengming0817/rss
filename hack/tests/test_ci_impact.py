@@ -790,9 +790,11 @@ pub use cases::shared::Original;
             "crates/projection-postgres/src/lib.rs": {"observation-postgres", "projection-postgres"},
             "crates/transactional-messaging-postgres/migrations/install.sql": {
                 "postgres", "webhook", "kafka", "mqtt", "archive", "device-command-postgres",
-                "identity-postgres", "audit-postgres", "ledger-postgres"},
+                "identity-postgres", "audit-postgres", "ledger-postgres", "reconcile-postgres"},
             "crates/identity-oidc/src/entra.rs": {"identity-oidc"},
             "crates/mqtt/src/outbox.rs": {"mqtt"},
+            "crates/transactional-messaging-recovery-s3/src/lib.rs": {"archive"},
+            "tests/archive-integration/tests/archive/versions.rs": {"archive"},
             "tests/mqtt-integration/tests/scenarios/outbox_wire.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/restart.rs": {"mqtt"},
             "tests/mqtt-integration/tests/scenarios/worker_terminal.rs": {"mqtt"},
@@ -806,6 +808,20 @@ pub use cases::shared::Original;
                 actual = {e["affected_consumer"].removesuffix("-integration") for triggers in events.values()
                           for e in triggers if e["changed_input"] == path}
                 self.assertEqual(actual, expected)
+        mutation = "crates/transactional-messaging-postgres/src/recovery/mutation.rs"
+        fixtures = "tests/fixtures/recovery_example.rs"
+        more = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", mutation), ("M", fixtures)], facts, groups, set(), more, old=False)
+        pg_owner = "rss-transactional-messaging-postgres"
+        self.assertEqual({groups[k]["id"] for k, rows in more.items()
+                          if groups[k]["owner_package"] == pg_owner and groups[k]["consumer"] == "postgres-integration"
+                          and any(e["changed_input"] == mutation for e in rows)},
+                         {"pg.recovery.receipt", "pg.recovery.window"})
+        self.assertTrue({"postgres-integration", "archive-integration"} <= {
+            e["affected_consumer"] for rows in more.values() for e in rows if e["changed_input"] == fixtures})
+        self.assertEqual({groups[k]["id"] for k, rows in events.items()
+                          if any(e["changed_input"] == "tests/archive-integration/tests/archive/versions.rs" for e in rows)},
+                         {"s3.archive.version"})
         messaging_schema = "crates/transactional-messaging-postgres/migrations/install.sql"
         audit_ledger_profiles = {
             (groups[key]["id"], tuple(groups[key]["features"]))
@@ -873,6 +889,73 @@ pub use cases::shared::Original;
         self.assertEqual({g["id"] for g in groups.values() if g["role"] == "scale"}, {"ch.scale"})
         self.assertEqual({g["id"] for g in groups.values() if g["role"] == "child"}, {"ch.crash_child"})
 
+    def test_projection_private_shared_and_crash_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        owner = "crates/projection-postgres/"
+        cases = "tests/projection-postgres-integration/tests/cases/"
+        batch, page = owner + "src/execution/batch.rs", owner + "src/journal_page.sql"
+        schema, txn = owner + "migrations/install.sql", owner + "src/transaction.rs"
+        worker, support = cases + "crash_worker.rs", "tests/fixtures/pg_roles.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (batch, page, schema, txn, worker, support)],
+                            facts, groups, set(), events, old=False)
+
+        def matches(path, role):
+            return {groups[k]["id"] for k, rows in events.items() if groups[k]["role"] == role
+                    and any(e["changed_input"] == path and not e["compiled_input"] for e in rows)}
+
+        consumers = {"projection-postgres.consumer", "observation-postgres.consumer"}
+        self.assertEqual(matches(batch, "regular"), consumers | {"projection.batch", "projection.ack_loss"})
+        self.assertEqual(matches(page, "regular"), consumers | {"projection.journal_page", "projection.ack_loss"})
+        self.assertEqual(matches(batch, "scale"), {"projection.batch_scale"})
+        self.assertFalse(matches(page, "scale"))
+        self.assertEqual(matches(worker, "regular"), {"projection.crash"})
+        self.assertEqual(matches(worker, "child"), {"projection.crash_worker"})
+        regular = {g["id"] for g in groups.values()
+                   if g["owner_package"] == "rss-projection-postgres" and g["role"] == "regular"}
+        for shared in (schema, txn):
+            self.assertTrue(regular | consumers <= matches(shared, "regular"))
+        self.assertTrue(any(e["changed_input"] == support and e["compiled_input"] ==
+                            "tests/projection-postgres-integration/tests/pg.rs"
+                            for rows in events.values() for e in rows))
+
+    def test_reconcile_profiles_and_private_test_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {k: g for k, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["consumer"] == "reconcile-postgres-integration"}
+        message_sql = "crates/transactional-messaging-postgres/migrations/install.sql"
+        install = "crates/reconcile-postgres/migrations/install.sql"
+        example = "crates/examples/src/reconcile.rs"
+        scan = "tests/reconcile-postgres-integration/tests/base/scan.rs"
+        bridge = "crates/reconcile-postgres/src/messaging.rs"
+        shared = "crates/reconcile-postgres/src/transaction.rs"
+        events = {}
+        for old in (False, True):
+            impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (message_sql, install, example, scan, bridge, shared)],
+                                facts, groups, set(), events, old=old)
+        for side in ("base", "head"):
+            self.assertEqual({groups[k]["id"] for k, rows in events.items()
+                              if any(e["changed_input"] == bridge and e["side"] == side for e in rows)},
+                             {"reconcile-postgres.messaging"})
+
+        def selected(path, binary=None):
+            return {(groups[k]["id"], tuple(groups[k]["features"])) for k, rows in events.items()
+                    if (binary is None or groups[k]["binary"] == binary)
+                    and any(e["changed_input"] == path for e in rows)}
+
+        self.assertEqual(selected(message_sql), {("reconcile-postgres.messaging", ("messaging",))})
+        self.assertEqual(selected(example), {("reconcile-postgres.consumer", ())})
+        self.assertEqual(selected(scan, "reconcile_pg"), {("reconcile-postgres.scan", ())})
+        self.assertEqual(selected(install), {(g["id"], tuple(g["features"])) for g in groups.values()})
+        self.assertEqual(selected(shared), selected(install))
+
     def test_timeseries_provider_inputs_cover_their_actual_risks(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
@@ -911,6 +994,45 @@ pub use cases::shared::Original;
                                 ("timeseries-timescaledb-integration", "timescale_storage")]:
             self.assertIn((package, f"tests/{package}/tests/{target}.rs"), direct_readers)
 
+    def test_device_command_groups_follow_real_consumers_and_shared_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {k: g for k, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["consumer"] == "device-command-postgres-integration"}
+        regular = {"access", "authority", "consumer", "direct", "inbox", "outbox", "recovery"}
+        owner = "crates/device-command-postgres/"
+        tests = "tests/device-command-postgres-integration/tests/"
+        shared = regular | {"recovery-scale"}
+        cases = {
+            owner + "src/supersede.rs": {"authority", "consumer", "direct"},
+            owner + "src/store.rs": shared,
+            owner + "src/persistence.rs": shared,
+            owner + "migrations/0001_create_device_command.sql": shared,
+            "crates/transactional-messaging-postgres/src/transaction.rs": shared,
+            tests + "suite.rs": shared,
+            tests + "direct/mod.rs": {"direct"},
+            tests + "examples/mod.rs": {"consumer"},
+            tests + "support/publish.rs": {"inbox", "recovery", "recovery-scale"},
+            tests + "support/volume.rs": {"recovery-scale"},
+            tests + "recovery_scale/mod.rs": {"recovery-scale"},
+            tests + "authority_cost/mod.rs": set(),
+            "crates/timeseries/src/lib.rs": set(),
+        }
+        self.assertEqual({g["id"] for g in groups.values() if g["role"] == "measurement"},
+                         {"device-command-postgres.authority-cost"})
+        for status, old in [("M", False), ("D", True)]:
+            events = {}
+            impact.analyze_side(RSS_ROOT, "HEAD", [(status, p) for p in cases],
+                                facts, groups, set(), events, old=old)
+            for path, expected in cases.items():
+                with self.subTest(path=path, old=old):
+                    actual = {groups[k]["id"].removeprefix("device-command-postgres.")
+                              for k, rows in events.items() if groups[k]["role"] != "measurement"
+                              and any(e["changed_input"] == path for e in rows)}
+                    self.assertEqual(actual, expected)
+
     def test_identity_pg_receipt_batch_and_fixture_trigger_boundaries(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
@@ -938,6 +1060,46 @@ pub use cases::shared::Original;
             with self.subTest(path=path):
                 self.assertEqual({groups[k]['id'] for k, rows in events.items()
                                   if any(e['changed_input'] == path for e in rows)}, expected)
+
+    def test_saga_actual_profiles_and_independent_provider_risks(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {k: g for k, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["consumer"] == "saga-postgres-integration"}
+        base = "tests/saga-postgres-integration/tests/"
+        example = "crates/examples/src/saga/actions.rs"
+        shared = "tests/saga-test-support/src/lib.rs"
+        worker = base + "process/worker.rs"
+        fencing = base + "cases/fencing.rs"
+        schema = "crates/saga-postgres/migrations/install.sql"
+        unrelated = "crates/identity-oidc/src/entra.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (example, worker, fencing, schema, unrelated, shared)],
+                            facts, groups, set(), events, old=False)
+
+        def direct(path):
+            # Entries with a compiled reader are refined by rustc dep-info in the archive.
+            return {groups[key]["id"] for key, rows in events.items()
+                    if any(row["changed_input"] == path and not row["compiled_input"] for row in rows)}
+
+        self.assertEqual(direct(example), {"saga-postgres.consumer"})
+        self.assertEqual(direct(fencing), {"saga-pg.fencing"})
+        self.assertEqual(direct(worker), {"saga.process-recovery", "saga.process-child"})
+        self.assertFalse(direct(unrelated))
+        self.assertEqual(direct(shared), {g["id"] for g in groups.values() if g["binary"] != "suite"})
+        selected, _ = impact.analyze_side(RSS_ROOT, "HEAD", [("M", shared)], facts, groups, set(), {}, old=False)
+        self.assertEqual(selected, {"saga-test-support", "saga-postgres-integration"})
+        self.assertEqual(direct(schema), {g["id"] for g in groups.values()})
+        parent = next(g for g in groups.values() if g["id"] == "saga.process-recovery")
+        child = next(g for g in groups.values() if g["id"] == "saga.process-child")
+        self.assertEqual((parent["role"], child["role"]), ("regular", "child"))
+        self.assertEqual(parent["features"], ["redis-effect"])
+        self.assertEqual(parent["features"], child["features"])
+        self.assertTrue(parent["owns_containers"])
+        self.assertFalse(child["owns_containers"])
+        self.assertEqual({g["role"] for g in groups.values() if g["binary"] == "saga_measure"}, {"measurement"})
 
     def test_scale_triggers_known_or_unknown_outbox_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")

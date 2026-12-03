@@ -90,7 +90,7 @@ async fn staged_terminal_writes_rollback_together_and_rejection_uses_savepoint()
 
 async fn rollback_and_reject(db: &Db) -> Result<()> {
     let bound = binding(1)?;
-    effect::table(db).await?;
+    effect::table(&db.owner).await?;
     seed(db, "callback", None, bound).await?;
     let gate = Arc::new(Gate::default());
     let p = projection(
@@ -170,7 +170,7 @@ async fn expired_inbox_fences_the_in_flight_effect() -> Result<()> {
 async fn observe_lease(db: &Db, expiry: Option<&'static str>, expected: Status) -> Result<()> {
     let bound = binding(1)?;
     let id = "in-flight";
-    effect::table(db).await?;
+    effect::table(&db.owner).await?;
     seed(db, id, None, bound).await?;
     let gate = Arc::new(Gate::default());
     let p = projection(
@@ -224,7 +224,7 @@ async fn pending_commit_requires_fresh_ownership_before_effect_replay() -> Resul
 async fn pending_commit(db: &Db) -> Result<()> {
     let bound = binding(1)?;
     let id = "pending-commit";
-    effect::table(db).await?;
+    effect::table(&db.owner).await?;
     seed(db, id, None, bound).await?;
     let p = projection(db, bound, Write(TerminalDisposition::Succeeded)).await?;
     p.inject_next_projection_fault(PgTransactionFault::CommitPending, async {})?;
@@ -306,7 +306,7 @@ impl PgConsumerEffect<Vec<u8>> for FailAfterWrite {
 async fn rollback_ack_loss_preserves_original_ownership() -> Result<()> {
     run(Encoding::Utf8, async |db| {
         let bound = binding(1)?;
-        effect::table(db).await?;
+        effect::table(&db.owner).await?;
         seed(db, "rollback-ack", None, bound).await?;
         let p = projection(db, bound, FailAfterWrite).await?;
         p.inject_next_projection_fault(PgTransactionFault::RollbackFailedAfterAck, async {})?;
@@ -320,7 +320,7 @@ async fn rollback_ack_loss_preserves_original_ownership() -> Result<()> {
 async fn settlement_permission_denial_preserves_original_ownership() -> Result<()> {
     run(Encoding::Utf8,async |db| {
         let bound=binding(1)?;
-        effect::table(db).await?;
+        effect::table(&db.owner).await?;
         seed(db,"permission",None,bound).await?;
         let p=projection(db,bound,Write(TerminalDisposition::Succeeded)).await?;
         sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION rss_transactional_messaging.settle_outbox(uuid,bigint,uuid,bigint,text,uuid,text) FROM r5_consumer").execute(&db.owner).await?;
@@ -350,7 +350,7 @@ async fn committed_unknown_receipt_survives_body_reclamation() -> Result<()> {
         use rss_transactional_messaging::outbox::{OutboxMessage, PendingMessage};
         let bound = binding(1)?;
         let id = "reclaimed";
-        effect::table(db).await?;
+        effect::table(&db.owner).await?;
         seed(db, id, None, bound).await?;
         let p = projection(db, bound, Write(TerminalDisposition::Succeeded)).await?;
         p.inject_next_projection_fault(PgTransactionFault::CommitUnknownAfterAck, async {})?;

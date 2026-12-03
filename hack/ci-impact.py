@@ -516,7 +516,10 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
     affected = package_closure(set(inputs) | seeds, reverse)
     trees, private, modules = {}, {}, {}
     targets = {g['source'] for g in groups.values()}
+    input_gates = {}
     for group in groups.values():
+        for path in group['inputs']:
+            input_gates.setdefault(group['owner_package'], {}).setdefault(path, set()).add(group.get('inputs_feature'))
         profile = (group['consumer'], group['default'], tuple(group['features']))
         private.setdefault((profile, group['owner_package']), []).extend(group['inputs'])
         modules.setdefault((profile, group['binary']), []).extend(group['test_inputs'])
@@ -530,9 +533,16 @@ def analyze_side(root, revision, changes, facts, groups, seeds, evidence, *, old
         tree = trees[profile]
         if group['owner_package'] not in tree:
             raise ValueError(f'{key}: production owner absent from consumer profile')
+        gate = group.get('inputs_feature')
+        if gate and gate not in tree[group['owner_package']]:
+            raise ValueError(f'{key}: private input feature absent from consumer profile')
         matches = [(path, reason, '') for path, reason in explicit[key]]
         for package in inputs.keys() & tree.keys():
             for path, reader, status in inputs[package]:
+                gates = {feature for rule, features in input_gates.get(package, {}).items()
+                         if ci_risk.hits(path, (rule,)) for feature in features}
+                if gates and None not in gates and gates.isdisjoint(tree[package]):
+                    continue
                 reason, compiled = 'shared-or-unmapped', ''
                 if ci_risk.hits(path, group['scale_inputs']):
                     reason = 'scale-input'

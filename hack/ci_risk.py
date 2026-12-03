@@ -38,7 +38,7 @@ def declarations(root, metadata, *, require=True):
             if not end or '/* rss-ci' in rest or set(data) != {'risk_group'} or not data['risk_group']:
                 raise ValueError(f'{source}: invalid risk header')
             for row in data['risk_group']:
-                allowed = {'id', 'owner_package', 'namespace', 'inputs', 'workspace_inputs',
+                allowed = {'id', 'owner_package', 'namespace', 'inputs', 'inputs_feature', 'workspace_inputs',
                            'scale_inputs', 'scale_excludes', 'test_inputs', 'role', 'features', 'no_default_features', 'brokers', 'owns_containers'}
                 if not isinstance(row, dict) or row.keys() - allowed:
                     raise ValueError(f'{source}: unknown risk field')
@@ -62,9 +62,13 @@ def declarations(root, metadata, *, require=True):
                 if (type(row.get('no_default_features', False)) is not bool or
                         set(features) - member['features'].keys() or key in groups):
                     raise ValueError(f'{source}: duplicate id or invalid feature profile for {identity}')
+                inputs_feature = row.get('inputs_feature')
+                if 'inputs_feature' in row and (not isinstance(inputs_feature, str) or
+                        inputs_feature not in members[owner]['features'] or not row.get('inputs')):
+                    raise ValueError(f'{source}: invalid production feature for private inputs')
                 groups[key] = dict(id=identity, owner_package=owner, consumer=package, binary=target['name'],
                     source=source.as_posix(), role=role, namespace=namespace, features=features, default=default,
-                    inputs=paths(row.get('inputs', []), owner_root),
+                    inputs=paths(row.get('inputs', []), owner_root), inputs_feature=inputs_feature,
                     scale_inputs=paths(row.get('scale_inputs', []), owner_root),
                     scale_excludes=paths(row.get('scale_excludes', []), owner_root),
                     workspace_inputs=paths(row.get('workspace_inputs', []), PurePosixPath()),
