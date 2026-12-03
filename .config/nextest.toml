@@ -33,6 +33,15 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 success-output = "final"
 
 [[profile.default.overrides]]
+filter = 'package(=timeseries-clickhouse-integration) & binary(=ch_storage) & test(/^measurement::/)'
+success-output = "final"
+
+[[profile.default.overrides]]
+filter = 'package(=timeseries-clickhouse-integration)'
+# Cold PG/CH install (540s), runtime binding (30s), behavior (150s), pool/physical teardown (15s + 35s).
+slow-timeout = { period = "60s", terminate-after = 14 }
+
+[[profile.default.overrides]]
 filter = 'package(=postgres-integration) & (binary(=recovery) | binary(=dr))'
 # Dedicated PG preparation, behavior and teardown have separate deadlines.
 slow-timeout = { period = "60s", terminate-after = 9 }

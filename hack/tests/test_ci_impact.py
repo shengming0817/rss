@@ -845,6 +845,50 @@ pub use cases::shared::Original;
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
 
+    def test_clickhouse_inputs_select_independent_provider_risks(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = {key: g for key, g in impact.ci_risk.declarations(RSS_ROOT, facts).items()
+                  if g["owner_package"] == "rss-timeseries-clickhouse"}
+        owner = "crates/timeseries-clickhouse/"
+        tests = "tests/timeseries-clickhouse-integration/tests/"
+        regular = {g["id"] for g in groups.values() if g["role"] == "regular"}
+        private = {
+            owner + "src/write/reserve_summaries.sql": {"ch.late_write", "ch.publication"},
+            owner + "src/capacity.rs": {"ch.resources"},
+            owner + "src/projection.rs": {"ch.publication", "ch.ch_ack", "ch.crash", "ch.guard", "ch.late_write", "ch.snapshot"},
+            owner + "src/write.rs": {"ch.publication", "ch.ch_ack", "ch.pg_ack", "ch.crash", "ch.guard", "ch.late_write", "ch.retention"},
+            owner + "src/read.rs": {"ch.publication", "ch.snapshot", "ch.predecessor", "ch.retention", "ch.resources"},
+            owner + "src/lifecycle.rs": {"ch.resources", "ch.permissions"},
+            owner + "src/page.rs": {"ch.publication", "ch.late_write", "ch.snapshot", "ch.predecessor", "ch.resources"},
+            tests + "crash_child/mod.rs": {"ch.crash"},
+            owner + "src/transaction.rs": regular,
+            owner + "migrations/0001_create_control.sql": regular,
+            "crates/timeseries-postgres/src/prepare.rs": set(),
+        }
+        for old, status in [(True, "D"), (False, "A")]:
+            events = {}
+            impact.analyze_side(RSS_ROOT, "HEAD", [(status, p) for p in private], facts,
+                                groups, set(), events, old=old)
+            for path, expected in private.items():
+                with self.subTest(path=path, old=old):
+                    selected = {groups[k]["id"] for k, triggers in events.items()
+                                if groups[k]["role"] == "regular" and any(
+                                    row["changed_input"] == path for row in triggers)}
+                    if path == tests + "crash_child/mod.rs":
+                        # Another binary in the same test-only package is a potential reader.
+                        expected = expected | {"timeseries-clickhouse.consumer"}
+                        consumer = next(k for k, g in groups.items()
+                                        if g["id"] == "timeseries-clickhouse.consumer")
+                        evidence = [row["compiled_input"] for row in events[consumer]
+                                    if row["changed_input"] == path]
+                        self.assertEqual(evidence, ["" if old else path])
+                    self.assertEqual(selected, expected)
+        self.assertEqual({g["id"] for g in groups.values() if g["role"] == "scale"}, {"ch.scale"})
+        self.assertEqual({g["id"] for g in groups.values() if g["role"] == "child"}, {"ch.crash_child"})
+
     def test_projection_private_shared_and_crash_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
