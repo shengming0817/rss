@@ -7,11 +7,47 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["example"]
+example = ["dep:rss-examples"]
+actions = ["dep:saga-test-support"]
+redis-effect = ["actions", "dep:redis"]
+
+[dependencies]
+saga-test-support = { path = "../saga-test-support", optional = true }
+redis = { version = "1.2.4", optional = true, default-features = false, features = ["tokio-comp"] }
+rss-examples = { path = "../../crates/examples", features = ["saga-pg"], optional = true }
+
+[[test]]
+name = "saga_pg"
+required-features = ["actions"]
+
+[[test]]
+name = "saga_measure"
+required-features = ["actions"]
+
+[[test]]
+name = "suite"
+required-features = ["example"]
+
+[[test]]
+name = "saga_process"
+required-features = ["redis-effect"]
+
 [dev-dependencies]
+futures.workspace = true
+libc.workspace = true
 anyhow.workspace = true
-rss-examples = { path = "../../crates/examples", features = ["saga-pg"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rss-data-protection.workspace = true
+rss-request-context.workspace = true
+rss-saga.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio-util.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 rss-saga-postgres.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "process", "io-util"] }
