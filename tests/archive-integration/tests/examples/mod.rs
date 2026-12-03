@@ -1,19 +1,13 @@
-//! One-object archive through the public consumer.
-#[path = "../../../fixtures/recovery_example.rs"]
-mod fixture;
+use crate::fixture::Fixture;
+use anyhow::Result;
 #[tokio::test]
-async fn example_consumer() -> anyhow::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(180), run()).await??;
-    Ok(())
-}
-async fn run() -> anyhow::Result<()> {
-    let network = testkit::bridge_network("archive-example").await?;
-    let s3 = testkit::s3_tls_archive(testkit::NetworkAttachment {
-        network: network.name(),
-        dns_name: "archive-example-s3",
+async fn example_consumer() -> Result<()> {
+    crate::s3::run(570, async |s| {
+        crate::fixture::run(async |f| run(f, s).await).await
     })
-    .await?;
-    let f = fixture::Fixture::new(&network).await?;
+    .await
+}
+async fn run(f: &Fixture, s3: &testkit::S3ArchiveFixture) -> Result<()> {
     let mut input = f.input("archive_worker");
     let credentials = s3.workload();
     input["endpoint"] = serde_json::json!(credentials.endpoint_url());
@@ -57,6 +51,5 @@ async fn run() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("immutable version missing"))?,
     )
     .await?;
-    f.admin.close().await;
     Ok(())
 }

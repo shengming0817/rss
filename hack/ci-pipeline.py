@@ -624,6 +624,8 @@ def run_group(group, bundle, manifest, manifest_digest):
             if batch['role'] == 'measurement':
                 batch_env['CI_MEASUREMENT'] = json.dumps(manifest['plan']['measurement'], allow_nan=False)
                 batch_env['RSS_MEASUREMENT_REVISION'] = manifest['plan']['sha']
+                if batch['launcher']:
+                    outcome['fixture_run_id'] = batch_env['RSS_TEST_RUN_ID']
             if not batch['launcher']:
                 # Testkit rejects an empty run label before starting a container or creating a bridge.
                 batch_env['RSS_TEST_RUN_ID'] = ''

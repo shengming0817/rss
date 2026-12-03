@@ -44,19 +44,24 @@ impl ClickHouseFixture {
                 out.len() <= 4 * 1024 * 1024,
                 "ClickHouse fixture output budget"
             );
-            anyhow::ensure!(
-                exec.exit_code().await? == Some(0),
-                "ClickHouse fixture SQL failed (stderr_bytes={})",
-                err.len()
-            );
+            if exec.exit_code().await? != Some(0) {
+                // A numeric server code identifies the category without exposing fixture SQL or credentials.
+                let detail = String::from_utf8_lossy(&err);
+                let code = detail
+                    .split_once("Code: ")
+                    .and_then(|(_, s)| s.split('.').next())
+                    .and_then(|s| s.parse::<u32>().ok());
+                anyhow::bail!(
+                    "ClickHouse fixture SQL failed (server_code={code:?}, stderr_bytes={})",
+                    err.len()
+                );
+            }
             Ok(String::from_utf8(out)?)
         })
         .await?
     }
-    pub async fn restart(&self) -> Result<()> {
-        self.container.stop().await?;
-        self.container.start().await?;
-        Ok(())
+    pub async fn remove(self) -> Result<()> {
+        Ok(self.container.rm().await?)
     }
 }
 /// Named collection uses a payload-free view and PGSSLMODE=verify-full. The host
@@ -77,9 +82,7 @@ pub async fn clickhouse_tls(
 <named_collections><rss_ts_ch_guard><host>{pg_host}</host><port>5432</port><database>rss_test</database><user>ch_guard</user><password>fixture-only</password></rss_ts_ch_guard></named_collections>
 </clickhouse>"#
     );
-    // This named profile is applied only by tests exercising per-value constraints.
     let users = r#"<clickhouse>
-<profiles><disallow_two_seconds><constraints><max_execution_time><disallowed>2</disallowed></max_execution_time></constraints></disallow_two_seconds></profiles>
 <users><default><networks replace="replace"><ip>127.0.0.1</ip><ip>::1</ip></networks><access_management>1</access_management><named_collection_control>1</named_collection_control><show_named_collections>1</show_named_collections><show_named_collections_secrets>1</show_named_collections_secrets></default></users></clickhouse>"#;
     let image = GenericImage::new(
         "clickhouse/clickhouse-server",

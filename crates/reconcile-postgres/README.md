@@ -60,6 +60,37 @@ schema 变更必须停流并重新准入，空发现不重新扫描 catalog。�
 
 `python3 hack/reconcile-package-proof.py --source` 验证独立源码 consumer 的解析与运行，包括 core-only、默认 PostgreSQL 和消息组合。candidate workflow 验证同提交上传 artifact 的 hash 与版本。
 
+独立消费脚本的 messaging 场景编译公开组合接口，并在启用该 feature 的候选上运行默认 PG 示例。组件 T2 的 `reconcile_messaging` 入口用消息 runtime、真实 Outbox 和原事务验证提交与回滚。
+
+显式测量用独立 PG 17.6 和 4 连接 writer pool；配方中的版本与池大小用于核对实际环境。以下 shell 函数接收 checkout、独立构建目录和结果目录。设置 `BASELINE` 为完整对照提交 SHA，并在同一台机器上依次运行两侧。
+
+```sh
+run_reconcile_measurement() {
+  CI_MEASUREMENT="{\"baseline\":\"$BASELINE\",\"load\":{\"layout\":\"hot-miss\",\"prefix\":128,\"independent\":1,\"calls_per_worker\":32},\"configuration\":{\"pg_version_num\":170006,\"pool_connections\":4,\"workers\":2,\"claim_limit\":1,\"scan_budget\":16}}" \
+    NEXTEST_SUCCESS_OUTPUT=immediate CARGO_TARGET_DIR="$2" CI_ARTIFACTS="$3" \
+    make -C "$1" ci CI_PART=tests CI_FILTER='binary(=reconcile_measurement)'
+}
+```
+
+首次重建前的基线缺少测量入口。对具备当前库接口、共享 PG fixture 和风险组选测器的基线（例如 `b6eacbb98`），在独立 checkout 中叠加同一测试包和解析其声明的选测器并提交。以下命令从干净的候选 checkout 运行，结果目录中的 build manifest 记录实际执行的提交和归档摘要。
+
+```sh
+CANDIDATE=$(/usr/bin/git rev-parse HEAD)
+BASELINE=$(/usr/bin/git rev-parse b6eacbb98^{commit})
+PAIR=$(mktemp -d)
+REPO=$(/usr/bin/git rev-parse --show-toplevel)
+/usr/bin/git worktree add --detach "$PAIR/base" "$BASELINE"
+/usr/bin/git -C "$PAIR/base" restore --source="$CANDIDATE" -- tests/reconcile-postgres-integration hack/ci-impact.py hack/ci_risk.py
+(cd "$PAIR/base" && cargo tree -p reconcile-postgres-integration >/dev/null)
+/usr/bin/git -C "$PAIR/base" add Cargo.lock tests/reconcile-postgres-integration hack/ci-impact.py hack/ci_risk.py
+/usr/bin/git -C "$PAIR/base" commit -m "test: overlay the candidate Reconcile measurement harness"
+/usr/bin/git -C "$PAIR/base" log -1 --format='harness=%H production-base=%P'
+run_reconcile_measurement "$PAIR/base" "$PAIR/base-build" "$PAIR/base-results"
+run_reconcile_measurement "$REPO" "$PAIR/candidate-build" "$PAIR/candidate-results"
+```
+
+`future` 将前缀放到未来；零个到期目标使用单扫描者，确保空窗口观察来自已执行的扫描。`hot-hit` 和 `hot-miss` 让前缀等待同一已占资源，分别把独立目标的到期时间排在热点之前和之后。调整独立目标数可跨越到期样本阈值。输出含领取调用、空页、有效领取、首次领取时间和测量期间独立集群插入的 WAL 字节；预置、更新 PG 统计和安装在计时前完成。随后重建同一队列，用单扫描者和 PostgreSQL auto_explain 单独统计首次领取（或空窗口结束）前的实际调用、目标扫描行访问估计值、完成的目标/资源行锁和共享块访问。PostgreSQL 对多循环计划的每循环平均行数取整，输出同时记录多循环目标扫描节点数。最后以相同队列和并发重放，使用行级触发器计数同值等待票更新，并用数据库时钟报告扫描行锁持有时间的 P50/P95 上下界。下界从取得行锁后到函数返回前，上界从尝试上锁前到提交确认后的读时钟。计时吞吐阶段使用原函数，关闭诊断。
+
 ref: launchbadge/sqlx `sqlx-core/src/transaction.rs@v0.9.0`；PostgreSQL 16 explicit-locking；固定历史 `5b63e10` 的 0041/0044/0084 仅提取通用 claim/wake 不变量。
 
 

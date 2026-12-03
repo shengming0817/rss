@@ -13,6 +13,19 @@ rss-examples = { path = "../../crates/examples", features = ["timeseries-clickho
 rss-timeseries-clickhouse.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
 testkit = { path = "../../crates/testkit", features = ["containers"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
+rss-timeseries.workspace = true
+rss-request-context.workspace = true
+futures = { workspace = true, features = ["std"] }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+url.workspace = true
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring"] }

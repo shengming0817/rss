@@ -66,7 +66,8 @@ impl Drop for BridgeNetwork {
     }
 }
 impl BridgeNetwork {
-    fn remove(mut self) -> std::io::Result<()> {
+    /// Report the actual bridge-removal result after its containers have stopped.
+    pub fn remove(mut self) -> std::io::Result<()> {
         remove_bridge(&std::mem::take(&mut self.name))
     }
 }
@@ -310,7 +311,7 @@ mod mqtt;
 pub use mqtt::{MqttTlsFixture, exclusive_mqtt_tls, shared_mqtt_tls};
 
 mod s3;
-pub use s3::{S3ArchiveFixture, s3_tls_archive};
+pub use s3::{S3ArchiveFixture, S3ArchiveServer};
 
 mod launcher;
 pub use launcher::launch;
