@@ -829,6 +829,40 @@ pub use cases::shared::Original;
         self.assertEqual({groups[key]["id"] for key, triggers in events.items() if any(e["changed_input"].endswith("/entra.rs")
                                                                           for e in triggers)}, {"oidc.cache", "oidc.entra", "oidc.jwks_rotation", "oidc.private_provider"})
 
+    def test_projection_private_shared_and_crash_inputs(self):
+        spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
+        impact = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(impact)
+        facts = impact.metadata(RSS_ROOT)
+        groups = impact.ci_risk.declarations(RSS_ROOT, facts)
+        owner = "crates/projection-postgres/"
+        cases = "tests/projection-postgres-integration/tests/cases/"
+        batch, page = owner + "src/execution/batch.rs", owner + "src/journal_page.sql"
+        schema, txn = owner + "migrations/install.sql", owner + "src/transaction.rs"
+        worker, support = cases + "crash_worker.rs", "tests/fixtures/pg_roles.rs"
+        events = {}
+        impact.analyze_side(RSS_ROOT, "HEAD", [("M", p) for p in (batch, page, schema, txn, worker, support)],
+                            facts, groups, set(), events, old=False)
+
+        def matches(path, role):
+            return {groups[k]["id"] for k, rows in events.items() if groups[k]["role"] == role
+                    and any(e["changed_input"] == path and not e["compiled_input"] for e in rows)}
+
+        consumers = {"projection-postgres.consumer", "observation-postgres.consumer"}
+        self.assertEqual(matches(batch, "regular"), consumers | {"projection.batch", "projection.ack_loss"})
+        self.assertEqual(matches(page, "regular"), consumers | {"projection.journal_page", "projection.ack_loss"})
+        self.assertEqual(matches(batch, "scale"), {"projection.batch_scale"})
+        self.assertFalse(matches(page, "scale"))
+        self.assertEqual(matches(worker, "regular"), {"projection.crash"})
+        self.assertEqual(matches(worker, "child"), {"projection.crash_worker"})
+        regular = {g["id"] for g in groups.values()
+                   if g["owner_package"] == "rss-projection-postgres" and g["role"] == "regular"}
+        for shared in (schema, txn):
+            self.assertTrue(regular | consumers <= matches(shared, "regular"))
+        self.assertTrue(any(e["changed_input"] == support and e["compiled_input"] ==
+                            "tests/projection-postgres-integration/tests/pg.rs"
+                            for rows in events.values() for e in rows))
+
     def test_reconcile_profiles_and_private_test_inputs(self):
         spec = importlib.util.spec_from_file_location("impact", RSS_ROOT / "hack/ci-impact.py")
         impact = importlib.util.module_from_spec(spec)
